@@ -30,10 +30,9 @@ if __name__ == "__main__":
 
 from formats import pmxio, vrmio  # noqa: E402
 from convert.vrmconv import (  # noqa: E402
-    autophys, checks, expressions, mesh, morphbake, skeleton, springbone_v0, textures, vrm_ext,
+    autophys, checks, expressions, mesh, morphbake, skeleton, springbone, springbone_v0, textures, vrm_ext,
 )
 from convert.vrmconv.materials import MaterialBuilder  # noqa: E402
-from convert.vrmconv.springbone import _build_springs  # noqa: E402
 
 
 # ---------------------------------------------------------------- 主流程 --
@@ -189,13 +188,14 @@ def convert(pmx_path, vrm_path, spec="1.0", scale_mode="auto",
     vweights = skeleton.split_partial(bones, bs, vweights, model.get("rigid_bodies"), _log)
     checks.report(bones, bs, raw_weights, vweights, bpos, vpos, scale, _log)
     if spring:
-        spring_ext = _build_springs(
-            model, bs.parents, bs.alias, bs.human_b, glob, bpos, scale, xf,
-            tree.bone_node, tree.node_pos, tree.add_node,
+        spring_cfg = springbone.SpringConfig.from_legacy(
             include_lower=spring_skirt, stiffness_mul=spring_stiffness,
             gravity=spring_gravity, gravity_lower=spring_gravity_skirt,
-            set_parent=tree.set_parent, cloth=(vnrm, vweights, xf_dir), log=_log,
             **(spring_opts or {}))
+        spring_ext = springbone.build_springs(
+            model, bs.parents, bs.alias, bs.human_b, glob, bpos, scale, xf,
+            tree.bone_node, tree.node_pos, tree.add_node, cfg=spring_cfg,
+            set_parent=tree.set_parent, cloth=(vnrm, vweights, xf_dir), log=_log)
     if spring_ext and not is1:
         vweights = springbone_v0.fold(tree, bones, vweights, spring_ext, human.values(), _log)
     human = _prune_nodes(tree, bones, vweights, human, spring_ext, collapse_bones, _log)
