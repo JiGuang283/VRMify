@@ -5,6 +5,7 @@ import math
 from .mathutil import _I3, _m3mul, _m3vec
 
 
+FLAT_MIN = 8                                  # 平铺的物理骨至少几根才按关节连链（_build_springs）
 _TORSO = {"hips", "spine", "chest", "upperChest"}
 _ARM_PARTS = ("Shoulder", "Arm", "Hand", "Thumb", "Index", "Middle", "Ring", "Little")
 _LEG_PARTS = ("Leg", "Foot", "Toes")
@@ -150,6 +151,76 @@ def _build_springs(model, parents, alias, human_b, glob, bpos, scale, xf,
         if 0 <= p < nb:
             children[p].append(i)
 
+    # 骨骼层级是平的：有的模型（裙摆最常见）把物理骨都直接挂在同一个父骨下，链的上下关系只在刚体之间
+    # 的关节里——按父子拆链会拆成一根一根的短链、全被跳过，裙摆完全没有物理。没有带物理父骨的骨，在
+    # 关节连着的、明显在它上面的物理骨里取方向最接近竖直的一根当链的上一节：同一列的上一圈最竖直；
+    # 斜拉的关节连的是旁边一列，偏一截；同一圈左右相邻的几乎水平（下摆高低错落时也只高一点，
+    # 按「最近」挑会挑到它）。转换时把整条链改挂成父子（set_parent），SpringBone 的关节必须在一条父子链上
+    def descends(a, b):
+        """a 在骨骼层级上是 b 的后代。"""
+        seen = set()
+        while 0 <= a < nb and a not in seen:
+            if a == b:
+                return True
+            seen.add(a)
+            a = parents[a]
+        return False
+
+    link = {}                                 # 骨 → 关节确定的链上一节
+    # 只处理整组平铺的：同一个父骨下的物理骨（至少 FLAT_MIN 根）在层级上一根物理子骨都没有。
+    # 组里只要有正常的父子链就不碰——翅膀、裙子相邻两条链的链根之间、手臂上一圈袖片之间也有关节，
+    # 高低还不一样，按下面的规则会被当成上下连错
+    groups = {}
+    for b in dyn:
+        if parents[b] not in dyn:
+            groups.setdefault(parents[b], []).append(b)
+    flat = {p for p, bs in groups.items()
+            if len(bs) >= FLAT_MIN and not any(c in dyn for b in bs for c in children[b])}
+    if set_parent is not None and flat:
+        best = {}
+        for j in joints:
+            ra, rb_ = j["rb_a"], j["rb_b"]
+            if not (0 <= ra < len(rbs) and 0 <= rb_ < len(rbs)):
+                continue
+            a, b = rbs[ra]["bone"], rbs[rb_]["bone"]
+            for lo, hi in ((a, b), (b, a)):
+                # 两根都在同一个平铺组里（裙边和垂在上面的飘带也常用关节连着，不是一条链）
+                if lo not in dyn or hi not in dyn or lo == hi or parents[lo] not in flat \
+                        or parents[hi] != parents[lo]:
+                    continue
+                d = math.dist(bpos[lo], bpos[hi])
+                if d < 1e-6 or bpos[hi][1] - bpos[lo][1] < 0.2 * d or descends(hi, lo):
+                    continue
+                # 沿链越来越远离父骨（裙摆从腰往下）：同一圈上的到父骨差不多远
+                pp = parents[lo]
+                if 0 <= pp < nb and math.dist(bpos[lo], bpos[pp]) - math.dist(bpos[hi], bpos[pp]) < 0.25 * d:
+                    continue
+                up_ = (bpos[hi][1] - bpos[lo][1]) / d
+                if lo not in best or (up_, -d) > best[lo][0]:
+                    best[lo] = ((up_, -d), hi)
+        link = {k: v[1] for k, v in best.items()}
+        for b in list(link):                  # 和骨骼层级合起来成环的不要
+            seen, p = {b}, link[b]
+            while p >= 0 and p not in seen:
+                seen.add(p)
+                p = parents[p] if parents[p] in dyn else link.get(p, -1)
+            if p >= 0:
+                del link[b]
+        # 整片都按链改挂成父子：没转换的短链（最下面一圈分叉出来的一节之类）也得跟着上一节走，
+        # 不然它还挂在原来的父骨下不动，裙边被撕开。只改父节点，静止姿势和权重都不变
+        for b, a in link.items():
+            set_parent(bone_node(b), bone_node(a))
+
+    def up(b):
+        """链上的上一节：带物理的父骨，没有时是关节确定的（link），都没有为 -1。"""
+        p = parents[b]
+        return p if p in dyn else link.get(b, -1)
+
+    dkids = [[] for _ in range(nb)]           # 链上的下一节（候选）
+    for c in dyn:
+        if up(c) >= 0:
+            dkids[up(c)].append(c)
+
     def anchor(b):
         """最近的 humanoid 祖先骨位名。"""
         p = parents[b]
@@ -165,13 +236,12 @@ def _build_springs(model, parents, alias, human_b, glob, bpos, scale, xf,
 
     def dyn_depth(b):
         if b not in depth_memo:
-            depth_memo[b] = 1 + max([dyn_depth(c) for c in children[b]
-                                     if c in dyn] or [0])
+            depth_memo[b] = 1 + max([dyn_depth(c) for c in dkids[b]] or [0])
         return depth_memo[b]
 
     # ---- 拆链
     hips_y = bpos[human_b["hips"]][1] if "hips" in human_b else None
-    roots = [b for b in range(nb) if b in dyn and parents[b] not in dyn]
+    roots = [b for b in range(nb) if b in dyn and up(b) < 0]
     pending = list(roots)
     chains = []                               # [(骨列表, 类别)]
     used = set()
@@ -189,8 +259,7 @@ def _build_springs(model, parents, alias, human_b, glob, bpos, scale, xf,
         used.add(r)
         cur = r
         while True:
-            kids = sorted([c for c in children[cur] if c in dyn and c not in used],
-                          key=lambda c: -dyn_depth(c))
+            kids = sorted([c for c in dkids[cur] if c not in used], key=lambda c: -dyn_depth(c))
             if not kids:
                 break
             pending.extend(kids[1:])
@@ -255,16 +324,28 @@ def _build_springs(model, parents, alias, human_b, glob, bpos, scale, xf,
         """链尾没有可用子骨时，造一个 tail 的位置（PMX 坐标）。"""
         bb = bones[b]
         lin = glob[b][0] if glob else _I3
+        p = up(b) if up(b) >= 0 else parents[b]
+
+        def usable(q):
+            # 按关节连成的链（link）：这类骨的 PMX tail 常是随手留的几毫米、方向也不对，
+            # 比上一节短得多或者拐了 60° 以上的不用，沿上一节延长
+            if b not in link:
+                return True
+            prev = [bpos[b][k] - bpos[p][k] for k in range(3)]
+            v = [q[k] - bpos[b][k] for k in range(3)]
+            lp, lv = math.sqrt(sum(x * x for x in prev)), math.sqrt(sum(x * x for x in v))
+            return lv >= 0.25 * lp and sum(x * y for x, y in zip(prev, v)) >= 0.5 * lp * lv
         if bb["tail_kind"] == 0:
             off = bb["tail"]
             if sum(x * x for x in off) > 1e-8:
                 o = _m3vec(lin, off)
-                return tuple(bpos[b][k] + o[k] for k in range(3))
+                q = tuple(bpos[b][k] + o[k] for k in range(3))
+                if usable(q):
+                    return q
         elif 0 <= bb["tail"] < nb and bb["tail"] != b:
             q = bpos[bb["tail"]]
-            if sum((q[k] - bpos[b][k]) ** 2 for k in range(3)) > 1e-8:
+            if sum((q[k] - bpos[b][k]) ** 2 for k in range(3)) > 1e-8 and usable(q):
                 return q
-        p = parents[b]
         if p >= 0:
             d = [bpos[b][k] - bpos[p][k] for k in range(3)]
             if sum(x * x for x in d) > 1e-8:
@@ -566,6 +647,9 @@ def _build_springs(model, parents, alias, human_b, glob, bpos, scale, xf,
             len(collider_groups)))
     if skipped_lower:
         _log("SpringBone：按设置跳过 %d 条下半身物理链（裙摆等）" % skipped_lower)
+    if link:
+        _log("SpringBone：%d 根物理骨在骨骼层级上没有连成链（直接挂在同一个父骨下），已按刚体之间的关节"
+             "连成链并改挂成父子" % len(link))
     if n_tiny[0]:
         _log("SpringBone：%d 条短链（不足 %.0f cm，四肢上不足 %.0f cm）不转换，以免末端高频抖动"
              % (n_tiny[0], min_chain_len * 100, limb_min_len * 100))
@@ -587,7 +671,7 @@ def _build_springs(model, parents, alias, human_b, glob, bpos, scale, xf,
         if 0 <= a < len(rbs) and 0 <= b < len(rbs):
             ba, bb = rbs[a]["bone"], rbs[b]["bone"]
             if ba in dyn and bb in dyn and 0 <= ba < nb and 0 <= bb < nb \
-                    and parents[bb] != ba and parents[ba] != bb:
+                    and up(bb) != ba and up(ba) != bb:
                 cross += 1
     if cross:
         _log("SpringBone：%d 个链间横向关节（裙摆等）无法表达，已舍弃%s"

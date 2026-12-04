@@ -291,6 +291,41 @@ class PmxReadTest(unittest.TestCase):
         self.assertEqual(len(by["寄り目"]["offsets"]), 2)
         self.assertEqual(len(m["rigid_bodies"]), 4)                  # 后面的段没有错位
 
+    def test_trailing_data(self):
+        """PMX 结构之后附加的文字（作者的版权水印）或全零填充：忽略并记下来，转换照常、日志里提示；
+        别的二进制数据更可能是读错了位，照旧报错。"""
+        tmp = tempfile.mkdtemp(prefix="m2v_tail_")
+        try:
+            src = synth.build(tmp)
+            with open(src, "rb") as f:
+                data = f.read()
+            for tail, want in ((b"===COPYRIGHT_WATERMARK===SomeModel", "===COPYRIGHT_WATERMARK===SomeModel"),
+                               ("著作権表示".encode("utf-16-le"), "著作権表示"),
+                               (b"\0" * 16, "")):
+                p = os.path.join(tmp, "tail.pmx")
+                with open(p, "wb") as f:
+                    f.write(data + tail)
+                m = pmxio.read_pmx(p)
+                self.assertEqual(m["trailing"], (len(tail), want))
+                self.assertEqual(len(m["rigid_bodies"]), 4)
+            logs = []
+            pmx2vrm.convert(p, os.path.join(tmp, "tail.vrm"), log=lambda msg, tag=None: logs.append(msg))
+            self.assertTrue(any("文件末尾附加了 16 字节" in x for x in logs), logs)
+            for tail in (b"\x05\x00\x00\x00", bytes(range(1, 40))):
+                with open(p, "wb") as f:
+                    f.write(data + tail)
+                with self.assertRaises(ValueError):
+                    pmxio.read_pmx(p)
+            self.assertNotIn("trailing", pmxio.read_pmx(src))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_blink_side_names(self):
+        for n in ("まばたきL", "まばたきR", "まばたき_L", "瞬き右", "blink_L", "eyeBlinkLeft", "左眨眼"):
+            self.assertEqual(expressions._wink_rank(n), 0, n)
+        for n in ("まばたき", "瞬き", "まばたきLR"):
+            self.assertIsNone(expressions._wink_rank(n), n)
+
 
 class TextureFindTest(unittest.TestCase):
     """贴图不在 PMX 记的位置：按文件名在模型文件夹里找；找不到 / 读不了的在日志里列出来。"""
@@ -1451,6 +1486,102 @@ class SkirtTest(Base):
             self.assertEqual(d[c], [0.0, 0.0, 0.0])
 
 
+class FlatSkirtTest(Base):
+    """骨骼层级是平的裙摆：4 圈 × 8 列的裙摆骨都直接挂在「ｽｶｰﾄ親」下，第 0 圈跟随骨骼、下面 3 圈是物理，
+    上下用关节连着、左右也有关节。按父子拆链会全成单根短链被跳过；要按关节连成每列一条链、改挂成父子。"""
+
+    COLS, ROWS = 8, 4
+
+    @classmethod
+    def build(cls, m, mixed=False):
+        B = m["bones"]
+        idx = {b["name"]: i for i, b in enumerate(B)}
+        flag = 0x0001 | 0x0002 | 0x0008 | 0x0010
+        idx["ｽｶｰﾄ親"] = len(B)
+        B.append({"name": "ｽｶｰﾄ親", "name_en": "", "pos": (0, 10.8, 0), "parent": idx["下半身"], "layer": 0,
+                  "flag": flag, "tail": -1})
+
+        def rb(name, bone, pos, mode):
+            return {"name": name, "name_en": name, "bone": idx[bone], "group": 0 if mode == 0 else 3,
+                    "mask": 0xFFFF, "shape": 0, "size": (0.3, 0, 0), "pos": pos, "rot": (0, 0, 0), "mass": 1.0,
+                    "move_damp": 0.5, "rot_damp": 0.5, "repulsion": 0.0, "friction": 0.5, "mode": mode}
+
+        def joint(name, a, b):
+            return {"name": name, "name_en": name, "type": 0, "rb_a": a, "rb_b": b, "pos": (0, 0, 0),
+                    "rot": (0, 0, 0), "move_min": (0, 0, 0), "move_max": (0, 0, 0), "rot_min": (-0.5, -0.5, -0.5),
+                    "rot_max": (0.5, 0.5, 0.5), "spring_move": (0, 0, 0), "spring_rot": (10, 10, 10)}
+        rbi = {}
+        for r in range(cls.ROWS):
+            for c in range(cls.COLS):
+                a = 2 * math.pi * c / cls.COLS
+                rad, y = 1.3 + 0.5 * r, 10.6 - 1.3 * r
+                pos = (rad * math.sin(a), y, rad * math.cos(a))
+                n = "ｽｶｰﾄ%d_%d" % (r, c)
+                idx[n] = len(B)
+                B.append({"name": n, "name_en": "", "pos": pos, "parent": idx["ｽｶｰﾄ親"], "layer": 0,
+                          "flag": flag & ~0x0001, "tail": (0.0, 0.05, 0.03)})   # 随手留的小 tail（方向也不对）
+                f = synth._box(m, pos, 0.2, idx[n])
+                m["faces"] += f
+                m["materials"].append(dict(m["materials"][0], name="裙_" + n, faces=len(f)))
+                rbi[n] = len(m["rigid_bodies"])
+                m["rigid_bodies"].append(rb(n, n, pos, 0 if r == 0 else 1))
+        for r in range(cls.ROWS):
+            for c in range(cls.COLS):
+                if r:
+                    m["joints"].append(joint("ｽｶｰﾄ↓_%d_%d" % (r, c), rbi["ｽｶｰﾄ%d_%d" % (r - 1, c)],
+                                             rbi["ｽｶｰﾄ%d_%d" % (r, c)]))
+                    m["joints"].append(joint("ｽｶｰﾄ→_%d_%d" % (r, c), rbi["ｽｶｰﾄ%d_%d" % (r, c)],
+                                             rbi["ｽｶｰﾄ%d_%d" % (r, (c + 1) % cls.COLS)]))
+        if mixed:                       # 组里有一条正常的父子链：不按关节连
+            B[idx["ｽｶｰﾄ2_0"]]["parent"] = idx["ｽｶｰﾄ1_0"]
+        return m
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.src = {}
+        for kind in ("flat", "mixed"):
+            m = cls.build(pmxio.read_pmx(cls.pmx), mixed=kind == "mixed")
+            cls.src[kind] = os.path.join(cls.tmp, "src", "skirt_%s.pmx" % kind)
+            pmxio.write_pmx(m, cls.src[kind])
+
+    def conv(self, kind, spec="1.0"):
+        out = os.path.join(self.tmp, "skirt_%s_%s.vrm" % (kind, spec))
+        logs = []
+        pmx2vrm.convert(self.src[kind], out, spec=spec, log=lambda msg, tag=None: logs.append(msg))
+        self.assertValid(out)
+        return vrmio.read_glb(out)[0], logs
+
+    def test_chains_from_joints(self):
+        g, logs = self.conv("flat")
+        n = g["nodes"]
+        par = {c: i for i, x in enumerate(n) for c in x.get("children", [])}
+        name = {x["name"]: i for i, x in enumerate(n)}
+        for c in range(self.COLS):                       # 每列按圈改挂成父子
+            for r in (2, 3):
+                self.assertEqual(n[par[name["ｽｶｰﾄ%d_%d" % (r, c)]]]["name"], "ｽｶｰﾄ%d_%d" % (r - 1, c))
+        springs = {s["name"]: [n[j["node"]]["name"] for j in s["joints"]]
+                   for s in g["extensions"]["VRMC_springBone"]["springs"]}
+        for c in range(self.COLS):
+            js = springs["ｽｶｰﾄ1_%d" % c]
+            self.assertEqual(js[:3], ["ｽｶｰﾄ%d_%d" % (r, c) for r in (1, 2, 3)])
+            # 末端沿上一节延长，不用那个朝上的小 tail
+            self.assertLess(g["nodes"][name[js[-1]]]["translation"][1], 0, js[-1])
+        self.assertTrue(any("%d 根物理骨在骨骼层级上没有连成链" % (2 * self.COLS) in x for x in logs), logs)
+        g0, _ = self.conv("flat", "0.x")                 # 0.x 也一样有裙摆物理
+        roots = {g0["nodes"][r]["name"] for grp in g0["extensions"]["VRM"]["secondaryAnimation"]["boneGroups"]
+                 for r in grp["bones"]}
+        self.assertTrue({"ｽｶｰﾄ1_%d" % c for c in range(self.COLS)} <= roots, roots)
+
+    def test_mixed_group_untouched(self):
+        g, logs = self.conv("mixed")
+        self.assertFalse(any("没有连成链" in x for x in logs))
+        n = g["nodes"]
+        par = {c: i for i, x in enumerate(n) for c in x.get("children", [])}
+        k = next(i for i, x in enumerate(n) if x["name"] == "ｽｶｰﾄ3_1")
+        self.assertNotEqual(n[par[k]]["name"], "ｽｶｰﾄ2_1")
+
+
 def add_hands(m, thumb="3"):
     """给合成模型加手指：顺着下垂的前臂伸出去、每节往下弯一点，掌面横着转了一个角度，拇指贴着手掌。
     thumb："3" = 親指０～２；"2far" = 只有 親指１、２（親指１ 在第二节的位置）；"2near" = 只有两节、親指１ 在掌根。"""
@@ -1948,6 +2079,36 @@ class PipelineTest(Base):
             with self.assertRaises(RuntimeError) as cm:
                 pipeline.convert_file(p, {}, out_dir=os.path.join(self.tmp, "rar_out"))
             self.assertIn("7-Zip", str(cm.exception))
+        finally:
+            archive._TOOLS = saved
+
+    def test_password_message(self):
+        """有密码的压缩包：不问密码，直接说清楚让用户先自己解开（zip 看加密标志，7z / rar 看解压工具的输出）。"""
+        from unittest import mock
+        z = os.path.join(self.tmp, "locked.zip")
+        with zipfile.ZipFile(z, "w") as zf:
+            zf.write(self.pmx, "m/a.pmx")
+        data = bytearray(open(z, "rb").read())
+        for sig, off in ((b"PK\x03\x04", 6), (b"PK\x01\x02", 8)):     # 本地头和中央目录的加密标志位
+            i = data.find(sig)
+            data[i + off] |= 0x01
+        with open(z, "wb") as f:
+            f.write(bytes(data))
+        with self.assertRaises(RuntimeError) as cm:
+            pipeline.convert_file(z, {}, out_dir=os.path.join(self.tmp, "locked_out"))
+        self.assertEqual(str(cm.exception), archive.PASSWORD_MSG)
+        saved = archive._TOOLS
+        archive._TOOLS = {"7z": None, "unrar": None, "bandizip": "bz.exe", "bsdtar": "tar.exe", "py7zr": False}
+        p = os.path.join(self.tmp, "locked.7z")
+        with open(p, "wb") as f:
+            f.write(b"7z\xbc\xaf\x27\x1c")
+        try:
+            for outs, password in ((["ERROR: Password required", "tar.exe: The archive header is encrypted"], True),
+                                   (["ERROR: Unexpected end of archive", "tar.exe: Truncated input file"], False)):
+                with mock.patch.object(archive, "_run", side_effect=[(False, o) for o in outs]):
+                    with self.assertRaises(RuntimeError) as cm:
+                        archive.extract(p, os.path.join(self.tmp, "x7"))
+                self.assertEqual(str(cm.exception) == archive.PASSWORD_MSG, password, str(cm.exception))
         finally:
             archive._TOOLS = saved
 

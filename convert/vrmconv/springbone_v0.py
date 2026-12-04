@@ -207,12 +207,15 @@ def to_secondary(spring_ext, nodes, center=None, log=None):
         for ci in sorted(votes):
             if votes[ci] * 2 < len(js):
                 continue
+            # 静止时留和 1.0 一样的余量（1.0 把贴着碰撞体的节的碰撞半径缩到间隙的 0.9）：只留 2 mm 时
+            # 贴着髋部的裙片根部一动就进了碰撞体，被来回推开，跑步时整片甩起来
+            need = hit / 0.9
             gap = min(clearance(p, ci) for p in tips)
-            if gap >= hit:
+            if gap >= need:
                 ids.append(collider_group(ci))
                 continue
             r0 = sph[ci][0][1]
-            r1 = r0 - (hit - gap) - 0.002
+            r1 = r0 - (need - gap)
             if r1 >= max(0.01, r0 * 0.4):
                 ids.append(collider_group(ci, r1))
                 n_shrunk += 1

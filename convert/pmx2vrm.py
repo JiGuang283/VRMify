@@ -139,6 +139,9 @@ def convert(pmx_path, vrm_path, spec="1.0", scale_mode="auto",
     _log("PMX：顶点 %d · 三角面 %d · 骨骼 %d · 材质 %d · 表情 %d"
          % (len(verts), len(faces) // 3, len(bones), len(materials),
             len(model["morphs"])))
+    if model.get("trailing"):
+        n, text = model["trailing"]
+        _log("PMX：文件末尾附加了 %d 字节不属于模型的数据（%s），已忽略" % (n, text or "空白填充"))
 
     # ---- 骨骼预处理（都在 PMX 坐标里做，最后统一过 xf）：付与骨合并、humanoid、T-pose
     # 骨骼表情烘焙用不带别名的权重，网格用带别名的：先算前者，后者只重算挂在别名骨上的顶点

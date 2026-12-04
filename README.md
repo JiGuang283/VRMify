@@ -88,7 +88,7 @@
 | **FBX**, **unitypackage** | Unity / VRChat-style models; facing and texture alpha are detected |
 | **uemodel** (UEFormat), **psk / pskx** (Unreal ActorX) | Unreal models; uemodel parts can be aligned to a full-body reference |
 | **xps** (XNALara) | |
-| **zip / 7z / rar** | models inside are found and converted; 7z / rar use 7-Zip, WinRAR, Bandizip or Windows' `tar` |
+| **zip / 7z / rar** | models inside are found and converted; 7z / rar use 7-Zip, WinRAR, Bandizip or Windows' `tar`. Extract password-protected archives yourself and drop the folder in |
 | **VRM** | opens in the preview and the Tune panel |
 
 Output: **VRM 1.0** or **VRM 0.x** (both with SpringBone physics), or **PMX** only.

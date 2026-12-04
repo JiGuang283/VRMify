@@ -430,11 +430,33 @@ def read_pmx(path):
                     % nsoft)
 
     if m["consumed"] != m["filesize"]:
-        raise ValueError(
-            "PMX 解析后仍有 %d 字节未读完（已读 %d / 共 %d），"
-            "说明某一段的结构与写入程序不一致，请反馈此模型文件。"
-            % (m["filesize"] - m["consumed"], m["consumed"], m["filesize"]))
+        extra = d[m["consumed"]:]
+        text = _trailing_text(extra)
+        if text is None:
+            raise ValueError(
+                "PMX 解析后仍有 %d 字节未读完（已读 %d / 共 %d），"
+                "说明某一段的结构与写入程序不一致，请反馈此模型文件。"
+                % (m["filesize"] - m["consumed"], m["consumed"], m["filesize"]))
+        # 文件末尾附加的文字（作者的版权水印之类）或全零填充：不属于 PMX 结构，MMD / PmxEditor
+        # 按各段的个数读、也不管它。只认文字和填充：别的二进制数据更可能是某一段读错了位，照旧报错
+        m["trailing"] = (len(extra), text)
     return m
+
+
+def _trailing_text(extra):
+    """PMX 结构之后多出来的字节：全零 → ""；能当成可打印文字（UTF-8 / UTF-16LE）→ 文字（最多 80 字）；
+    都不是 → None。"""
+    if not extra.strip(b"\0"):
+        return ""
+    for enc in ("utf-8", "utf-16-le"):
+        try:
+            s = extra.decode(enc).strip("\0 \r\n\t")
+        except UnicodeDecodeError:
+            continue
+        # 至少 4 个字：读错位剩下的零星几个字节偶尔也能解成一两个「字」
+        if len(s) >= 4 and all(c.isprintable() or c in "\r\n\t" for c in s):
+            return s[:80]
+    return None
 
 
 # ------------------------------------------------------------------ writer --

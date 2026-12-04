@@ -190,6 +190,8 @@ def extract_zip(path, dest):
     entries = []                                     # (落盘相对路径, [候选相对路径])
     n = 0
     with zipfile.ZipFile(path) as zf:
+        if any(i.flag_bits & 0x1 for i in zf.infolist()):   # 加密标志：有密码
+            raise RuntimeError(archive.PASSWORD_MSG)
         for info, names in zip_members(zf):
             if info.is_dir():
                 continue

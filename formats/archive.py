@@ -28,6 +28,11 @@ import sys
 import tarfile
 
 _TAR = (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tbz", ".tar.xz", ".txz")
+# 有密码的包：不在程序里问密码（要依赖外部解压工具、网页版用不了），说清楚让用户先自己解开
+PASSWORD_MSG = "压缩包有密码，本程序不能解压带密码的压缩包：请先用解压软件输入密码解压，再把解压出来的文件夹拖进来"
+# 各解压工具说「要密码 / 密码不对 / 加密了」的话（7-Zip：Wrong password、Can not open encrypted archive；
+# Bandizip：Password required；Windows 的 tar：header is encrypted、Couldn't read passphrase；WinRAR：password）
+_PASSWORD = re.compile(r"password|passphrase|encrypt|密码|密碼|パスワード", re.I)
 EXTS = (".7z", ".rar") + _TAR             # 文件对话框的过滤、拖放识别都用这个
 _NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
@@ -247,8 +252,10 @@ def extract(path, dest, log=None):
             if n:
                 return n
         except Exception as e:  # noqa: BLE001
-            errors.append("py7zr：%s" % e)
-    hint = ("没有找到能解 %s 的工具，请安装 7-Zip（https://www.7-zip.org/）后重试，"
+            errors.append("py7zr：%s" % ("password " if "password" in type(e).__name__.lower() else "") + str(e))
+    if any(_PASSWORD.search(e) for e in errors):
+        raise RuntimeError(PASSWORD_MSG)
+    hint =("没有找到能解 %s 的工具，请安装 7-Zip（https://www.7-zip.org/）后重试，"
             "或者先手动解压再把文件夹拖进来" % k)
     if errors:
         hint = ("解压失败。常见原因：有密码、分卷不全、文件损坏；只用 Windows 自带的 tar 时，"

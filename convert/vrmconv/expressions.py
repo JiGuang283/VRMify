@@ -235,7 +235,8 @@ def combo_recipes(deltas, panel, lookup=None):
 
 
 _WINK = re.compile(r"ウィンク|ｳｨﾝｸ|wink", re.I)
-_BLINK_SIDE = re.compile(r"(?:blink|eye_?close[d]?|eye_def_c)[._ ]?(?:l|r|left|right)$|[左右]眨眼|眨眼[左右]", re.I)
+_BLINK_SIDE = re.compile(r"(?:blink|eye_?close[d]?|eye_def_c)[._ ]?(?:l|r|left|right)$|[左右]眨眼|眨眼[左右]"
+                         r"|(?:まばたき|瞬き)[._ ]?(?:l|r|左|右)$", re.I)
 
 
 def _wink_rank(name):

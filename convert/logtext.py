@@ -16,6 +16,9 @@ TEMPLATES = {
     "输出目录：%s": "Output folder: {0}",
     "解压出 %d 个文件，其中模型 %d 个：%s": "Extracted {0} files, {1} of them models: {2}",
     "解压内层压缩包 %s": "Extracting the inner archive {0}",
+    "压缩包有密码，本程序不能解压带密码的压缩包：请先用解压软件输入密码解压，再把解压出来的文件夹拖进来":
+        "The archive is password-protected, which VRMify can't open: extract it with your archive tool "
+        "(entering the password), then drop the extracted folder in",
     "用 %s 解压": "Extracting with {0}",
     "%s共有 %d 个模型，并行转换 %d 个": "{1} models {0}, converting {2} at a time",
     "压缩包中": "in the archive",
@@ -99,6 +102,9 @@ TEMPLATES = {
     # ---- PMX → VRM
     "PMX：顶点 %d · 三角面 %d · 骨骼 %d · 材质 %d · 表情 %d":
         "PMX: {0} vertices · {1} triangles · {2} bones · {3} materials · {4} morphs",
+    "PMX：文件末尾附加了 %d 字节不属于模型的数据（%s），已忽略":
+        "PMX: {0} bytes appended after the model data ({1}) were ignored",
+    "空白填充": "zero padding",
     "权重：左右对称的 %d 对顶点，右侧主要绑在 %s（%s），左侧却绑在 %s（%s），动作时这部分会变形。可能是模型的权重错误，建议在 PmxEditor 中检查":
         "Weights: in {0} mirrored vertex pairs the right side follows {1} ({2}) but the left follows {3} ({4}), "
         "so this part will deform when moving. Probably a weight mistake in the model; check it in PmxEditor",
@@ -202,6 +208,9 @@ TEMPLATES = {
         "SpringBone: {0} MMD physics bones → {1} SpringBone joints (at least {2} cm per segment for hair, "
         "{3} cm for skirts; the bones in between follow rigidly)",
     "SpringBone：按设置跳过 %d 条下半身物理链（裙摆等）": "SpringBone: skipped {0} lower-body chains (skirts …) as set",
+    "SpringBone：%d 根物理骨在骨骼层级上没有连成链（直接挂在同一个父骨下），已按刚体之间的关节连成链并改挂成父子":
+        "SpringBone: {0} physics bones were not chained in the bone hierarchy (all directly under one parent), "
+        "so they were chained along the joints between their rigid bodies and re-parented",
     "SpringBone：按设置跳过 %d 条下半身物理链，没有可输出的链": "SpringBone: skipped {0} lower-body chains as set, no chains left",
     "SpringBone：%d 条短链（不足 %.0f cm，四肢上不足 %.0f cm）不转换，以免末端高频抖动":
         "SpringBone: {0} short chains (under {1} cm, under {2} cm on limbs) left out to avoid jittery tips",
