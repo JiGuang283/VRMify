@@ -809,9 +809,8 @@ class Backend:
             return {"path": ""}
         out = {"path": r[0]}
         try:
-            import uemodel2pmx
             import uemodelio
-            spread = uemodel2pmx._bone_spread(uemodelio.read_uemodel(r[0]))
+            spread = uemodelio.bone_spread(uemodelio.read_uemodel(r[0]))
             if spread and spread < 120.0:
                 out["warn"] = "%.0f" % spread
         except Exception:  # noqa: BLE001  读不了就交给转换阶段处理

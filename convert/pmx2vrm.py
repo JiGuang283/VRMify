@@ -46,7 +46,7 @@ def convert(pmx_path, vrm_path, spec="1.0", scale_mode="auto",
             spring_gravity=0.0, spring_gravity_skirt=0.1, spring_center=True,
             spring_opts=None, tex_max=0, tex_jpeg=False, auto_spring=True, gaze=True,
             combo_expr=True, extra_expr=True, collapse_bones=True, model=None, raw_weights=None, tex_alpha=None,
-            threads=4):
+            tex_files=None, opaque_tex=None, threads=4):
     """PMX → VRM，返回统计 dict。log(msg, tag=None) 用于输出进度。
 
     各阶段在 vrmconv/ 里：skeleton（骨骼、T-pose、节点）→ springbone（物理）→
@@ -96,7 +96,7 @@ def convert(pmx_path, vrm_path, spec="1.0", scale_mode="auto",
     if model is None:
         model = pmxio.read_pmx(pmx_path)
     skeleton.fix_facing(model, _log)
-    base_dir = os.path.dirname(os.path.abspath(pmx_path))
+    base_dir = os.path.dirname(os.path.abspath(pmx_path)) if pmx_path else ""
     verts = model["vertices"]
     bones = model["bones"]
     faces = model["faces"]
@@ -228,7 +228,8 @@ def convert(pmx_path, vrm_path, spec="1.0", scale_mode="auto",
         flat = flat[:int(max_morphs)]
     mats = MaterialBuilder(model, base_dir, gb, is1, flat, outline=outline,
                            force_double_sided=force_double_sided,
-                           tex_opt=textures.Optimizer(tex_max, tex_jpeg), known_alpha=tex_alpha)
+                           tex_opt=textures.Optimizer(tex_max, tex_jpeg), known_alpha=tex_alpha,
+                           tex_files=tex_files, opaque_tex=opaque_tex)
     mats.prefetch(threads)
     prims, mat_gidx = mesh.build_primitives(model, xf, xf_dir, vpos, vnrm, vweights,
                                             reverse_winding, mats.make)

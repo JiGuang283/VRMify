@@ -75,11 +75,12 @@ def _target(outdir, raw, guid, fn):
     return os.path.join(outdir, os.path.dirname(rel), aux), rel, is_folder
 
 
-def unpack(src, outdir, list_only=False, verbose=True):
+def unpack(src, outdir, list_only=False, verbose=True, log=None):
     """解包到 outdir；verbose=False 时不逐个列出文件（界面 / 流水线自己记一行汇总）。
 
     一个资源的成员在包里是挨着的（asset、asset.meta、pathname、preview.png），落盘路径要等
     读到 pathname 才知道：之前的成员先留在内存里（最多一个资源的大小），读到它再按原顺序写出。"""
+    _emit = log or print
     if list_only:
         paths, sizes = {}, []
         for guid, fn, data in _members(src):
@@ -88,7 +89,7 @@ def unpack(src, outdir, list_only=False, verbose=True):
             elif fn == 'asset':
                 sizes.append((guid, len(data)))
         for guid, size in sizes:
-            print('%10d  %s' % (size, paths.get(guid, '?')))
+            _emit('%10d  %s' % (size, paths.get(guid, '?')))
         return 0
 
     if os.path.isdir(outdir):
@@ -106,7 +107,7 @@ def unpack(src, outdir, list_only=False, verbose=True):
         with open(dst, 'wb') as w:
             w.write(data)
         if verbose:
-            print('  %8.1f KB  %s' % (len(data) / 1024, os.path.relpath(dst, outdir)))
+            _emit('  %8.1f KB  %s' % (len(data) / 1024, os.path.relpath(dst, outdir)))
 
     for guid, fn, data in _members(src):
         if fn == 'pathname':
@@ -122,7 +123,7 @@ def unpack(src, outdir, list_only=False, verbose=True):
         for item in items:
             write(guid, *item)
     if verbose:
-        print('\n%d files -> %s' % (n, outdir))
+        _emit('\n%d files -> %s' % (n, outdir))
     return 0
 
 

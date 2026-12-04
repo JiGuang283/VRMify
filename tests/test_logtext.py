@@ -14,7 +14,7 @@ for _p in ("convert", "formats"):
 import logtext  # noqa: E402
 
 LOG_CALLS = {"log", "_log", "_l", "lg", "say", "warn", "_warn", "note", "_note"}
-PRINTS = {"fbx2pmx.py"}          # 转换时 print() 被转成日志（pipeline._LogWriter）
+PRINTS = set()                    # 所有转换器统一走 log 回调，不再通过 stdout 捕获
 SKIP = {"app.py"}                 # 启动器的控制台提示，不进日志
 # 几段拼起来的日志：句式在 TEMPLATES 里拆成了几条（「表情预设：%s」+「%s · 未找到：%s」）
 COMPOSITE = {"表情预设：%s%s"}

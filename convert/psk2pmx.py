@@ -14,7 +14,6 @@
 """
 import os
 import re
-import shutil
 import sys
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -23,6 +22,7 @@ for _sub in ("formats", "convert"):
     if os.path.isdir(_p) and _p not in sys.path:
         sys.path.insert(0, _p)
 
+import imgio
 import pskio
 import pmxio
 
@@ -141,17 +141,8 @@ _TEX_EXT = (".png", ".bmp", ".tga", ".jpg", ".jpeg", ".dds")
 
 
 def _copy_tex(src, dst, remove_alpha):
-    """拷贴图；remove_alpha 时复用 uemodel2pmx 那套去 alpha 逻辑。"""
-    if remove_alpha:
-        try:
-            import uemodel2pmx
-            r = uemodel2pmx._copy_texture(src, dst, True)
-            if r:
-                return r
-        except Exception:
-            pass
-    shutil.copyfile(src, dst)
-    return "copied"
+    """拷贴图；remove_alpha 时统一走 formats/imgio.py 去除 alpha 通道。"""
+    return imgio.copy_texture(src, dst, remove_alpha)
 
 
 def _find_texture(folder, mat_name):
@@ -224,12 +215,16 @@ def _warn_anchor_collision(out_path, log):
         % " / ".join(clash), "warn")
 
 
-def convert(path, out_path, scale_mode="mmd", log=None, name=None,
-            enable_edge=False, force_double_sided=False, textures=True,
-            keep_add_uv=True, remove_alpha=True, flip_winding="auto",
-            center=True, jp_bones=True, make_ik=True, export_morphs=True,
-            fbx_path=None):
-    """PSK/PSKX → PMX。返回统计 dict。"""
+def build_model(path, scale_mode="mmd", log=None, name=None,
+                enable_edge=False, force_double_sided=False, textures=True,
+                keep_add_uv=True, remove_alpha=True, flip_winding="auto",
+                center=True, jp_bones=True, make_ik=True, export_morphs=True,
+                out_dir=None):
+    """PSK/PSKX → 内存 PMX 模型字典（pmxio 格式）与元数据 meta。
+
+    out_dir=None 时不拷贝贴图、不写盘，返回源贴图路径表（meta["tex_files"]）
+    与需按不透明处理的贴图索引（meta["opaque_tex"]）。
+    """
     _l = log or _log_default
 
     m = pskio.read_psk(path)
@@ -555,9 +550,10 @@ def convert(path, out_path, scale_mode="mmd", log=None, name=None,
 
     # ---- 材质 + 贴图
     folder = os.path.dirname(os.path.abspath(path))
-    out_dir = os.path.dirname(os.path.abspath(out_path))
-    tex_dir = os.path.join(out_dir, "textures")
+    tex_dir = os.path.join(out_dir, "textures") if out_dir is not None else None
     pmx_textures = []
+    tex_files = {}
+    opaque_tex = set()
     tex_slot = {}
     n_linked = 0
 
@@ -565,7 +561,7 @@ def convert(path, out_path, scale_mode="mmd", log=None, name=None,
         if mat_name in tex_slot:
             return tex_slot[mat_name]
         real = _find_texture(folder, mat_name)
-        if real is None:
+        if real is None and out_dir is not None:
             real = _find_texture(out_dir, mat_name)
         if real is None:
             tex_slot[mat_name] = -1
@@ -574,16 +570,21 @@ def convert(path, out_path, scale_mode="mmd", log=None, name=None,
         if ext not in _TEX_EXT:
             tex_slot[mat_name] = -1
             return -1
-        dst = os.path.join(tex_dir, os.path.basename(real))
-        try:
-            os.makedirs(tex_dir, exist_ok=True)
-            _copy_tex(real, dst, remove_alpha)
-        except OSError:
-            tex_slot[mat_name] = -1
-            return -1
+        if tex_dir is not None:
+            dst = os.path.join(tex_dir, os.path.basename(real))
+            try:
+                os.makedirs(tex_dir, exist_ok=True)
+                _copy_tex(real, dst, remove_alpha)
+            except OSError:
+                tex_slot[mat_name] = -1
+                return -1
         pmx_textures.append("textures/" + os.path.basename(real))
-        tex_slot[mat_name] = len(pmx_textures) - 1
-        return tex_slot[mat_name]
+        idx = len(pmx_textures) - 1
+        tex_files[idx] = real
+        if remove_alpha:
+            opaque_tex.add(idx)
+        tex_slot[mat_name] = idx
+        return idx
 
     counts = [0] * nmats
     for _mi, _a, _b, _c in tri:
@@ -692,26 +693,46 @@ def convert(path, out_path, scale_mode="mmd", log=None, name=None,
     if not enable_edge:
         pmxio.strip_edges(model, force_double_sided=False)
 
-    size = pmxio.write_pmx(model, out_path)
-    _l("已写出 %s（%.2f MB）· 顶点 %d · 三角面 %d · 骨骼 %d · 材质 %d · 表情 %d"
-       % (os.path.basename(out_path), size / 1048576.0, len(pmx_verts),
-          len(pmx_faces) // 3, len(pmx_bones), len(pmx_materials),
-          len(pmx_morphs)), "ok")
-    _warn_anchor_collision(out_path, _l)
-
-    st = {"bytes": size, "vertices": len(pmx_verts),
+    st = {"bytes": 0, "vertices": len(pmx_verts),
           "tris": len(pmx_faces) // 3, "bones": len(pmx_bones),
           "materials": len(pmx_materials), "morphs": len(pmx_morphs),
           "textures": len(pmx_textures), "scale": scale}
+    meta = {"tex_files": tex_files, "opaque_tex": opaque_tex,
+            "stats": st, "title": title}
+    return model, meta
+
+
+def convert(path, out_path, scale_mode="mmd", log=None, name=None,
+            enable_edge=False, force_double_sided=False, textures=True,
+            keep_add_uv=True, remove_alpha=True, flip_winding="auto",
+            center=True, jp_bones=True, make_ik=True, export_morphs=True,
+            fbx_path=None):
+    """PSK/PSKX → PMX。返回统计 dict。"""
+    _l = log or _log_default
+    out_dir = os.path.dirname(os.path.abspath(out_path))
+    tex_dir = os.path.join(out_dir, "textures")
+    model, meta = build_model(
+        path, scale_mode=scale_mode, log=_l, name=name,
+        enable_edge=enable_edge, force_double_sided=force_double_sided,
+        textures=textures, keep_add_uv=keep_add_uv, remove_alpha=remove_alpha,
+        flip_winding=flip_winding, center=center, jp_bones=jp_bones,
+        make_ik=make_ik, export_morphs=export_morphs, out_dir=out_dir)
+    size = pmxio.write_pmx(model, out_path)
+    st = meta["stats"]
+    st["bytes"] = size
+    _l("已写出 %s（%.2f MB）· 顶点 %d · 三角面 %d · 骨骼 %d · 材质 %d · 表情 %d"
+       % (os.path.basename(out_path), size / 1048576.0, st["vertices"],
+          st["tris"], st["bones"], st["materials"], st["morphs"]), "ok")
+    _warn_anchor_collision(out_path, _l)
 
     if fbx_path:
         try:
             import fbxout
             st["fbx"] = fbxout.export_model(
-                fbx_path, pmx_verts, pmx_faces, pmx_materials,
-                pmx_bones, pmx_morphs,
+                fbx_path, model["vertices"], model["faces"], model["materials"],
+                model["bones"], model["morphs"],
                 mirror_z=True, reverse_winding=True, tex_dir=tex_dir,
-                log=_l, name=title)
+                log=_l, name=meta["title"])
             _l("已写出 %s（ASCII FBX 7.4 · %.2f MB）"
                % (os.path.basename(fbx_path),
                   st["fbx"]["bytes"] / 1048576.0), "ok")

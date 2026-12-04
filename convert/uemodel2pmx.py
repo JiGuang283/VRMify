@@ -34,7 +34,6 @@ UEFormat 是 FortnitePorting / FModel / CUE4Parse 生态的公开交换格式
 import argparse
 import json
 import os
-import shutil
 import sys
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -42,6 +41,7 @@ for _p in (_HERE, os.path.join(os.path.dirname(_HERE), "formats")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import imgio          # noqa: E402
 import pmxio          # noqa: E402
 import uemodelio      # noqa: E402
 
@@ -51,31 +51,6 @@ def _log_default(msg, tag=None):
         print(msg)
     except UnicodeEncodeError:
         print(msg.encode("utf-8", "replace").decode("ascii", "replace"))
-
-
-# --------------------------------------------------------------- 矩阵 / 四元 --
-def _qmat(q):
-    x, y, z, w = q
-    n = (x * x + y * y + z * z + w * w) ** 0.5 or 1.0
-    x, y, z, w = x / n, y / n, z / n, w / n
-    return [[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
-            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
-            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]]
-
-
-def _mm(a, b):
-    return [[a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j]
-             for j in range(3)] for i in range(3)]
-
-
-def _mv(m, v):
-    return (m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
-            m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
-            m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2])
-
-
-def _add(a, b):
-    return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
 
 
 # --------------------------------------------------------------- 贴图关联 --
@@ -191,23 +166,8 @@ def _uniq(name, used):
 
 
 def _copy_texture(src, dst, remove_alpha):
-    """拷贴图；remove_alpha 时写成不透明 RGB。
-
-    **UE 的贴图 alpha 几乎都是数据遮罩而不是透明度**（实测本样本 Face_D 里
-    alpha=255 的像素是 0 个、Cloth_D 只有 165 个）——原样拷进 MMD 会因为
-    「MMD 把贴图 alpha 当透明」而整个模型几乎全透。所以 UE 路径默认去 alpha。
-    复用 fbx2pmx 里那套（有 Pillow 用 Pillow，否则纯标准库解 PNG/TGA）。
-    """
-    if remove_alpha:
-        try:
-            import fbx2pmx
-            r = fbx2pmx._strip_alpha(src, dst)
-            if r:
-                return r
-        except Exception:
-            pass
-    shutil.copyfile(src, dst)
-    return "copied"
+    """拷贴图；remove_alpha 时写成不透明 RGB（UE 贴图的 alpha 多为数据遮罩而非透明）。"""
+    return imgio.copy_texture(src, dst, remove_alpha)
 
 
 # --------------------------------------------------------------------- 主体 --
@@ -255,43 +215,6 @@ def _bone_tokens(nm):
         s0 = {"lf": "l", "left": "l", "rt": "r", "right": "r"}.get(s0, s0)
         body.append(s0)
     return tuple(body)
-
-
-def _bone_world(m):
-    """骨骼局部坐标（T·R·S，父左乘）→ 源世界坐标列表。与主体同一套公式。"""
-    n = len(m.skeleton.bones)
-    world = [None] * n
-    state = [0] * n
-
-    def build(i, depth=0):
-        if i < 0 or i >= n or state[i] == 2 or depth > 512:
-            return
-        b = m.skeleton.bones[i]
-        if state[i] == 1:                 # 环：当根处理
-            world[i] = (_qmat(b.rot), tuple(b.pos))
-            state[i] = 2
-            return
-        state[i] = 1
-        p = b.parent
-        if p < 0 or p >= n:
-            world[i] = (_qmat(b.rot), tuple(b.pos))
-        else:
-            build(p, depth + 1)
-            pr, pt = world[p]
-            if pr is None:
-                world[i] = (_qmat(b.rot), tuple(b.pos))
-            else:
-                world[i] = (_mm(pr, _qmat(b.rot)),
-                            _add(_mv(pr, b.pos), pt))
-        state[i] = 2
-
-    for i in range(n):
-        build(i)
-    for i in range(n):
-        if world[i] is None:
-            world[i] = (_qmat(m.skeleton.bones[i].rot),
-                        tuple(m.skeleton.bones[i].pos))
-    return [world[i][1] for i in range(n)]
 
 
 # 「部件文件」自带的、指明它挂在参考模型哪个位置的调节骨。命名是各家约定，
@@ -352,24 +275,6 @@ def _bone_alias(nm):
     return al
 
 
-def _bone_spread(m):
-    """骨骼世界坐标的包围盒对角线长度（源 cm）。用来判断「这是整身还是部件」。
-
-    整身模型骨架铺开（脚 0 → 头 ~150cm），对角线上百 cm；
-    局部空间部件（如头骨局部）骨架挤在原点附近，对角线很小。
-    """
-    ws = _bone_world(m)
-    if not ws:
-        return 0.0
-    xs = [p[0] for p in ws]
-    ys = [p[1] for p in ws]
-    zs = [p[2] for p in ws]
-    dx = max(xs) - min(xs)
-    dy = max(ys) - min(ys)
-    dz = max(zs) - min(zs)
-    return (dx * dx + dy * dy + dz * dz) ** 0.5
-
-
 def _bbox_diag(m):
     """第 0 个 LOD 顶点包围盒对角线长度（源 cm），用于「部件是否已落在参考内」。"""
     if not m.lods:
@@ -410,8 +315,8 @@ def find_align_offset(part, ref, log=None):
     _l = log or _log_default
     pn = [b.name or "" for b in part.skeleton.bones]
     rn = [b.name or "" for b in ref.skeleton.bones]
-    pw = _bone_world(part)
-    rw = _bone_world(ref)
+    pw = uemodelio.bone_world(part)
+    rw = uemodelio.bone_world(ref)
 
     # 参考模型：多级索引（全名 / 去前后缀 / 归一化别名 / token 序列）→ 骨世界坐标
     idx_exact, idx_alias = {}, {}
@@ -500,8 +405,8 @@ def find_align_offset(part, ref, log=None):
     #
     #  ① 参考骨架的铺开程度必须明显大于部件（整身 150cm vs 部件几十 cm）；
     #  ② 若参考的骨架反而比部件还挤，说明参考自己就是局部空间的部件 → 拒绝。
-    p_spread = _bone_spread(part)
-    r_spread = _bone_spread(ref)
+    p_spread = uemodelio.bone_spread(part)
+    r_spread = uemodelio.bone_spread(ref)
     if p_spread > 0 and r_spread < p_spread * 0.8:
         _l("对齐：参考模型的骨架跨度 %.1f cm，小于本文件的 %.1f cm，"
            "参考模型本身可能是部件（参考与部件可能选反了），已跳过对齐"
@@ -514,16 +419,16 @@ def find_align_offset(part, ref, log=None):
     return avg, len(lst), len(pn)
 
 
-def convert(path, out_path, scale_mode="fixed", lod_index=0, log=None,
-            name=None, enable_edge=False, force_double_sided=False,
-            textures=True, keep_add_uv=True, fbx_path=None,
-            remove_alpha=True, flip_winding="auto", center=True,
-            align_to=None):
-    """uemodel → PMX。返回统计 dict。fbx_path 非空时同时导出 ASCII FBX。
+def build_model(path, scale_mode="fixed", lod_index=0, log=None,
+                name=None, enable_edge=False, force_double_sided=False,
+                textures=True, keep_add_uv=True, remove_alpha=True,
+                flip_winding="auto", center=True, align_to=None,
+                out_dir=None):
+    """uemodel → 内存 PMX 模型字典（pmxio 格式）与元数据 meta。
 
-    align_to：可选，参考模型（整身 .uemodel）路径。给了就把本文件当成
-    「挂在参考模型某处的部件」，按自带的 *_adjust 骨与参考模型同名骨求平移，
-    把它放回参考模型的世界位置（见 `find_align_offset` 的说明）。
+    out_dir=None 时不拷贝贴图、不写盘，返回源贴图路径表（meta["tex_files"]）
+    和需按不透明处理的贴图索引（meta["opaque_tex"]），供转 VRM 直接内存消费；
+    out_dir 非空时同时将贴图拷入 out_dir/textures/（供 convert() 写 PMX 用）。
     """
     _l = log or _log_default
 
@@ -643,42 +548,7 @@ def convert(path, out_path, scale_mode="fixed", lod_index=0, log=None,
 
     src_bones = m.skeleton.bones
     n_src = len(src_bones)
-
-    # 世界矩阵（局部 = T·R·S，父亲左乘）
-    world = [None] * n_src
-    state = [0] * n_src
-
-    def build(i, depth=0):
-        if i < 0 or i >= n_src or state[i] == 2 or depth > 512:
-            return
-        if state[i] == 1:               # 环：当成根处理，别死循环
-            q = _qmat(src_bones[i].rot)
-            world[i] = (q, tuple(src_bones[i].pos))
-            state[i] = 2
-            return
-        state[i] = 1
-        b = src_bones[i]
-        p = b.parent
-        if p < 0 or p >= n_src:
-            world[i] = (_qmat(b.rot), tuple(b.pos))
-        else:
-            build(p, depth + 1)
-            pr, pt = world[p]
-            if pr is None:
-                world[i] = (_qmat(b.rot), tuple(b.pos))
-            else:
-                r = _mm(pr, _qmat(b.rot))
-                t = _add(_mv(pr, b.pos), pt)
-                world[i] = (r, t)
-        state[i] = 2
-
-    for i in range(n_src):
-        build(i)
-    for i in range(n_src):
-        if world[i] is None:
-            world[i] = (_qmat(src_bones[i].rot), tuple(src_bones[i].pos))
-
-    bone_pos = [sp(world[i][1]) for i in range(n_src)]
+    bone_pos = [sp(p) for p in uemodelio.bone_world(m)]
 
     # ---- 骨骼顺序：DFS，保证父在子前面（PMXEditor 的骨顺表依赖这个）
     kids = [[] for _ in range(n_src)]
@@ -817,10 +687,11 @@ def convert(path, out_path, scale_mode="fixed", lod_index=0, log=None,
 
     # ---- 材质 + 贴图
     folder = os.path.dirname(os.path.abspath(path))
-    out_dir = os.path.dirname(os.path.abspath(out_path))
-    tex_dir = os.path.join(out_dir, "textures")
+    tex_dir = os.path.join(out_dir, "textures") if out_dir is not None else None
     idx_dir = _FolderIndex(folder)
     pmx_textures = []
+    tex_files = {}
+    opaque_tex = set()
     tex_slot = {}
     copied = []
     n_linked = 0
@@ -844,16 +715,21 @@ def convert(path, out_path, scale_mode="fixed", lod_index=0, log=None,
         ext = os.path.splitext(real)[1].lower()
         dst_name = name + (ext if ext in (".png", ".tga", ".bmp", ".jpg",
                                           ".jpeg", ".dds") else ".png")
-        try:
-            os.makedirs(tex_dir, exist_ok=True)
-            _copy_texture(src, os.path.join(tex_dir, dst_name), remove_alpha)
-        except OSError:
-            tex_slot[name] = -1
-            return -1
+        if tex_dir is not None:
+            try:
+                os.makedirs(tex_dir, exist_ok=True)
+                _copy_texture(src, os.path.join(tex_dir, dst_name), remove_alpha)
+            except OSError:
+                tex_slot[name] = -1
+                return -1
+            copied.append(dst_name)
         pmx_textures.append("textures/" + dst_name)
-        copied.append(dst_name)
-        tex_slot[name] = len(pmx_textures) - 1
-        return tex_slot[name]
+        idx = len(pmx_textures) - 1
+        tex_files[idx] = src
+        if remove_alpha:
+            opaque_tex.add(idx)
+        tex_slot[name] = idx
+        return idx
 
     pmx_materials = []
     expect = 0
@@ -924,9 +800,14 @@ def convert(path, out_path, scale_mode="fixed", lod_index=0, log=None,
     # PMX→VRM 也会把面段整体错位。
     for x in pmx_materials:
         x["faces"] = int(x["faces"]) * 3
-    _l("材质：%d 个 · 关联到贴图 %d 个 · 拷贝贴图 %d 张%s"
-       % (len(pmx_materials), n_linked, len(copied),
-          "" if not noncontig else "（注意：%d 个材质的面区间不连续）" % noncontig))
+    if tex_dir is not None:
+        _l("材质：%d 个 · 关联到贴图 %d 个 · 拷贝贴图 %d 张%s"
+           % (len(pmx_materials), n_linked, len(copied),
+              "" if not noncontig else "（注意：%d 个材质的面区间不连续）" % noncontig))
+    else:
+        _l("材质：%d 个 · 关联到贴图 %d 个%s"
+           % (len(pmx_materials), n_linked,
+              "" if not noncontig else "（注意：%d 个材质的面区间不连续）" % noncontig))
 
     # ---- 表情（MORPHTARGETS → PMX 顶点表情）
     # UEFormat 规范：struct FMorphData { FVector PositionDelta; FVector TangentZDelta;
@@ -991,35 +872,60 @@ def convert(path, out_path, scale_mode="fixed", lod_index=0, log=None,
     model["add_uv"] = len(extra) if extra else 0
     if not enable_edge:
         pmxio.strip_edges(model, force_double_sided=False)
-
-    size = pmxio.write_pmx(model, out_path)
-    _l("已写出 %s（%.2f MB）· 顶点 %d · 三角面 %d · 骨骼 %d · 材质 %d · 表情 %d"
-       % (os.path.basename(out_path), size / 1048576.0, len(pmx_verts),
-          len(pmx_faces) // 3, len(pmx_bones), len(pmx_materials),
-          len(pmx_morphs)), "ok")
     if n_weights_dropped:
         _l("提示：%d 条第 5 及以后的骨骼权重被丢弃（PMX 最多 4 根）"
            % n_weights_dropped, "info")
 
     # height = **输出 PMX 里**的真实高度（源高度 × scale），不是源高度本身：
     # 之前写成 hi_y-lo_y，mmd 模式下会误报成源高度，容易让人以为缩放没生效。
-    st = {"bytes": size, "vertices": len(pmx_verts),
+    st = {"bytes": 0, "vertices": len(pmx_verts),
           "tris": len(pmx_faces) // 3, "bones": len(pmx_bones),
           "materials": len(pmx_materials), "morphs": len(pmx_morphs),
           "textures": len(pmx_textures), "scale": scale, "lod": lod_index,
           "height": (hi_y - lo_y) * scale, "src_height": src_h,
           "align_off": align_off,
           "aligned": align_off != (0.0, 0.0, 0.0)}
+    meta = {"tex_files": tex_files, "opaque_tex": opaque_tex,
+            "stats": st, "title": title}
+    return model, meta
+
+
+def convert(path, out_path, scale_mode="fixed", lod_index=0, log=None,
+            name=None, enable_edge=False, force_double_sided=False,
+            textures=True, keep_add_uv=True, fbx_path=None,
+            remove_alpha=True, flip_winding="auto", center=True,
+            align_to=None):
+    """uemodel → PMX。返回统计 dict。fbx_path 非空时同时导出 ASCII FBX。
+
+    align_to：可选，参考模型（整身 .uemodel）路径。给了就把本文件当成
+    「挂在参考模型某处的部件」，按自带的 *_adjust 骨与参考模型同名骨求平移，
+    把它放回参考模型的世界位置（见 `find_align_offset` 的说明）。
+    """
+    _l = log or _log_default
+    out_dir = os.path.dirname(os.path.abspath(out_path))
+    tex_dir = os.path.join(out_dir, "textures")
+    model, meta = build_model(
+        path, scale_mode=scale_mode, lod_index=lod_index, log=_l, name=name,
+        enable_edge=enable_edge, force_double_sided=force_double_sided,
+        textures=textures, keep_add_uv=keep_add_uv, remove_alpha=remove_alpha,
+        flip_winding=flip_winding, center=center, align_to=align_to,
+        out_dir=out_dir)
+    size = pmxio.write_pmx(model, out_path)
+    st = meta["stats"]
+    st["bytes"] = size
+    _l("已写出 %s（%.2f MB）· 顶点 %d · 三角面 %d · 骨骼 %d · 材质 %d · 表情 %d"
+       % (os.path.basename(out_path), size / 1048576.0, st["vertices"],
+          st["tris"], st["bones"], st["materials"], st["morphs"]), "ok")
 
     # ---- 可选：同时导出 FBX（与 PMX 同一姿势，Y-up 右手系，便于进 Blender/UE）
     if fbx_path:
         try:
             import fbxout
             st["fbx"] = fbxout.export_model(
-                fbx_path, pmx_verts, pmx_faces, pmx_materials,
-                pmx_bones, pmx_morphs,
+                fbx_path, model["vertices"], model["faces"], model["materials"],
+                model["bones"], model["morphs"],
                 mirror_z=True, reverse_winding=True, tex_dir=tex_dir,
-                log=_l, name=title)
+                log=_l, name=meta["title"])
             _l("已写出 %s（ASCII FBX 7.4 · %.2f MB）"
                % (os.path.basename(fbx_path),
                   st["fbx"]["bytes"] / 1048576.0), "ok")

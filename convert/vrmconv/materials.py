@@ -8,6 +8,7 @@ import io
 import math
 import os
 
+import imgio
 import vrmio
 
 ALPHA_GRID = 1024     # 统计 UV 覆盖区域的透明度时，贴图 alpha 缩到的最长边（像素）
@@ -262,11 +263,14 @@ class MaterialBuilder:
     """
 
     def __init__(self, model, base_dir, gb, is1, flat, outline=False, force_double_sided=False,
-                 tex_opt=None, known_alpha=None):
+                 tex_opt=None, known_alpha=None, tex_files=None, opaque_tex=None):
         self.model = model
         self.tex_opt = tex_opt           # textures.Optimizer：嵌入前缩小 / 转 JPEG（None = 原样）
         # {贴图文件的 normcase 绝对路径: png_alpha_stats 结果}：调用方已经统计过的（FBX 转换时解过）
         self.known_alpha = known_alpha or {}
+        # 非 PMX 内存直通路径直传的源贴图路径表与「应按不透明处理」的贴图序号集合
+        self.tex_files = tex_files or {}
+        self.opaque_tex = set(opaque_tex or ())
         self._pre = {}                   # prefetch 提前读好的贴图：PMX 贴图序号 → _load 的结果
         self.base_dir = base_dir
         self.finder = vrmio.TextureFinder(base_dir)
@@ -301,9 +305,16 @@ class MaterialBuilder:
                     self.morph_min_alpha[mi_] = min(self.morph_min_alpha.get(mi_, 1.0), r[0][3])
                     self.morph_max_alpha[mi_] = max(self.morph_max_alpha.get(mi_, 0.0), r[0][3])
 
+    def _find_info(self, idx):
+        """PMX 贴图序号 → (磁盘上的文件路径, 'exact' | 'moved' | None)。优先用调用方直传的 tex_files。"""
+        p = self.tex_files.get(idx)
+        if p:
+            return p, "exact"
+        return self.finder.find(self.model["textures"][idx])
+
     def _find(self, idx):
         """PMX 贴图序号 → 磁盘上的文件路径（找不到为 None；查找规则见 vrmio.TextureFinder）。"""
-        return self.finder.find(self.model["textures"][idx])[0]
+        return self._find_info(idx)[0]
 
     def _load(self, idx):
         """PMX 贴图序号 → (原图数据, mime, 透明统计, 瘦身后的 (数据, mime), 缩小的 alpha)，读不了为 None。
@@ -312,10 +323,15 @@ class MaterialBuilder:
         data, mime = vrmio.load_texture(c) if c else (None, None)
         if not data:
             return None
-        # 透明度统计用原图（瘦身后可能已是 JPEG）；只有完全不透明的贴图才会转 JPEG，结论不变
-        key = os.path.normcase(os.path.abspath(c))
-        alpha = self.known_alpha[key] if key in self.known_alpha else vrmio.png_alpha_stats(data)
-        grid = _alpha_grid(data) if alpha and alpha[0] and alpha[1] >= alpha[0] * 0.001 else None
+        if idx in self.opaque_tex:
+            data, mime = imgio.strip_alpha_bytes(data, mime)
+            alpha = None
+            grid = None
+        else:
+            # 透明度统计用原图（瘦身后可能已是 JPEG）；只有完全不透明的贴图才会转 JPEG，结论不变
+            key = os.path.normcase(os.path.abspath(c))
+            alpha = self.known_alpha[key] if key in self.known_alpha else vrmio.png_alpha_stats(data)
+            grid = _alpha_grid(data) if alpha and alpha[0] and alpha[1] >= alpha[0] * 0.001 else None
         slim = self.tex_opt.process(data, mime) if self.tex_opt is not None else (data, mime)
         return data, mime, alpha, slim, grid
 
@@ -344,7 +360,7 @@ class MaterialBuilder:
             return self.img_cache[idx]
         got = self._pre.pop(idx) if idx in self._pre else self._load(idx)
         rel = self.model["textures"][idx]
-        path, how = self.finder.find(rel)
+        path, how = self._find_info(idx)
         if path is None:
             self.tex_missing.add(rel)
         elif got is None:

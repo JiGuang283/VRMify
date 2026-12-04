@@ -13,6 +13,11 @@ import os
 import struct
 import zlib
 
+try:
+    import imgio
+except ImportError:
+    from . import imgio
+
 GLB_MAGIC = 0x46546C67          # "glTF"
 CHUNK_JSON = 0x4E4F534A         # "JSON"
 CHUNK_BIN = 0x004E4942          # "BIN\0"
@@ -267,16 +272,10 @@ def encode_png(width, height, rows_rgba):
     for r in rows_rgba:
         raw.append(0)
         raw += r
-
-    def chunk(typ, data):
-        return (struct.pack(">I", len(data)) + typ + data +
-                struct.pack(">I", zlib.crc32(typ + data) & 0xFFFFFFFF))
-
-    out = bytearray(b"\x89PNG\r\n\x1a\n")
-    out += chunk(b"IHDR", struct.pack(">IIBBBBB", width, height,
-                                      8, 6, 0, 0, 0))
-    out += chunk(b"IDAT", zlib.compress(bytes(raw), 6))
-    out += chunk(b"IEND", b"")
+    out = bytearray(imgio.PNG_MAGIC)
+    out += imgio.png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+    out += imgio.png_chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+    out += imgio.png_chunk(b"IEND", b"")
     return bytes(out)
 
 
@@ -696,26 +695,8 @@ def decode_rgba(data, max_pixels=4 << 20):
     prev = bytearray(stride)
     for y in range(h):
         base = y * (stride + 1)
-        f = raw[base]
         out = bytearray(raw[base + 1:base + 1 + stride])
-        if f == 1:
-            for x in range(bpp, stride):
-                out[x] = (out[x] + out[x - bpp]) & 255
-        elif f == 2:
-            for x in range(stride):
-                out[x] = (out[x] + prev[x]) & 255
-        elif f == 3:
-            for x in range(stride):
-                left = out[x - bpp] if x >= bpp else 0
-                out[x] = (out[x] + ((left + prev[x]) >> 1)) & 255
-        elif f == 4:
-            for x in range(stride):
-                a = out[x - bpp] if x >= bpp else 0
-                b = prev[x]
-                c = prev[x - bpp] if x >= bpp else 0
-                pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
-                out[x] = (out[x] + (a if pa <= pb and pa <= pc
-                                    else (b if pb <= pc else c))) & 255
+        imgio.png_unfilter(raw[base], out, prev, bpp)
         prev = out
         if ct == 6:
             rows.append([tuple(out[i:i + 4]) for i in range(0, stride, 4)])
@@ -731,17 +712,7 @@ def decode_rgba(data, max_pixels=4 << 20):
     return w, h, rows
 
 
-def png_alpha_stats_image(im):
-    """已经用 Pillow 打开的 PNG → 和 png_alpha_stats 相同的结果（解码时出错会抛异常）。
-    FBX 转换判断透明时已经解过一遍贴图，用它算好交给后面的 PMX → VRM，不用再解一遍。"""
-    if im.mode in ("RGBA", "LA", "PA"):
-        a = im.getchannel("A")
-    elif im.mode == "P" and "transparency" in im.info:
-        a = im.convert("RGBA").getchannel("A")
-    else:
-        return None                                # 没有 alpha（tRNS 色键和纯 Python 版一样忽略）
-    h = a.histogram()
-    return (sum(h), sum(h[:250]), sum(h[11:245]))
+png_alpha_stats_image = imgio.png_alpha_stats_image
 
 
 def _png_alpha_stats_pil(data):

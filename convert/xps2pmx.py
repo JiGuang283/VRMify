@@ -259,11 +259,14 @@ def _copy_tex(src, dst):
 
 
 # ------------------------------------------------------------------- 主体 ----
-def convert(path, out_path, scale_mode="mmd", log=None, name=None,
-            enable_edge=False, force_double_sided=False, textures=True,
-            center=True, jp_bones=True, make_ik=True, hide_unused=True,
-            all_double_sided=True, fbx_path=None):
-    """XPS / XNALara → PMX。返回统计 dict。"""
+def build_model(path, scale_mode="mmd", log=None, name=None,
+                enable_edge=False, force_double_sided=False, textures=True,
+                center=True, jp_bones=True, make_ik=True, hide_unused=True,
+                all_double_sided=True, out_dir=None):
+    """XPS / XNALara → 内存 PMX 模型字典（pmxio 格式）与元数据 meta。
+
+    out_dir=None 时不拷贝贴图、不写盘，返回源贴图路径表（meta["tex_files"]）。
+    """
     _l = log or _log_default
 
     m = xpsio.read_xps(path, log=_l)
@@ -573,9 +576,9 @@ def convert(path, out_path, scale_mode="mmd", log=None, name=None,
 
     # ---- 材质 + 贴图
     folder = os.path.dirname(os.path.abspath(path))
-    out_dir = os.path.dirname(os.path.abspath(out_path))
-    tex_dir = os.path.join(out_dir, "textures")
+    tex_dir = os.path.join(out_dir, "textures") if out_dir is not None else None
     pmx_textures = []
+    tex_files = {}
     tex_slot = {}
     n_linked = 0
     n_missing = []
@@ -593,19 +596,22 @@ def convert(path, out_path, scale_mode="mmd", log=None, name=None,
             tex_slot[key] = -1
             return -1
         dst_name = os.path.basename(real)
-        dst = os.path.join(tex_dir, dst_name)
-        try:
-            os.makedirs(tex_dir, exist_ok=True)
-            if not os.path.isfile(dst):
-                _copy_tex(real, dst)
-        except OSError:
-            tex_slot[key] = -1
-            return -1
+        if tex_dir is not None:
+            dst = os.path.join(tex_dir, dst_name)
+            try:
+                os.makedirs(tex_dir, exist_ok=True)
+                if not os.path.isfile(dst):
+                    _copy_tex(real, dst)
+            except OSError:
+                tex_slot[key] = -1
+                return -1
         rel = "textures/" + dst_name
         if rel not in pmx_textures:
             pmx_textures.append(rel)
-        tex_slot[key] = pmx_textures.index(rel)
-        return tex_slot[key]
+        idx = pmx_textures.index(rel)
+        tex_files[idx] = real
+        tex_slot[key] = idx
+        return idx
 
     counts = [0] * max(1, nmats)
     for mi, _a, _b, _c in tri:
@@ -697,24 +703,44 @@ def convert(path, out_path, scale_mode="mmd", log=None, name=None,
     if not enable_edge:
         pmxio.strip_edges(model, force_double_sided=False)
 
-    size = pmxio.write_pmx(model, out_path)
-    _l("已写出 %s（%.2f MB）· 顶点 %d · 三角面 %d · 骨骼 %d · 材质 %d"
-       % (os.path.basename(out_path), size / 1048576.0, len(pmx_verts),
-          len(pmx_faces) // 3, len(pmx_bones), len(pmx_materials)), "ok")
-
-    st = {"bytes": size, "vertices": len(pmx_verts),
+    st = {"bytes": 0, "vertices": len(pmx_verts),
           "tris": len(pmx_faces) // 3, "bones": len(pmx_bones),
           "materials": len(pmx_materials), "morphs": 0,
           "textures": len(pmx_textures), "scale": scale}
+    meta = {"tex_files": tex_files, "opaque_tex": set(),
+            "stats": st, "title": title}
+    return model, meta
+
+
+def convert(path, out_path, scale_mode="mmd", log=None, name=None,
+            enable_edge=False, force_double_sided=False, textures=True,
+            center=True, jp_bones=True, make_ik=True, hide_unused=True,
+            all_double_sided=True, fbx_path=None):
+    """XPS / XNALara → PMX。返回统计 dict。"""
+    _l = log or _log_default
+    out_dir = os.path.dirname(os.path.abspath(out_path))
+    tex_dir = os.path.join(out_dir, "textures")
+    model, meta = build_model(
+        path, scale_mode=scale_mode, log=_l, name=name,
+        enable_edge=enable_edge, force_double_sided=force_double_sided,
+        textures=textures, center=center, jp_bones=jp_bones,
+        make_ik=make_ik, hide_unused=hide_unused,
+        all_double_sided=all_double_sided, out_dir=out_dir)
+    size = pmxio.write_pmx(model, out_path)
+    st = meta["stats"]
+    st["bytes"] = size
+    _l("已写出 %s（%.2f MB）· 顶点 %d · 三角面 %d · 骨骼 %d · 材质 %d"
+       % (os.path.basename(out_path), size / 1048576.0, st["vertices"],
+          st["tris"], st["bones"], st["materials"]), "ok")
 
     if fbx_path:
         try:
             import fbxout
             st["fbx"] = fbxout.export_model(
-                fbx_path, pmx_verts, pmx_faces, pmx_materials,
-                pmx_bones, [],
+                fbx_path, model["vertices"], model["faces"], model["materials"],
+                model["bones"], [],
                 mirror_z=True, reverse_winding=True, tex_dir=tex_dir,
-                log=_l, name=title)
+                log=_l, name=meta["title"])
             _l("已写出 %s（ASCII FBX 7.4 · %.2f MB）"
                % (os.path.basename(fbx_path),
                   st["fbx"]["bytes"] / 1048576.0), "ok")

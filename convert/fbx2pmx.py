@@ -51,7 +51,6 @@ import argparse
 import math
 import os
 import shutil
-import struct
 import sys
 
 # 让 `python convert/fbx2pmx.py ...` 也能直接跑：脚本自己所在目录（convert/）和同级的
@@ -62,8 +61,9 @@ for _p in (_HERE, os.path.join(os.path.dirname(_HERE), "formats")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 import fbx_reader as fbx
+import imgio
+import pmxio
 import unityasset
-import vrmio
 
 
 # --------------------------------------------------- 贴图 alpha / 朝向 ------
@@ -673,71 +673,6 @@ class Scene:
                                     "indexes": indexes, "deltas": deltas})
 
 
-class PmxWriter:
-    #: 文本编码：0 = UTF-16LE（MMD 只认这一种），1 = UTF-8
-    ENC = 0
-
-    def __init__(self, indices=(2, 1, 2, 2, 1, 1)):
-        self.buf = bytearray()
-        self.vi, self.ti, self.mi, self.bi, self.moi, self.ri = indices
-
-    # -- primitives
-    def i32(self, v):
-        self.buf += struct.pack("<i", v)
-
-    def f32(self, v):
-        self.buf += struct.pack("<f", v)
-
-    def text(self, s):
-        # MMD 不支持 UTF-8 的 PMX（原版提示：MMDではエンコード方式がUTF16の
-        # PMXファイルしか読み込めません），所以这里必须写 UTF-16LE。
-        b = s.encode("utf-16-le" if self.ENC == 0 else "utf-8")
-        self.i32(len(b))
-        self.buf += b
-
-    def idx(self, v, size):
-        if size == 1:
-            self.buf += struct.pack("<b", v)
-        elif size == 2:
-            self.buf += struct.pack("<h", v)
-        else:
-            self.i32(v)
-
-    def uidx(self, v, size):
-        if size == 1:
-            self.buf += struct.pack("<B", v)
-        elif size == 2:
-            self.buf += struct.pack("<H", v)
-        else:
-            self.buf += struct.pack("<I", v)
-
-    def header(self, name, name_en, comment, comment_en):
-        self.buf += b"PMX "
-        self.f32(2.0)
-        self.buf += bytes([8])
-        # globals: [文本编码, 追加UV, 顶点/贴图/材质/骨骼/表情/刚体索引宽度]
-        self.buf += bytes([self.ENC, 0, self.vi, self.ti, self.mi, self.bi,
-                           self.moi, self.ri])
-        self.text(name)
-        self.text(name_en)
-        self.text(comment)
-        self.text(comment_en)
-
-
-def pick_index_size(count, signed=True):
-    if signed:
-        if count <= 127:
-            return 1
-        if count <= 32767:
-            return 2
-        return 4
-    if count <= 255:
-        return 1
-    if count <= 65535:
-        return 2
-    return 4
-
-
 # ------------------------------------------------------------- converter ----
 
 def _cp_index(pvi, i):
@@ -901,156 +836,27 @@ def _find_file(root, basename, limit=60000):
     while stack:
         d = stack.pop()
         try:
-            entries = os.scandir(d)
+            with os.scandir(d) as entries:
+                dirs = []
+                for e in entries:
+                    count += 1
+                    if count > limit:
+                        return None
+                    if e.is_dir():
+                        dirs.append(os.path.join(d, e.name))
+                    elif e.name == basename:
+                        return os.path.join(d, e.name)
         except OSError:
             continue
-        dirs = []
-        for e in entries:
-            count += 1
-            if count > limit:
-                return None
-            if e.is_dir():
-                dirs.append(os.path.join(d, e.name))
-            elif e.name == basename:
-                return os.path.join(d, e.name)
         stack.extend(dirs)
     return None
 
 
 # ----------------------------------------------------------------- alpha ----
-# Remove the alpha channel from a texture image.  Returns one of:
-#   "stripped"  - had alpha, now written as opaque RGB
-#   "no_alpha"  - no alpha (copied verbatim)
-#   False       - decode/encode failed; the caller copies the file as-is
-# Pillow is preferred; a tiny built-in PNG/TGA reader is the fallback so the
-# feature works even when Pillow is not installed (the GUI runs on plain Python).
-
-def _decode_png_rgba(src):
-    """纯标准库 PNG 解码 → (width, height, RGBA bytes)，失败返回 None。
-
-    只处理 8bit、非隔行的 0/2/3/4/6 型（MMD 用得到的贴图都在这个范围内）。
-    alpha 统计要走这里，是因为 GUI 可能跑在没有 Pillow 的解释器上。
-    """
-    import zlib
-    try:
-        with open(src, "rb") as f:
-            data = f.read()
-    except OSError:
-        return None
-    if data[:8] != b"\x89PNG\r\n\x1a\n":
-        return None
-    pos = 8
-    width = height = bit_depth = color_type = interlace = None
-    idat = bytearray()
-    plte = None
-    trns = None
-    while pos + 8 <= len(data):
-        ln = struct.unpack(">I", data[pos:pos + 4])[0]
-        typ = data[pos + 4:pos + 8]
-        cdata = data[pos + 8:pos + 8 + ln]
-        if typ == b"IHDR" and len(cdata) >= 13:
-            width, height, bit_depth, color_type, _c, _f, interlace = \
-                struct.unpack(">IIBBBBB", cdata[:13])
-        elif typ == b"IDAT":
-            idat += cdata
-        elif typ == b"PLTE":
-            plte = cdata
-        elif typ == b"tRNS":
-            trns = cdata
-        pos += 12 + ln
-    if not width or not height or interlace or bit_depth != 8 \
-            or color_type not in (0, 2, 3, 4, 6):
-        return None
-    try:
-        raw = zlib.decompress(bytes(idat))
-    except Exception:
-        return None
-    ch_in = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color_type]
-    stride = width * ch_in
-    if len(raw) < height * (stride + 1):
-        return None
-    prev = bytearray(stride)
-    rows = []
-    p = 0
-    for _ in range(height):
-        ftype = raw[p]
-        p += 1
-        line = bytearray(raw[p:p + stride])
-        p += stride
-        _png_unfilter(ftype, line, prev, ch_in)
-        rows.append(line)
-        prev = line
-    out = bytearray(width * height * 4)
-    for y in range(height):
-        line = rows[y]
-        base = y * width * 4
-        if color_type == 6:
-            out[base:base + width * 4] = line
-        elif color_type == 2:
-            for x in range(width):
-                out[base + x * 4:base + x * 4 + 3] = line[x * 3:x * 3 + 3]
-                out[base + x * 4 + 3] = 255
-        elif color_type == 4:
-            for x in range(width):
-                g = line[x * 2]
-                out[base + x * 4] = g
-                out[base + x * 4 + 1] = g
-                out[base + x * 4 + 2] = g
-                out[base + x * 4 + 3] = line[x * 2 + 1]
-        elif color_type == 0:
-            for x in range(width):
-                g = line[x]
-                out[base + x * 4] = g
-                out[base + x * 4 + 1] = g
-                out[base + x * 4 + 2] = g
-                out[base + x * 4 + 3] = 255
-        else:                       # 3 = palette
-            if plte is None:
-                return None
-            alpha_by = {}
-            if trns:
-                for i, a in enumerate(trns):
-                    alpha_by[i] = a
-            for x in range(width):
-                pi = line[x]
-                o = pi * 3
-                out[base + x * 4] = plte[o] if o + 2 < len(plte) else 0
-                out[base + x * 4 + 1] = plte[o + 1] if o + 2 < len(plte) else 0
-                out[base + x * 4 + 2] = plte[o + 2] if o + 2 < len(plte) else 0
-                out[base + x * 4 + 3] = alpha_by.get(pi, 255)
-    return width, height, bytes(out)
-
-
-def _load_alpha(src):
-    """→ ((宽, 高, alpha), png)：alpha 是每像素 1 字节的 alpha 通道（转成 RGBA 后的那个通道；
-    没有 alpha 通道的图为 None = 全不透明），拿不到位图时整个三元组为 None；
-    png 是用同一次解码算好的 vrmio.png_alpha_stats 结果（只有 PNG 能这样算），算不了为 NotImplemented。
-
-    只取 alpha 通道：4K 贴图的 RGBA 有 64 MB，alpha 只有 16 MB（几张图会同时解，见 _copy_textures）。
-    """
-    try:
-        from PIL import Image
-    except ImportError:
-        got = _decode_png_rgba(src)
-        return (got and (got[0], got[1], bytes(got[2][3::4]))), NotImplemented
-    try:
-        im = Image.open(src)
-        if im.mode in ("RGBA", "LA", "PA"):
-            alpha = im.getchannel("A").tobytes()
-        elif "transparency" in im.info:
-            alpha = im.convert("RGBA").getchannel("A").tobytes()
-        else:
-            alpha = None                    # 转成 RGBA 后 alpha 全是 255
-        got = (im.size[0], im.size[1], alpha)
-    except Exception:  # noqa: BLE001
-        return None, NotImplemented
-    png = NotImplemented
-    if im.format == "PNG":
-        try:
-            png = vrmio.png_alpha_stats_image(im)
-        except Exception:  # noqa: BLE001  交给 PMX → VRM 自己再解
-            pass
-    return got, png
+# 底层贴图解码、alpha 读取与去 alpha 统一由 formats/imgio.py 提供；
+# 这里保留 _load_alpha / _strip_alpha 名字供本模块与测试（mock.patch）使用。
+_load_alpha = imgio.load_alpha
+_strip_alpha = imgio.strip_alpha
 
 
 def _has_any_transparency(w, h, alpha):
@@ -1157,282 +963,6 @@ def _opaque_copy_name(basename):
     return stem + ALPHA_NOALPHA_SUFFIX + ext
 
 
-def _strip_alpha(src, dst):
-    """Try Pillow first; fall back to the pure-stdlib reader."""
-    try:
-        from PIL import Image
-        im = Image.open(src)
-        has_alpha = (im.mode in ("RGBA", "LA", "PA")
-                     or (im.mode == "P" and "transparency" in im.info))
-        if has_alpha:
-            im.convert("RGB").save(dst)
-            return "stripped"
-        shutil.copyfile(src, dst)
-        return "no_alpha"
-    except ImportError:
-        pass
-    except Exception:
-        return False
-    return _strip_alpha_pure(src, dst)
-
-
-def _strip_alpha_pure(src, dst):
-    """Pure-stdlib alpha strip for PNG and TGA (the formats MMD actually uses)."""
-    try:
-        with open(src, "rb") as f:
-            head = f.read(18)
-    except OSError:
-        return False
-    if head[:8] == b"\x89PNG\r\n\x1a\n":
-        return _strip_png_alpha(src, dst)
-    # TGA has no magic; recognise it by a plausible header.
-    if len(head) >= 18 and head[2] in (1, 2, 3, 9, 10, 11) \
-            and head[16] in (16, 24, 32):
-        return _strip_tga_alpha(src, dst)
-    # Unknown / unsupported format: keep the original, just relocate it.
-    try:
-        shutil.copyfile(src, dst)
-        return "no_alpha"
-    except OSError:
-        return False
-
-
-def _png_chunk(typ, data):
-    import zlib
-    return (struct.pack(">I", len(data)) + typ + data
-            + struct.pack(">I", zlib.crc32(typ + data) & 0xffffffff))
-
-
-def _paeth(a, b, c):
-    p = a + b - c
-    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
-    if pa <= pb and pa <= pc:
-        return a
-    if pb <= pc:
-        return b
-    return c
-
-
-def _png_unfilter(ftype, line, prev, bpp):
-    """Undo a PNG scanline filter in place (assumes 8-bit)."""
-    if ftype == 0:
-        return
-    n = len(line)
-    for i in range(n):
-        a = line[i - bpp] if i >= bpp else 0
-        b = prev[i]
-        c = prev[i - bpp] if i >= bpp else 0
-        if ftype == 1:
-            line[i] = (line[i] + a) & 0xff
-        elif ftype == 2:
-            line[i] = (line[i] + b) & 0xff
-        elif ftype == 3:
-            line[i] = (line[i] + ((a + b) >> 1)) & 0xff
-        elif ftype == 4:
-            line[i] = (line[i] + _paeth(a, b, c)) & 0xff
-
-
-def _strip_png_alpha(src, dst):
-    import zlib
-    try:
-        with open(src, "rb") as f:
-            data = f.read()
-    except OSError:
-        return False
-    if data[:8] != b"\x89PNG\r\n\x1a\n":
-        return False
-    pos = 8
-    width = height = bit_depth = color_type = interlace = None
-    idat = bytearray()
-    plte = None
-    other = []
-    while pos + 8 <= len(data):
-        ln = struct.unpack(">I", data[pos:pos + 4])[0]
-        typ = data[pos + 4:pos + 8]
-        cdata = data[pos + 8:pos + 8 + ln]
-        if typ == b"IHDR" and len(cdata) >= 13:
-            width, height, bit_depth, color_type, _comp, _filt, interlace = \
-                struct.unpack(">IIBBBBB", cdata[:13])
-        elif typ == b"IDAT":
-            idat += cdata
-        elif typ == b"PLTE":
-            plte = cdata
-        elif typ == b"tRNS":
-            pass  # drop transparency chunk
-        elif typ == b"IEND":
-            pass  # we append our own IEND last
-        else:
-            other.append((typ, cdata))
-        pos += 12 + ln
-    if width is None or interlace or bit_depth != 8 \
-            or color_type not in (0, 2, 3, 4, 6):
-        try:
-            shutil.copyfile(src, dst)
-        except OSError:
-            return False
-        return "no_alpha"
-    raw = zlib.decompress(bytes(idat))
-    ch_in = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color_type]
-    stride = width * ch_in
-    prev = bytearray(stride)
-    out = bytearray()
-    p = 0
-    for _ in range(height):
-        ftype = raw[p]
-        p += 1
-        line = bytearray(raw[p:p + stride])
-        p += stride
-        _png_unfilter(ftype, line, prev, ch_in)
-        out += line
-        prev = line
-    if color_type == 6:
-        new_ct, ch_out = 2, 3
-        new = bytearray()
-        for y in range(height):
-            base = y * stride
-            for x in range(width):
-                i = base + x * 4
-                new += bytes((out[i], out[i + 1], out[i + 2]))
-    elif color_type == 4:
-        new_ct, ch_out = 0, 1
-        new = bytearray()
-        for y in range(height):
-            base = y * stride
-            for x in range(width):
-                new += bytes((out[base + x * 2],))
-    elif color_type == 3:
-        if plte is None:
-            try:
-                shutil.copyfile(src, dst)
-            except OSError:
-                return False
-            return "no_alpha"
-        new_ct, ch_out = 2, 3
-        pal = {i: (plte[i * 3], plte[i * 3 + 1], plte[i * 3 + 2])
-               for i in range(len(plte) // 3)}
-        new = bytearray()
-        for y in range(height):
-            base = y * stride
-            for x in range(width):
-                r, g, b = pal.get(out[base + x], (0, 0, 0))
-                new += bytes((r, g, b))
-    else:  # 0 or 2: already opaque
-        try:
-            shutil.copyfile(src, dst)
-        except OSError:
-            return False
-        return "no_alpha"
-    nstride = width * ch_out
-    new_raw = bytearray()
-    for y in range(height):
-        new_raw.append(0)
-        new_raw += new[y * nstride:(y + 1) * nstride]
-    comp = zlib.compress(bytes(new_raw), 9)
-    buf = bytearray(b"\x89PNG\r\n\x1a\n")
-    buf += _png_chunk(b"IHDR",
-                      struct.pack(">IIBBBBB", width, height, 8, new_ct, 0, 0, 0))
-    for typ, cdata in other:
-        buf += _png_chunk(typ, cdata)
-    buf += _png_chunk(b"IDAT", comp)
-    buf += _png_chunk(b"IEND", b"")
-    try:
-        with open(dst, "wb") as f:
-            f.write(bytes(buf))
-    except OSError:
-        return False
-    return "stripped"
-
-
-def _tga_decode_rle(pix, width, height, depth):
-    bpp = depth // 8
-    out = bytearray()
-    count = width * height
-    i, n = 0, len(pix)
-    while len(out) < count * bpp and i < n:
-        h = pix[i]
-        i += 1
-        run = (h & 0x7f) + 1
-        if h & 0x80:
-            chunk = pix[i:i + bpp]
-            i += bpp
-            for _ in range(run):
-                out += chunk
-        else:
-            for _ in range(run):
-                out += pix[i:i + bpp]
-                i += bpp
-    return out
-
-
-def _strip_tga_alpha(src, dst):
-    import struct as _s
-    try:
-        with open(src, "rb") as f:
-            data = f.read()
-    except OSError:
-        return False
-    if len(data) < 18:
-        return False
-    id_len = data[0]
-    cmap_type = data[1]
-    img_type = data[2]
-    if img_type not in (1, 2, 3, 9, 10, 11) or data[16] not in (16, 24, 32):
-        try:
-            shutil.copyfile(src, dst)
-        except OSError:
-            return False
-        return "no_alpha"
-    width, height = _s.unpack("<HH", data[12:16])
-    depth = data[16]
-    desc = data[17]
-    if width <= 0 or height <= 0 or width > 8192 or height > 8192:
-        try:
-            shutil.copyfile(src, dst)
-        except OSError:
-            return False
-        return "no_alpha"
-    cmap_len = _s.unpack("<H", data[3:5])[0]
-    cmap_entry = data[7]
-    off = 18 + id_len
-    if cmap_type:
-        off += cmap_len * (cmap_entry // 8)
-    pix = bytearray(data[off:])
-    if img_type in (9, 10, 11):
-        pix = _tga_decode_rle(pix, width, height, depth)
-    bpp_in = depth // 8
-    out = bytearray()
-    n = width * height
-    had_alpha = depth in (16, 32)
-    for i in range(n):
-        base = i * bpp_in
-        if depth == 32:
-            b, g, r, _a = pix[base], pix[base + 1], pix[base + 2], pix[base + 3]
-        elif depth == 24:
-            b, g, r = pix[base], pix[base + 1], pix[base + 2]
-        else:  # 16-bit 1555/555 -> drop the alpha bit, scale to 8-bit
-            v = pix[base] | (pix[base + 1] << 8)
-            r = (v >> 10) & 0x1f
-            g = (v >> 5) & 0x1f
-            b = v & 0x1f
-            r = (r * 255 + 15) // 31
-            g = (g * 255 + 15) // 31
-            b = (b * 255 + 15) // 31
-        out += bytes((b, g, r))
-    hdr = bytearray(18)
-    hdr[2] = 2  # uncompressed truecolour
-    hdr[12:14] = _s.pack("<H", width)
-    hdr[14:16] = _s.pack("<H", height)
-    hdr[16] = 24
-    hdr[17] = desc  # preserve top/bottom origin bit
-    try:
-        with open(dst, "wb") as f:
-            f.write(bytes(hdr))
-            f.write(bytes(out))
-    except OSError:
-        return False
-    return "stripped" if had_alpha else "no_alpha"
-
-
 def _alternate_groups(records):
     """找「互为替换」的网格：顶点数、三角面数相同，包围盒几乎重合（同一个位置的几种形态）。
 
@@ -1494,30 +1024,37 @@ def _pick_diffuse(scene, mat_id, tids):
     return texs[0][1]["name"]
 
 
+def _make_log(log, verbose):
+    if not verbose:
+        return lambda msg, tag=None: None
+    if log is None:
+        return lambda msg, tag=None: print(msg)
+
+    def _emit(msg, tag=None):
+        try:
+            log(msg, tag)
+        except TypeError:
+            log(msg)
+    return _emit
+
+
 def _copy_textures(tex_list, fbx_path, out_dir, verbose, alpha_mode=ALPHA_AUTO,
-                   alpha_uvs=None, known=None, fallback=None, threads=1):
-    """Locate each texture image on disk and copy it into ``out_dir/textures/``.
+                   alpha_uvs=None, known=None, fallback=None, threads=1, log=None):
+    """Locate each texture image on disk, weigh alpha, and optionally copy into ``out_dir/textures/``.
 
-    Returns ``(out_names, stats)``:
+    out_dir=None 时走纯内存直通路径（不拷贝、不写 ``_noalpha`` 副本），在 stats 中返回：
+      * ``tex_files``  - ``{源文件名: 源图绝对路径}``
+      * ``opaque_bns`` - 判定应按不透明处理的源文件名集合
+      * ``png_alpha``  - ``{normcase 绝对路径: png_alpha_stats}``（直接按源路径登记）
 
-    * ``out_names`` - ``{源文件名: 要在 PMX 里引用的文件名}``。走了 alpha 处理的
-      贴图在这里被换成 ``<名>_noalpha.png``（**原始图片一律不动**）。
-    * ``stats``     - 计数与逐张的判定说明，供日志 / 界面显示；``png_alpha`` 是
-      ``{原样拷贝的 PNG 的 normcase 绝对路径: vrmio.png_alpha_stats 结果}``，
-      判断透明时顺便算好，接着转 VRM 时不用再解一遍（pmx2vrm 的 tex_alpha）。
-
-    Files referenced by the FBX but missing locally (the FBX usually stores an
-    absolute game path like ``G:\\...``) are simply skipped - the PMX still
-    references them so the user can drop the images into ``textures/`` later.
-
-    threads：同时解几张图（Pillow 在 C 里解码、不占 GIL）。
+    out_dir 非空时拷贝到 ``out_dir/textures/``，并将去 alpha 副本改名为 ``<名>_noalpha.<ext>``。
     """
     stats = {"mode": alpha_mode, "copied": 0, "weighed": 0,
              "stripped": 0, "kept": 0, "opaque": 0, "failed": 0,
-             "decisions": [], "missing": 0, "out_names": {}, "png_alpha": {}}
+             "decisions": [], "missing": 0, "out_names": {}, "png_alpha": {},
+             "tex_files": {}, "opaque_bns": set()}
     if not tex_list:
         return stats["out_names"], stats
-    import shutil
     fbx_dir = os.path.dirname(os.path.abspath(fbx_path))
     parent = os.path.dirname(fbx_dir)
     search_dirs = [fbx_dir,
@@ -1575,8 +1112,9 @@ def _copy_textures(tex_list, fbx_path, out_dir, verbose, alpha_mode=ALPHA_AUTO,
     stats["missing"] = len(tex_list) - len(found)
 
     if found:
-        tdir = os.path.join(out_dir, "textures")
-        os.makedirs(tdir, exist_ok=True)
+        tdir = os.path.join(out_dir, "textures") if out_dir is not None else None
+        if tdir is not None:
+            os.makedirs(tdir, exist_ok=True)
         items = list(found.items())
 
         def weigh(item):
@@ -1600,10 +1138,12 @@ def _copy_textures(tex_list, fbx_path, out_dir, verbose, alpha_mode=ALPHA_AUTO,
             weighed = [weigh(it) for it in items]
         for (bn, src), w in zip(items, weighed):
             real = os.path.basename(src)        # 换了扩展名 / 来自 Unity 材质时用实际文件名
+            stats["tex_files"][bn] = src
             ref = real
             out_bn = real
             wrote_copy = False          # 副本已经写过盘了，别再被原件覆盖回去
             png = NotImplemented
+            strip_this = False
             if w is not None:
                 has_a, verdict, detail, png = w
                 if not has_a:
@@ -1615,19 +1155,29 @@ def _copy_textures(tex_list, fbx_path, out_dir, verbose, alpha_mode=ALPHA_AUTO,
                     if verdict != ALPHA_STRIP:
                         stats["kept"] += 1
                     else:
-                        out_bn = _opaque_copy_name(real)
-                        dst = os.path.join(tdir, out_bn)
-                        res = _strip_alpha(src, dst)
-                        if res == "stripped":
+                        strip_this = True
+                        stats["opaque_bns"].add(bn)
+                        if tdir is None:
                             stats["stripped"] += 1
-                            ref = out_bn
-                            wrote_copy = True
-                        elif res is False:
-                            stats["failed"] += 1
-                            out_bn = real
                         else:
-                            # 写不出副本（格式不支持等）：退回原图
-                            out_bn = real
+                            out_bn = _opaque_copy_name(real)
+                            dst = os.path.join(tdir, out_bn)
+                            res = _strip_alpha(src, dst)
+                            if res == "stripped":
+                                stats["stripped"] += 1
+                                ref = out_bn
+                                wrote_copy = True
+                            elif res is False:
+                                stats["failed"] += 1
+                                out_bn = real
+                            else:
+                                # 写不出副本（格式不支持等）：退回原图
+                                out_bn = real
+            if tdir is None:
+                stats["out_names"][bn] = ref
+                if not strip_this and png is not NotImplemented:
+                    stats["png_alpha"][os.path.normcase(os.path.abspath(src))] = png
+                continue
             dst = os.path.join(tdir, out_bn)
             if wrote_copy:
                 stats["copied"] += 1
@@ -1643,20 +1193,21 @@ def _copy_textures(tex_list, fbx_path, out_dir, verbose, alpha_mode=ALPHA_AUTO,
             if png is not NotImplemented:       # 原样拷贝：统计结果对拷贝出来的文件也成立
                 stats["png_alpha"][os.path.normcase(os.path.abspath(dst))] = png
 
-    if verbose and tex_list:
+    _log = _make_log(log, verbose)
+    if tex_list:
         if stats["copied"]:
-            print("贴图：已复制 %d / %d 个文件到 textures 文件夹" % (stats["copied"], len(tex_list)))
+            _log("贴图：已复制 %d / %d 个文件到 textures 文件夹" % (stats["copied"], len(tex_list)))
         if alpha_mode == ALPHA_KEEP:
             pass
         elif alpha_mode == ALPHA_STRIP:
-            print("贴图：已去除 %d 张贴图的透明通道" % stats["stripped"])
+            _log("贴图：已去除 %d 张贴图的透明通道" % stats["stripped"])
         else:
-            print("贴图透明通道：去除 %d 张，保留 %d 张，%d 张本身不透明"
-                  % (stats["stripped"], stats["kept"], stats["opaque"]))
+            _log("贴图透明通道：去除 %d 张，保留 %d 张，%d 张本身不透明"
+                 % (stats["stripped"], stats["kept"], stats["opaque"]))
             if stats["failed"]:
-                print("贴图：%d 张去除透明通道失败，已使用原图" % stats["failed"])
+                _log("贴图：%d 张去除透明通道失败，已使用原图" % stats["failed"])
         if stats["missing"]:
-            print("贴图：%d 个引用的文件未找到（可稍后放入 textures 文件夹）" % stats["missing"])
+            _log("贴图：%d 个引用的文件未找到（可稍后放入 textures 文件夹）" % stats["missing"])
     return stats["out_names"], stats
 
 
@@ -1676,20 +1227,20 @@ def _mesh_has_no_material(g, model, scene, mats=None):
     return all(m is None for m in mats)
 
 
-def convert(scene, out_path, scale_mode="mmd", flip_z=True, verbose=True, name=None,
-            center=True, morphs=True, max_morphs=None, remove_alpha=None,
-            alpha_mode=None, auto_facing=True, face_180=False,
-            skip_untextured=True, threads=4):
+def build_model(scene, scale_mode="mmd", flip_z=True, verbose=True, name=None,
+                center=True, morphs=True, max_morphs=None, remove_alpha=None,
+                alpha_mode=None, auto_facing=True, face_180=False,
+                skip_untextured=True, threads=4, log=None, out_dir=None):
+    """FBX Scene → 内存 PMX 模型字典（pmxio 格式）与元数据 meta。
+
+    out_dir=None 时走纯内存直通（不拷贝贴图、不写 PMX 文件），供转 VRM 直接消费；
+    out_dir 非空时同时把贴图拷入 out_dir/textures/（供 convert() 落盘 PMX 使用）。
+    """
     # threads：判断贴图透明时同时解几张图（见 _copy_textures）
     # ⚠ remove_alpha 的默认必须是 None（不是 False）：False 会被 alpha_mode_of
     #   当成「用户显式要 keep」，把「不指定就用 auto」的默认遮蔽掉。
+    _log = _make_log(log, verbose)
     alpha_mode = alpha_mode_of(alpha_mode, remove_alpha)
-    # 确保输出目录存在（CLI 直接调用时尤其容易漏建）
-    _odir = os.path.dirname(os.path.abspath(out_path))
-    try:
-        os.makedirs(_odir, exist_ok=True)
-    except OSError as e:
-        raise OSError("无法创建输出目录 %s：%s" % (_odir, e))
 
     # ---- gather meshes in a stable order
     geo_ids = [nid for nid, n in scene.byid.items()
@@ -1715,8 +1266,7 @@ def convert(scene, out_path, scale_mode="mmd", flip_z=True, verbose=True, name=N
     else:
         turn = bool(face_180)
         facing_reason = "未启用自动判定，按设置%s" % ("旋转 180°" if turn else "不旋转")
-    if verbose:
-        print("朝向：%s%s" % (facing_reason, "，旋转 180°" if turn else ""))
+    _log("朝向：%s%s" % (facing_reason, "，旋转 180°" if turn else ""))
 
     # ---- per-mesh data
     mesh_data = []
@@ -1732,8 +1282,7 @@ def convert(scene, out_path, scale_mode="mmd", flip_z=True, verbose=True, name=N
         mats = _mesh_materials(g, model, scene)
         if skip_untextured and _mesh_has_no_material(g, model, scene, mats):
             skipped_untextured.append((model.name, len(tris)))
-            if verbose:
-                print("跳过无材质的网格 %s（%d 个三角面，通常是特效面片）" % (model.name, len(tris)))
+            _log("跳过无材质的网格 %s（%d 个三角面，通常是特效面片）" % (model.name, len(tris)))
             continue
         uv = sample_uv(g.get("LayerElementUV"), pvi)
         nrm = sample_normals(g.get("LayerElementNormal"), pvi)
@@ -1909,27 +1458,19 @@ def convert(scene, out_path, scale_mode="mmd", flip_z=True, verbose=True, name=N
     # ---- 互为替换的网格：只显示主网格，其余默认隐藏，各做一个材质表情来切换
     alt_groups = _alternate_groups(mesh_records)
     hidden_segs = {s for _, alts in alt_groups for a in alts for s in a["segs"]}
-    if verbose and alt_groups:
+    if alt_groups:
         for prim, alts in alt_groups:
-            print("替换网格：显示 %s，%s 默认隐藏并做成切换表情"
-                  % (prim["name"], "、".join(a["name"] for a in alts)))
+            _log("替换网格：显示 %s，%s 默认隐藏并做成切换表情"
+                 % (prim["name"], "、".join(a["name"] for a in alts)))
 
-    # ---- winding check: geometric face normal must agree with the vertex
-    # normals we imported, otherwise MMD would render the model inside-out.
-    agree = 0.0
-    for a, b, c in pmx_tris[:8000]:
-        pa, pb, pc = pmx_verts[a][0], pmx_verts[b][0], pmx_verts[c][0]
-        ux, uy, uz = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
-        vx, vy, vz = pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]
-        fx, fy, fz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
-        fl = math.sqrt(fx * fx + fy * fy + fz * fz) or 1.0
-        na = pmx_verts[a][1]
-        agree += (fx * na[0] + fy * na[1] + fz * na[2]) / fl
-    flipped = agree < 0
+    # ---- winding check: 复用 pmxio.detect_winding 投票判定绕序
+    pmx_faces = [i for tri in pmx_tris for i in tri]
+    flipped, _ag, _dis = pmxio.detect_winding(
+        [pv[0] for pv in pmx_verts], [pv[1] for pv in pmx_verts], pmx_faces, sample=8000)
     if flipped:
-        pmx_tris = [(a, c, b) for a, b, c in pmx_tris]
-    if verbose:
-        print("绕序：%s" % ("与顶点法线相反，已反转" if flipped else "与顶点法线一致"))
+        for t in range(0, len(pmx_faces), 3):
+            pmx_faces[t + 1], pmx_faces[t + 2] = pmx_faces[t + 2], pmx_faces[t + 1]
+    _log("绕序：%s" % ("与顶点法线相反，已反转" if flipped else "与顶点法线一致"))
 
     # ---- textures: collect one diffuse texture per material, build global list
     tex_list = []                 # ordered unique basenames
@@ -1978,25 +1519,20 @@ def convert(scene, out_path, scale_mode="mmd", flip_z=True, verbose=True, name=N
             lst = uv_by_mat.get(mat_node_id)
             if lst:
                 alpha_uvs.setdefault(bn, []).extend(lst)
-    # copy image files next to the pmx when they can be found locally
+    # 定位并判定贴图透明（out_dir 非空时拷贝到 out_dir/textures/）
     tex_out_names, tex_stats = _copy_textures(
-        tex_list, scene.path, _odir, verbose, alpha_mode=alpha_mode,
+        tex_list, scene.path, out_dir, verbose, alpha_mode=alpha_mode,
         alpha_uvs=alpha_uvs, known=tex_paths,
         fallback=lambda bn: unity_tex(tex_fallback[bn]) if bn in tex_fallback else None,
-        threads=threads)
-    # 走了 alpha 处理的贴图在 PMX 里要引用 <名>_noalpha.png
+        threads=threads, log=log)
+    tex_files = {i: tex_stats["tex_files"][bn] for i, bn in enumerate(tex_list)
+                 if bn in tex_stats["tex_files"]}
+    opaque_tex = {i for i, bn in enumerate(tex_list) if bn in tex_stats["opaque_bns"]}
+    # 走了 alpha 处理的贴图在 PMX 里要引用 <名>_noalpha.<ext>
     tex_list = [tex_out_names.get(bn, bn) for bn in tex_list]
 
-    # ---- index widths depend on the final vertex / triangle / material / texture counts
-    # (multi-material meshes raise the material count above the per-mesh guess)
     nv = len(pmx_verts)
     nt = len(pmx_tris)
-    vi_size = pick_index_size(nv, signed=False)
-    ti_size = pick_index_size(max(len(tex_list), 1) + 1, signed=True)
-    mi_size = pick_index_size(max(len(segments), 1), signed=True)
-    bi_size = pick_index_size(max(len(bones), 1) + 1, signed=True)
-
-    pw = PmxWriter((vi_size, ti_size, mi_size, bi_size, 1, 1))
 
     # ---- bone names / positions are taken in the SAME pmx space
     bpos = {}
@@ -2016,59 +1552,38 @@ def convert(scene, out_path, scale_mode="mmd", flip_z=True, verbose=True, name=N
         for k in bpos:
             x, y, z = bpos[k]
             bpos[k] = (x + off[0], y + off[1], z + off[2])
-        if verbose:
-            print("居中：偏移 (%.2f, %.2f, %.2f)" % off)
+        _log("居中：偏移 (%.2f, %.2f, %.2f)" % off)
 
-    model_name = (name or os.path.splitext(os.path.basename(out_path))[0]).strip()
+    model_name = (name or os.path.splitext(os.path.basename(getattr(scene, "path", "") or ""))[0]).strip()
     if not model_name:
         model_name = "Model"
-    pw.header(model_name, model_name,
-              "Converted from FBX by fbx2pmx.py",
-              "Converted from FBX by fbx2pmx.py")
 
-    # vertices
-    pw.i32(nv)
+    # ---- 顶点（统一转成 pmxio 结构；edge 写 0 去除 MMD 黑色轮廓线）
+    pmx_vert_dicts = []
     for pos, nd, uv, wl in pmx_verts:
-        pw.f32(pos[0]); pw.f32(pos[1]); pw.f32(pos[2])
-        pw.f32(nd[0]); pw.f32(nd[1]); pw.f32(nd[2])
-        pw.f32(uv[0]); pw.f32(uv[1])
         n = len(wl)
         if n == 1:
-            pw.buf += bytes([0])
-            pw.idx(bone_index[wl[0][0]], bi_size)
-            wsum = 1.0
+            wt = 0
+            wb = [bone_index[wl[0][0]]]
+            ww = []
         elif n == 2:
-            pw.buf += bytes([1])
-            pw.idx(bone_index[wl[0][0]], bi_size)
-            pw.idx(bone_index[wl[1][0]], bi_size)
-            pw.f32(wl[0][1])
-            wsum = 1.0
+            wt = 1
+            wb = [bone_index[wl[0][0]], bone_index[wl[1][0]]]
+            ww = [wl[0][1]]
         else:
-            while len(wl) < 4:
-                wl.append((wl[-1][0], 0.0))     # pad with zero weight
-            pw.buf += bytes([2])
-            for b, _ in wl:
-                pw.idx(bone_index[b], bi_size)
-            for _, wt in wl:
-                pw.f32(wt)
-            wsum = 1.0
-        # 顶点 edge scale：写 0 去除 MMD 的黑色轮廓线
-        pw.f32(0.0)
+            wl4 = list(wl)
+            while len(wl4) < 4:
+                wl4.append((wl4[-1][0], 0.0))     # pad with zero weight
+            wt = 2
+            wb = [bone_index[b] for b, _ in wl4]
+            ww = [wt_ for _, wt_ in wl4]
+        pmx_vert_dicts.append({
+            "pos": pos, "normal": nd, "uv": uv, "add_uv": [],
+            "wtype": wt, "wbones": wb, "wweights": ww, "sdef": None, "edge": 0.0,
+        })
 
-    # faces
-    pw.i32(nt * 3)
-    for tri in pmx_tris:
-        pw.uidx(tri[0], vi_size)
-        pw.uidx(tri[1], vi_size)
-        pw.uidx(tri[2], vi_size)
-
-    # textures
-    pw.i32(len(tex_list))
-    for bn in tex_list:
-        pw.text("textures\\" + bn)
-
-    # materials (one PMX material per draw segment, in segment order)
-    pw.i32(len(segments))
+    # ---- 材质（每个绘制段一个 PMX 材质；toon 不使用：toon_flag=0, toon=-1）
+    pmx_materials = []
     for si, (mi_idx, start, cnt, mname) in enumerate(segments):
         mat_node_id = mat_entries[si] if si < len(mat_entries) else None
         mat = scene.byid.get(mat_node_id) if mat_node_id else None
@@ -2081,73 +1596,44 @@ def convert(scene, out_path, scale_mode="mmd", flip_z=True, verbose=True, name=N
                            float(dc.props[2]), 1.0]
         if mi_idx in hidden_segs:
             diffuse[3] = 0.0                            # 替换网格默认隐藏（切换表情把它显示出来）
-        pw.text(mlabel); pw.text(mlabel)
-        for v4 in diffuse:
-            pw.f32(v4)
-        pw.f32(0.0); pw.f32(0.0); pw.f32(0.0)          # specular
-        # shininess：C# 参考实现 MaterialDefaults.UseFbxShininess = false
-        # → 一律写默认值 25（不是 0）。specular 是 0 所以不影响观感，
-        # 只是让材质和 FbxImporterPlugin 的产物逐字段一致。
-        pw.f32(25.0)                                    # shininess
-        pw.f32(0.5); pw.f32(0.5); pw.f32(0.5)          # ambient (按需求默认 0.5 0.5 0.5)
-        # 描画フラグ：C# 参考实现是 BothDraw(true) | Shadow(true)、
-        # SelfShadow(false) | SelfShadowMap(false) | Edge(false)
-        # → 0x01 | 0x02 = 0x03。
-        # 以前多写了 0x04（セルフシャドウマップに描画），与参考实现不一致：
-        # 既然没开 0x08（接收自阴影），就不该往自阴影贴图里画。
-        pw.buf += bytes([0x01 | 0x02])
-        pw.f32(0.0); pw.f32(0.0); pw.f32(0.0); pw.f32(0.0)   # edge colour（alpha=0 彻底去黑边）
-        pw.f32(0.0)                                     # edge size
         tex_idx = tex_index_of_mat.get(mat_node_id, -1) if mat_node_id else -1
-        pw.idx(tex_idx, ti_size)                        # texture
-        pw.idx(-1, ti_size)                             # sphere
-        pw.buf += bytes([0])                            # sphere mode
-        # toon：**不使用**。
-        #
-        # PMX 里 toon 字段的宽度由「共有Toonフラグ」决定，两个方向都别搞反
-        # （PMX 规范 + mmd_tools 的 `is_shared_toon_texture` 一致）：
-        #     flag = 1 → 共享/内建 toon。字段是 **1 字节编号**，引用 MMD 安装目录
-        #                `Data/` 下的 toon01.bmp … toon10.bmp。
-        #                ⚠ **编号 0 就是 toon01.bmp，不是「不使用」**：mmd_tools
-        #                  源码里写死了这个 +1
-        #                      toon_path = "toon%02d.bmp" % (shared + 1)
-        #                  而 MMD 的 Data 目录里**没有 toon00.bmp**（只有 01..10）。
-        #     flag = 0 → 本模型**纹理表**里的贴图，字段是**纹理索引宽度**，
-        #                **-1 = なし（不使用）**。
-        #
-        # 2026-09-24 修：以前写的是 flag=1 + 编号 0，注释误以为「0 = toon00.bmp
-        # = 不使用」，实际等于给每个材质硬套一层 toon01.bmp，用户反馈「PMX 还是
-        # 自动上了 Toon 路径」。对照实测：用户本机那份公认正常的 Anastasya.pmx
-        # 全部 13 个材质都是 flag=0 / -1。
-        pw.buf += bytes([0])                            # toon: 引用本模型纹理表
-        pw.idx(-1, ti_size)                             # -1 = 不使用 toon
-        pw.text("")
-        pw.i32(cnt * 3)
+        # shininess=25.0、flag=0x01|0x02、edge=0：与参考实现 FbxImporterPlugin 逐字段一致
+        pmx_materials.append({
+            "name": mlabel, "name_en": mlabel,
+            "diffuse": tuple(diffuse),
+            "specular": (0.0, 0.0, 0.0),
+            "shininess": 25.0,
+            "ambient": (0.5, 0.5, 0.5),
+            "flag": 0x01 | 0x02,
+            "edge_color": (0.0, 0.0, 0.0, 0.0),
+            "edge_size": 0.0,
+            "tex": tex_idx, "sph": -1, "sph_mode": 0,
+            "toon_flag": 0, "toon": -1, "memo": "",
+            "faces": cnt * 3,
+        })
 
-    # bones
-    pw.i32(len(bones))
+    # ---- 骨骼
+    pmx_bones = []
     for m in bones:
-        pw.text(m.name); pw.text(m.name)
-        p = bpos[m.id]
-        pw.f32(p[0]); pw.f32(p[1]); pw.f32(p[2])
         par = m.parent
         while par is not None and par.id not in bone_index:
             par = par.parent
-        pw.idx(bone_index[par.id] if par else -1, bi_size)
-        pw.i32(0)                                       # deform layer
         child_bone = next((c for c in m.children if c.id in bone_index), None)
         bflag = 0x0002 | 0x0004 | 0x0008 | 0x0010       # rot/move/visible/operable
         if child_bone is not None:
             bflag |= 0x0001                             # tail stored as bone index
-        pw.buf += struct.pack("<H", bflag)              # bone flags are u16
-        if bflag & 0x0001:
-            pw.idx(bone_index[child_bone.id], bi_size)
-        else:
-            pw.f32(0.0); pw.f32(0.5); pw.f32(0.0)
-        # (no rotatable/movable axis flags, no IK block)
+        pmx_bones.append({
+            "name": m.name, "name_en": m.name,
+            "pos": bpos[m.id],
+            "parent": bone_index[par.id] if par else -1,
+            "layer": 0, "flag": bflag,
+            "tail_kind": 1 if child_bone is not None else 0,
+            "tail": bone_index[child_bone.id] if child_bone is not None else (0.0, 0.5, 0.0),
+            "inherit_rot": None, "inherit_mov": None,
+            "fixed_axis": None, "local_axis": None, "external": None, "ik": None,
+        })
 
     # ---- morphs: FBX blend shapes -> PMX vertex morphs (表情)
-    written_morphs = 0
     morph_list = []
     if morphs and getattr(scene, "morphs", None):
         merged = {}
@@ -2209,11 +1695,9 @@ def convert(scene, out_path, scale_mode="mmd", flip_z=True, verbose=True, name=N
             merged[nm] = {"name": nm, "name_en": nm, "panel": panel, "kind": kind, "offsets": offsets}
             morph_list.append(merged[nm])
         if max_morphs is not None and len(morph_list) > max_morphs:
-            if verbose:
-                print("表情：共 %d 个，按上限只导出前 %d 个" % (len(morph_list), max_morphs))
+            _log("表情：共 %d 个，按上限只导出前 %d 个" % (len(morph_list), max_morphs))
             morph_list = morph_list[:max_morphs]
-        if verbose:
-            print("表情：由 %d 个 BlendShape 生成 %d 个顶点表情" % (len(scene.morphs), len(morph_list)))
+        _log("表情：由 %d 个 BlendShape 生成 %d 个顶点表情" % (len(scene.morphs), len(morph_list)))
     if morphs and alt_groups:
         # 材质表情（kind 8）：替换网格的 alpha +1（显示），主网格的 alpha ×0（隐藏）
         show = [0.0] * 3 + [1.0] + [0.0] * 24
@@ -2227,46 +1711,51 @@ def convert(scene, out_path, scale_mode="mmd", flip_z=True, verbose=True, name=N
                 used_names.add(nm)
                 offs = [(s, 1, show) for s in a["segs"]] + [(s, 0, hide) for s in prim["segs"]]
                 morph_list.append({"name": nm, "name_en": nm, "panel": 4, "kind": 8, "offsets": offs})
-    written_morphs = len(morph_list)
-    pw.i32(len(morph_list))
-    for mo in morph_list:
-        pw.text(mo["name"]); pw.text(mo["name_en"])
-        pw.buf += bytes([mo["panel"]])
-        pw.buf += bytes([mo["kind"]])
-        pw.i32(len(mo["offsets"]))
-        if mo["kind"] == 8:
-            for mi, op, vals in mo["offsets"]:
-                pw.idx(mi, mi_size)
-                pw.buf += bytes([op])
-                for x in vals:
-                    pw.f32(x)
-            continue
-        for vidx, off in mo["offsets"]:
-            pw.uidx(vidx, vi_size)
-            pw.f32(off[0]); pw.f32(off[1]); pw.f32(off[2])
 
-    # display frames: one, listing every bone
-    pw.i32(1)
-    pw.text("Root"); pw.text("Root")
-    pw.buf += bytes([1])
-    pw.i32(len(bones))
-    for m in bones:
-        pw.buf += bytes([0])            # 要素対象 0 = ボーン
-        pw.idx(bone_index[m.id], bi_size)
+    model = pmxio.new_model(model_name)
+    model["comment"] = "Converted from FBX by fbx2pmx.py"
+    model["comment_en"] = "Converted from FBX by fbx2pmx.py"
+    model["vertices"] = pmx_vert_dicts
+    model["faces"] = pmx_faces
+    model["textures"] = ["textures\\" + bn for bn in tex_list]
+    model["materials"] = pmx_materials
+    model["bones"] = pmx_bones
+    model["morphs"] = morph_list
+    model["frames"] = [{"name": "Root", "name_en": "Root", "special": 1,
+                        "items": [(0, bone_index[m.id]) for m in bones]}]
 
-    # rigid bodies / joints
-    pw.i32(0)
-    pw.i32(0)
+    st = {"verts": nv, "tris": nt, "bones": len(bones),
+          "materials": len(segments), "bytes": 0,
+          "morphs": len(morph_list), "scale": scale,
+          "vi_size": pmxio._isize(nv + 1, signed=False),
+          "face_turn": bool(turn), "facing_reason": facing_reason,
+          "alpha_mode": alpha_mode, "alpha": tex_stats,
+          "textures": list(tex_list),
+          "skipped_untextured": skipped_untextured}
+    meta = {"tex_files": tex_files, "opaque_tex": opaque_tex,
+            "png_alpha": tex_stats["png_alpha"], "stats": st}
+    return model, meta
 
-    with open(out_path, "wb") as f:
-        f.write(pw.buf)
-    return {"verts": nv, "tris": nt, "bones": len(bones),
-            "materials": len(segments), "bytes": len(pw.buf),
-            "morphs": written_morphs, "scale": scale, "vi_size": vi_size,
-            "face_turn": bool(turn), "facing_reason": facing_reason,
-            "alpha_mode": alpha_mode, "alpha": tex_stats,
-            "textures": list(tex_list),
-            "skipped_untextured": skipped_untextured}
+
+def convert(scene, out_path, scale_mode="mmd", flip_z=True, verbose=True, name=None,
+            center=True, morphs=True, max_morphs=None, remove_alpha=None,
+            alpha_mode=None, auto_facing=True, face_180=False,
+            skip_untextured=True, threads=4, log=None):
+    # 确保输出目录存在（CLI 直接调用时尤其容易漏建）
+    _odir = os.path.dirname(os.path.abspath(out_path))
+    try:
+        os.makedirs(_odir, exist_ok=True)
+    except OSError as e:
+        raise OSError("无法创建输出目录 %s：%s" % (_odir, e))
+    model_name = name or os.path.splitext(os.path.basename(out_path))[0]
+    model, meta = build_model(
+        scene, scale_mode=scale_mode, flip_z=flip_z, verbose=verbose, name=model_name,
+        center=center, morphs=morphs, max_morphs=max_morphs, remove_alpha=remove_alpha,
+        alpha_mode=alpha_mode, auto_facing=auto_facing, face_180=face_180,
+        skip_untextured=skip_untextured, threads=threads, log=log, out_dir=_odir)
+    st = meta["stats"]
+    st["bytes"] = pmxio.write_pmx(model, out_path)
+    return st
 
 
 def _bone_depth(m):

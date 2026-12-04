@@ -31,8 +31,10 @@ PMX → VRM 和各格式 → PMX 的转换都基于它。
       "joints":[...],
     }
 """
+import array
 import os
 import struct
+import sys
 
 _DBG = bool(os.environ.get("PMXIO_DEBUG"))
 
@@ -115,6 +117,7 @@ class _R:
 
 
 _IDX = {1: "b", 2: "h", 4: "i"}                 # 索引宽度 → struct 格式（有符号；面的顶点索引用大写 = 无符号）
+_ARR = {1: "B", 2: "H", 4: "I"}                 # 无符号索引宽度 → array.array 类型码
 
 
 def read_pmx(path):
@@ -535,39 +538,72 @@ def write_pmx(model, path):
     w.text(m.get("comment_en", ""), enc)
 
     w.i32(nv)
+    head_st = struct.Struct("<8f")
+    add_st = struct.Struct("<4f")
+    bfmt = _IDX[bi]
+    w0_st = struct.Struct("<B%sf" % bfmt)
+    w1_st = struct.Struct("<B2%s2f" % bfmt)
+    w2_st = struct.Struct("<B4%s5f" % bfmt)
+    w3_st = struct.Struct("<B2%s11f" % bfmt)
+    vchunks = []
+    append = vchunks.append
     for v in verts:
-        w.f32(v["pos"][0]); w.f32(v["pos"][1]); w.f32(v["pos"][2])
-        w.f32(v["normal"][0]); w.f32(v["normal"][1]); w.f32(v["normal"][2])
-        w.f32(v["uv"][0]); w.f32(v["uv"][1])
-        for _ in range(add_uv):
-            for k in range(4):
-                au = v.get("add_uv") or []
-                w.f32(au[_][k] if _ < len(au) else 0.0)
+        p, n, uv = v["pos"], v["normal"], v["uv"]
+        append(head_st.pack(p[0], p[1], p[2], n[0], n[1], n[2], uv[0], uv[1]))
+        if add_uv:
+            au = v.get("add_uv") or ()
+            for k in range(add_uv):
+                if k < len(au):
+                    a4 = au[k]
+                    append(add_st.pack(a4[0], a4[1], a4[2], a4[3]))
+                else:
+                    append(add_st.pack(0.0, 0.0, 0.0, 0.0))
         wt = v["wtype"]
-        w.u8(wt)
-        nb = WEIGHT_BONES.get(wt, 1)
-        bs = list(v["wbones"]) + [-1] * nb
-        for k in range(nb):
-            w.idx(bs[k] if bs[k] >= 0 else 0, bi)
-        if wt in (1, 3):
-            ws = list(v["wweights"]) + [0.0]
-            w.f32(ws[0])
+        bs = v["wbones"]
+        ws = v["wweights"]
+        edge = v.get("edge", 1.0)
+        b0 = bs[0] if len(bs) > 0 and bs[0] >= 0 else 0
+        if wt == 0:
+            append(w0_st.pack(0, b0, edge))
+        elif wt == 1:
+            b1 = bs[1] if len(bs) > 1 and bs[1] >= 0 else 0
+            append(w1_st.pack(1, b0, b1, ws[0] if ws else 0.0, edge))
         elif wt in (2, 4):
-            ws = list(v["wweights"]) + [0.0] * 4
-            for k in range(4):
-                w.f32(ws[k])
-        if wt == 3 and v.get("sdef"):
-            for t in v["sdef"]:
-                for k in range(3):
-                    w.f32(t[k])
+            b1 = bs[1] if len(bs) > 1 and bs[1] >= 0 else 0
+            b2 = bs[2] if len(bs) > 2 and bs[2] >= 0 else 0
+            b3 = bs[3] if len(bs) > 3 and bs[3] >= 0 else 0
+            w0 = ws[0] if len(ws) > 0 else 0.0
+            w1 = ws[1] if len(ws) > 1 else 0.0
+            w2 = ws[2] if len(ws) > 2 else 0.0
+            w3 = ws[3] if len(ws) > 3 else 0.0
+            append(w2_st.pack(wt, b0, b1, b2, b3, w0, w1, w2, w3, edge))
         elif wt == 3:
-            for _ in range(9):
-                w.f32(0.0)
-        w.f32(v.get("edge", 1.0))
+            b1 = bs[1] if len(bs) > 1 and bs[1] >= 0 else 0
+            w0 = ws[0] if ws else 0.0
+            sd = v.get("sdef")
+            if sd:
+                c, r0, r1 = sd
+                append(w3_st.pack(3, b0, b1, w0, c[0], c[1], c[2],
+                                  r0[0], r0[1], r0[2], r1[0], r1[1], r1[2], edge))
+            else:
+                append(w3_st.pack(3, b0, b1, w0, 0.0, 0.0, 0.0,
+                                  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, edge))
+        else:
+            append(w0_st.pack(wt, b0, edge))
+    if vchunks:
+        w.buf += b"".join(vchunks)
 
     w.i32(len(faces))
-    for f in faces:
-        w.idx(f, vi, signed=False)
+    if faces:
+        tc = _ARR[vi]
+        arr = array.array(tc, faces)
+        if arr.itemsize == vi:
+            if sys.byteorder != "little":
+                arr.byteswap()
+            w.buf += arr.tobytes()
+        else:
+            f_st = struct.Struct("<" + _IDX[vi].upper())
+            w.buf += b"".join(f_st.pack(f) for f in faces)
 
     w.i32(len(m["textures"]))
     for t in m["textures"]:
@@ -654,23 +690,26 @@ def write_pmx(model, path):
                     w.u8(0)
 
     w.i32(len(morphs))
+    vert_mo_st = struct.Struct("<%s3f" % _IDX[vi].upper())
+    uv_mo_st = struct.Struct("<%s4f" % _IDX[vi].upper())
     for mo in morphs:
         w.text(mo["name"], enc)
         w.text(mo.get("name_en", mo["name"]), enc)
         w.u8(mo["panel"])
         kind = mo["kind"]
         w.u8(kind)
-        w.i32(len(mo["offsets"]))
-        for off in mo["offsets"]:
-            if kind == 1:
-                w.idx(off[0], vi, signed=False)
-                for k in range(3):
-                    w.f32(off[1][k])
-            elif kind in (3, 4, 5, 6, 7):
-                w.idx(off[0], vi, signed=False)
-                for k in range(4):
-                    w.f32(off[1][k])
-            elif kind == 2:
+        offs = mo["offsets"]
+        w.i32(len(offs))
+        if kind == 1:
+            if offs:
+                w.buf += b"".join(vert_mo_st.pack(o[0], o[1][0], o[1][1], o[1][2]) for o in offs)
+            continue
+        if kind in (3, 4, 5, 6, 7):
+            if offs:
+                w.buf += b"".join(uv_mo_st.pack(o[0], o[1][0], o[1][1], o[1][2], o[1][3]) for o in offs)
+            continue
+        for off in offs:
+            if kind == 2:
                 w.idx(off[0], bi)
                 for k in range(3):
                     w.f32(off[1][k])

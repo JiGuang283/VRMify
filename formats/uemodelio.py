@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""UEFormat（.uemodel）读写库 —— 纯标准库。
+"""UEFormat（.uemodel）读取库 —— 纯标准库。
 
 `.uemodel` 不是某游戏的私有格式，而是 **UEFormat**：FortnitePorting / FModel /
 CUE4Parse 用来在「UE 资源」和「Blender / UE 插件」之间交换模型的公开中间格式，
@@ -22,7 +22,7 @@ v >= 10（AttributeFormatRestructure）
     主体： FDataAttributeSet = i32 Count + Count × (FString Name + i32 ByteSize + 负载)
            数组长度写在负载内部的 TArray 前缀里（i32 Count + 元素）。
 
-读取端按版本自动分派；写出端两版都能写。
+读取端按版本自动分派。
 
 坐标与单位（实测样本 + UE 约定）
     UE 是**左手系、Z 轴向上**，X 向前、Y 向右；1 单位 = 1 cm。
@@ -34,7 +34,6 @@ v >= 10（AttributeFormatRestructure）
 任何一段读偏都会在末尾暴露成「末尾字节数不符」。
 """
 
-import os
 import struct
 import sys
 
@@ -527,292 +526,84 @@ def parse_uemodel(data, verbose=False, src=""):
     return m
 
 
-# --------------------------------------------------------------------- 写出 --
-class _W(object):
-    __slots__ = ("buf",)
-
-    def __init__(self):
-        self.buf = bytearray()
-
-    def u8(self, v):
-        self.buf.append(v & 0xFF)
-
-    def bool(self, v):
-        self.u8(1 if v else 0)
-
-    def i16(self, v):
-        self.buf += struct.pack("<h", int(v))
-
-    def u16(self, v):
-        self.buf += struct.pack("<H", int(v) & 0xFFFF)
-
-    def i32(self, v):
-        self.buf += struct.pack("<i", int(v))
-
-    def u32(self, v):
-        self.buf += struct.pack("<I", int(v))
-
-    def f32(self, v):
-        self.buf += struct.pack("<f", float(v))
-
-    def vec(self, v):
-        self.buf += struct.pack("<%df" % len(v), *[float(x) for x in v])
-
-    def raw(self, b):
-        self.buf += b
-
-    def fstr(self, s):
-        b = (s or "").encode("utf-8")
-        self.i32(len(b))
-        self.buf += b
-
-    def get(self):
-        return bytes(self.buf)
+# --------------------------------------------------------------- 骨骼世界坐标 --
+def _qmat(q):
+    x, y, z, w = q
+    n = (x * x + y * y + z * z + w * w) ** 0.5 or 1.0
+    x, y, z, w = x / n, y / n, z / n, w / n
+    return [[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]]
 
 
-def _pack_chunk(name, array_size, payload, version):
-    w = _W()
-    w.fstr(name)
-    if version < V_ATTR_RESTRUCTURE:
-        w.i32(array_size if array_size is not None else 0)
-    w.i32(len(payload))
-    w.raw(payload)
-    return w.get()
+def _mm(a, b):
+    return [[a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j]
+             for j in range(3)] for i in range(3)]
 
 
-def _pack_attrset(items, version):
-    """items: [(name, array_size, payload_bytes)]"""
-    w = _W()
-    if version >= V_ATTR_RESTRUCTURE:
-        w.i32(len(items))
-    for name, arr, payload in items:
-        w.raw(_pack_chunk(name, arr, payload, version))
-    return w.get()
+def _mv(m, v):
+    return (m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+            m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+            m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2])
 
 
-def _pack_vec_array(vecs, version, width=3):
-    w = _W()
-    if version >= V_ATTR_RESTRUCTURE:
-        w.i32(len(vecs))
-    for v in vecs:
-        w.vec(v)
-    return w.get()
+def _add(a, b):
+    return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
 
 
-def _pack_indices(idx, version):
-    w = _W()
-    if version >= V_ATTR_RESTRUCTURE:
-        w.i32(len(idx))
-    for v in idx:
-        w.u32(v)
-    return w.get()
+def bone_world(m):
+    """骨骼局部坐标（T·R·S，父左乘）→ 源世界坐标列表（单位 cm）。"""
+    bones = m.skeleton.bones
+    n = len(bones)
+    world = [None] * n
+    state = [0] * n
 
-
-def _pack_lod(lod, version):
-    w = _W()
-    items = []
-    nv = len(lod.vertices)
-
-    items.append(("VERTICES", nv, _pack_vec_array(lod.vertices, version)))
-
-    nrm = _W()
-    if version >= V_ATTR_RESTRUCTURE:
-        nrm.i32(nv)
-    for i in range(nv):
-        n = lod.normals[i] if i < len(lod.normals) else (0.0, 0.0, 1.0)
-        sign = lod.binormals[i] if i < len(lod.binormals) else 1.0
-        nrm.f32(sign)
-        nrm.vec(n)
-    if version < V_SERIALIZE_BINORMAL:
-        # 极老版本（本库不产出）：只写向量
-        old = _W()
-        for i in range(nv):
-            old.vec(lod.normals[i] if i < len(lod.normals) else (0.0, 1.0, 0.0))
-        items.append(("NORMALS", nv, old.get()))
-    else:
-        items.append(("NORMALS", nv, nrm.get()))
-
-    if lod.tangents:
-        items.append(("TANGENTS", nv, _pack_vec_array(lod.tangents, version)))
-
-    tex = _W()
-    if version >= V_ATTR_RESTRUCTURE:
-        tex.i32(len(lod.uvs))
-    for i, st in enumerate(lod.uvs):
-        if version >= V_ATTR_RESTRUCTURE:
-            tex.fstr(st.name or ("UV%d" % i))
-        tex.i32(len(st.uvs))
-        for uv in st.uvs:
-            tex.vec(uv)
-    items.append(("TEXCOORDS", len(lod.uvs), tex.get()))
-
-    items.append(("INDICES", len(lod.indices),
-                  _pack_indices(lod.indices, version)))
-
-    if lod.colors:
-        vc = _W()
-        if version >= V_ATTR_RESTRUCTURE:
-            vc.i32(len(lod.colors))
-        for st in lod.colors:
-            if version >= V_MULTI_VCOLOR:
-                vc.fstr(st.name or "COL0")
-            vc.i32(len(st.data))
-            for c in st.data:
-                vc.u8(c[0] if len(c) > 0 else 255)
-                vc.u8(c[1] if len(c) > 1 else 255)
-                vc.u8(c[2] if len(c) > 2 else 255)
-                vc.u8(c[3] if len(c) > 3 else 255)
-        items.append(("VERTEXCOLORS", len(lod.colors), vc.get()))
-
-    if lod.materials:
-        mm = _W()
-        if version >= V_ATTR_RESTRUCTURE:
-            mm.i32(len(lod.materials))
-        for mt in lod.materials:
-            mm.fstr(mt.name)
-            if version >= V_MATERIAL_PATH:
-                mm.fstr(mt.path)
-            mm.i32(mt.first_index)
-            mm.i32(mt.num_faces)
-        items.append(("MATERIALS", len(lod.materials), mm.get()))
-
-    if lod.weights:
-        wt = _W()
-        if version >= V_ATTR_RESTRUCTURE:
-            wt.i32(len(lod.weights))
-        for x in lod.weights:
-            if version >= V_ATTR_RESTRUCTURE:
-                wt.u16(x.bone)
+    def build(i, depth=0):
+        if i < 0 or i >= n or state[i] == 2 or depth > 512:
+            return
+        b = bones[i]
+        if state[i] == 1:                 # 环：当根处理
+            world[i] = (_qmat(b.rot), tuple(b.pos))
+            state[i] = 2
+            return
+        state[i] = 1
+        p = b.parent
+        if p < 0 or p >= n:
+            world[i] = (_qmat(b.rot), tuple(b.pos))
+        else:
+            build(p, depth + 1)
+            pr, pt = world[p]
+            if pr is None:
+                world[i] = (_qmat(b.rot), tuple(b.pos))
             else:
-                wt.i16(x.bone)
-            wt.i32(x.vertex)
-            wt.f32(x.weight)
-        items.append(("WEIGHTS", len(lod.weights), wt.get()))
+                world[i] = (_mm(pr, _qmat(b.rot)),
+                            _add(_mv(pr, b.pos), pt))
+        state[i] = 2
 
-    if lod.morphs:
-        mo = _W()
-        if version >= V_ATTR_RESTRUCTURE:
-            mo.i32(len(lod.morphs))
-        for m in lod.morphs:
-            mo.fstr(m.name)
-            mo.i32(len(m.deltas))
-            for d in m.deltas:
-                mo.vec(d.pos)
-                mo.vec(d.normal)
-                mo.i32(d.vertex)
-        items.append(("MORPHTARGETS", len(lod.morphs), mo.get()))
-
-    body = _pack_attrset(items, version)
-    if version >= V_ATTR_RESTRUCTURE:
-        # v10 的 UEModelLOD = FString Name + FDataAttributeSet（规范 docs/uemodel.md）：
-        # 名字照写，但属性集**自带** i32 Count 定界，不再套一层 ByteSize。
-        # 曾经漏写这里的名 → 读取端读了名，整条 LOD 流错位，末尾报「解析失步」。
-        w.fstr(lod.name or "")
-        w.raw(body)
-    else:
-        w.fstr(lod.name)
-        w.i32(len(body))
-        w.raw(body)
-    return w.get()
+    for i in range(n):
+        build(i)
+    for i in range(n):
+        if world[i] is None:
+            world[i] = (_qmat(bones[i].rot), tuple(bones[i].pos))
+    return [world[i][1] for i in range(n)]
 
 
-def _pack_skeleton(sk, version):
-    items = []
-    if sk.path:
-        w = _W()
-        w.fstr(sk.path)
-        items.append(("METADATA", 1, w.get()))
+def bone_spread(m):
+    """骨骼世界坐标的包围盒对角线长度（源 cm）。用来判断「这是整身还是部件」。
 
-    bw = _W()
-    if version >= V_ATTR_RESTRUCTURE:
-        bw.i32(len(sk.bones))
-    for b in sk.bones:
-        bw.fstr(b.name)
-        bw.i32(b.parent)
-        bw.vec(b.pos)
-        bw.vec(b.rot if len(b.rot) == 4 else (0.0, 0.0, 0.0, 1.0))
-        if version >= V_ATTR_RESTRUCTURE:
-            bw.vec(b.scale if len(b.scale) == 3 else (1.0, 1.0, 1.0))
-    items.append(("BONES", len(sk.bones), bw.get()))
-
-    if sk.sockets:
-        sw = _W()
-        if version >= V_ATTR_RESTRUCTURE:
-            sw.i32(len(sk.sockets))
-        for s in sk.sockets:
-            sw.fstr(s.name)
-            sw.fstr(s.bone)
-            sw.vec(s.pos)
-            sw.vec(s.rot)
-            sw.vec(s.scale)
-        items.append(("SOCKETS", len(sk.sockets), sw.get()))
-
-    if sk.virtual_bones:
-        vw = _W()
-        if version >= V_ATTR_RESTRUCTURE:
-            vw.i32(len(sk.virtual_bones))
-        for t in sk.virtual_bones:
-            vw.fstr(t[0])
-            vw.fstr(t[1])
-            vw.fstr(t[2])
-        items.append(("VIRTUALBONES", len(sk.virtual_bones), vw.get()))
-
-    return _pack_attrset(items, version)
-
-
-def _pack_collision(col, version):
-    w = _W()
-    w.fstr(col.name)
-    w.i32(len(col.vertices))
-    for v in col.vertices:
-        w.vec(v)
-    w.i32(len(col.indices))
-    for i in col.indices:
-        w.i32(i)
-    return w.get()
-
-
-def build_uemodel_bytes(m, version=None):
-    """把 UEModel 序列化成字节。version=None 用 m.version。"""
-    ver = _repair_version(int(version if version else m.version))
-    w = _W()
-    w.raw(MAGIC)
-    w.fstr(m.identifier or IDENT_MODEL)
-    w.u8(ver)
-    w.fstr(m.name)
-    if ver >= V_ATTR_RESTRUCTURE:
-        w.fstr(m.path or "")
-    w.bool(False)
-
-    items = []
-    lw = _W()
-    if ver >= V_ATTR_RESTRUCTURE:
-        lw.i32(len(m.lods))
-    for lod in m.lods:
-        lw.raw(_pack_lod(lod, ver))
-    items.append(("LODS", len(m.lods), lw.get()))
-
-    items.append(("SKELETON", 1, _pack_skeleton(m.skeleton, ver)))
-
-    if m.collisions:
-        cw = _W()
-        if ver >= V_ATTR_RESTRUCTURE:
-            cw.i32(len(m.collisions))
-        for col in m.collisions:
-            cw.raw(_pack_collision(col, ver))
-        items.append(("COLLISION", len(m.collisions), cw.get()))
-
-    w.raw(_pack_attrset(items, ver))
-    return w.get()
-
-
-def write_uemodel(m, path, version=None):
-    data = build_uemodel_bytes(m, version=version)
-    tmp = path + ".tmp"
-    with open(tmp, "wb") as f:
-        f.write(data)
-    os.replace(tmp, path)
-    return len(data)
+    整身模型骨架铺开（脚 0 → 头 ~150cm），对角线上百 cm；
+    局部空间部件（如头骨局部）骨架挤在原点附近，对角线很小。
+    """
+    ws = bone_world(m)
+    if not ws:
+        return 0.0
+    xs = [p[0] for p in ws]
+    ys = [p[1] for p in ws]
+    zs = [p[2] for p in ws]
+    dx = max(xs) - min(xs)
+    dy = max(ys) - min(ys)
+    dz = max(zs) - min(zs)
+    return (dx * dx + dy * dy + dz * dz) ** 0.5
 
 
 # ----------------------------------------------------------------- 文本输出 --
@@ -852,20 +643,9 @@ def print_uemodel(m, src=""):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv:
-        print("用法：python formats/uemodelio.py <model.uemodel> [--roundtrip]")
+        print("用法：python formats/uemodelio.py <model.uemodel>")
         return 1
-    path = argv[0]
-    m = read_uemodel(path, verbose=True)
-    if "--roundtrip" in argv:
-        for ver in (9, 10):
-            tmp = os.path.join(os.path.dirname(os.path.abspath(path)), "_rt_v%d.uemodel" % ver)
-            write_uemodel(m, tmp, version=ver)
-            back = read_uemodel(tmp)
-            ok = (len(back.lods) == len(m.lods)
-                  and back.skeleton.bones and len(back.skeleton.bones) == len(m.skeleton.bones))
-            print("往返 v%d：%d 字节 → %s" % (ver, os.path.getsize(tmp),
-                                          "一致" if ok else "不一致"))
-            os.remove(tmp)
+    read_uemodel(argv[0], verbose=True)
     return 0
 
 

@@ -28,9 +28,7 @@ opts 是纯 JSON 可序列化的 dict（界面直接存取），缺的键用 DEF
 
 log(msg, tag=None)：tag 为 None / "info" / "ok" / "warn" / "err" / "head"。
 """
-import contextlib
 import copy
-import io
 import os
 import re
 import shutil
@@ -45,6 +43,7 @@ for _p in (_HERE, os.path.join(os.path.dirname(_HERE), "formats")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import longpath  # noqa: E402,F401  Windows 超长路径支持（子进程 / CLI 入口同样生效）
 import archive  # noqa: E402
 import parallel  # noqa: E402
 
@@ -278,27 +277,6 @@ def output_dir(path, opts):
     return base
 
 
-class _LogWriter(io.TextIOBase):
-    """把 print() 的输出转成 log 回调（fbx2pmx 用 print 汇报进度）。"""
-
-    def __init__(self, log):
-        self._log = log
-        self._buf = ""
-
-    def write(self, s):
-        self._buf += s
-        while "\n" in self._buf:
-            line, self._buf = self._buf.split("\n", 1)
-            if line.strip():
-                self._log(line.rstrip(), None)
-        return len(s)
-
-    def flush(self):
-        if self._buf.strip():
-            self._log(self._buf.rstrip(), None)
-        self._buf = ""
-
-
 def _fmt_opts(opts, kind):
     """某个输入格式的选项。转 VRM 时格式自己的「导出表情」跟着 VRM 的「表情」开关走（界面里只显示那一个；
     格式的开关只在「只转 PMX」时显示和生效）。"""
@@ -349,8 +327,7 @@ def _unpack_fbxs(path, log):
     """unitypackage 解到临时目录（几百个资源文件，转完就删）→ ([FBX，大的在前], 临时目录)。"""
     from unitypackage_unpack import unpack
     dest = tempfile.mkdtemp(prefix="vrmify_unitypackage_")
-    with contextlib.redirect_stdout(_LogWriter(log)):
-        unpack(path, dest, verbose=False)
+    unpack(path, dest, verbose=False, log=log)
     n = sum(len(fs) for _, _, fs in os.walk(dest))
     fbxs = [p for p in find_files(dest, ".fbx") if os.path.getsize(p) > 1024]
     log("解包 %s：%d 个文件，%d 个 FBX" % (os.path.basename(path), n, len(fbxs)), "info")
@@ -379,15 +356,11 @@ def _fbx_to_pmx(fbx, out, name, o, log):
     """→ fbx2pmx.convert 的统计（其中 ["alpha"]["png_alpha"] 是已经算好的贴图透明统计）。"""
     import fbx2pmx
     log("读取 FBX：%s" % os.path.basename(fbx), "info")
-    w = _LogWriter(log)
-    with contextlib.redirect_stdout(w):
-        scene = fbx2pmx.Scene(fbx)
-        st = fbx2pmx.convert(scene, out, scale_mode="auto", flip_z=o["flip_z"],
-                             name=name, center=o["center"], morphs=o["morphs"],
-                             alpha_mode=o["alpha"], auto_facing=o["auto_facing"],
-                             face_180=o["face_180"], threads=parallel.threads())
-    w.flush()
-    return st
+    scene = fbx2pmx.Scene(fbx)
+    return fbx2pmx.convert(scene, out, scale_mode="auto", flip_z=o["flip_z"],
+                           name=name, center=o["center"], morphs=o["morphs"],
+                           alpha_mode=o["alpha"], auto_facing=o["auto_facing"],
+                           face_180=o["face_180"], threads=parallel.threads(), log=log)
 
 
 def _fbxs_to_pmx(fbxs, out_dir, o, log):
@@ -401,18 +374,19 @@ def _fbxs_to_pmx(fbxs, out_dir, o, log):
 
 
 def fbx_to_vrm(fbx, name, out_dir, opts, log, edits=None):
-    """一个 FBX → VRM；中间的 PMX 和贴图放自己的临时目录。→ [VRM 路径]，被「只转换人物」跳过时为 []。
+    """一个 FBX → VRM（内存直通，不写临时 PMX 和贴图）。→ [VRM 路径]，被「只转换人物」跳过时为 []。
     并行时在子进程里跑（parallel.run）。"""
-    import pmxio
-    work = tempfile.mkdtemp(prefix="vrmify_work_")
-    try:
-        pmx = os.path.join(work, name + ".pmx")
-        st = _fbx_to_pmx(fbx, pmx, name, _fmt_opts(opts, "fbx"), log)
-        # 中间的 PMX 只读一次，「是不是人物」的检查和转 VRM 共用
-        return _to_vrm(pmx, out_dir, opts, log, edits=edits, model=pmxio.read_pmx(pmx),
-                       tex_alpha=st["alpha"]["png_alpha"], step="PMX → VRM：%s.pmx" % name)
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
+    import fbx2pmx
+    o = _fmt_opts(opts, "fbx")
+    log("读取 FBX：%s" % os.path.basename(fbx), "info")
+    scene = fbx2pmx.Scene(fbx)
+    model, meta = fbx2pmx.build_model(
+        scene, scale_mode="auto", flip_z=o["flip_z"], name=name, center=o["center"],
+        morphs=o["morphs"], alpha_mode=o["alpha"], auto_facing=o["auto_facing"],
+        face_180=o["face_180"], threads=parallel.threads(), log=log)
+    return _to_vrm(fbx, out_dir, opts, log, name=name, edits=edits, model=model,
+                   tex_files=meta["tex_files"], opaque_tex=meta["opaque_tex"],
+                   tex_alpha=meta["png_alpha"], step="PMX → VRM：%s.pmx" % name)
 
 
 def _to_vrm(pmx, out_dir, opts, log, name=None, edits=None, model=None, step=None, **known):
@@ -602,6 +576,30 @@ def _convert_inner(path, rel, out_dir, opts, log, edits=None, name=None):
     return _convert_model(path, classify(path), out_dir, opts, log, edits, name=name)
 
 
+def _build_other(path, kind, opts, log, name):
+    """uemodel / psk / xps → 内存 PMX 模型与元数据（转 VRM 直通，不写临时 PMX / 贴图、不生成无用足 IK）。"""
+    if kind == "uemodel":
+        import uemodel2pmx
+        o = opts["uemodel"]
+        return uemodel2pmx.build_model(path, scale_mode="auto", log=log, name=name,
+                                       remove_alpha=o["alpha"], align_to=o.get("align_ref") or None,
+                                       force_double_sided=opts["vrm"]["double_sided"])
+    if kind == "psk":
+        import psk2pmx
+        o = _fmt_opts(opts, "psk")
+        return psk2pmx.build_model(path, scale_mode="auto", log=log, name=name,
+                                   jp_bones=o["jp_bones"], make_ik=False, export_morphs=o["morphs"],
+                                   remove_alpha=o["alpha"], force_double_sided=opts["vrm"]["double_sided"])
+    if kind == "xps":
+        import xps2pmx
+        o = opts["xps"]
+        return xps2pmx.build_model(path, scale_mode="auto", log=log, name=name,
+                                   jp_bones=o["jp_bones"], make_ik=False, hide_unused=o["hide_unused"],
+                                   all_double_sided=o["double_sided"], enable_edge=o["edge"],
+                                   force_double_sided=opts["vrm"]["double_sided"])
+    raise ValueError("不支持的输入：%s" % kind)
+
+
 def _convert_model(path, kind, out_dir, opts, log, edits=None, name=None):
     """name：转 VRM 时的输出名（不给时用文件名；unitypackage 里的几个模型各用各的文件名）。"""
     if kind == "pmx":
@@ -611,7 +609,7 @@ def _convert_model(path, kind, out_dir, opts, log, edits=None, name=None):
         for p in pmxs:
             log("已写出 %s" % os.path.basename(p), "ok")
         return pmxs
-    # 转 VRM 时中间的 PMX 和它的贴图只是过渡：放临时目录，转完删掉，输出目录只留 VRM
+    # 转 VRM 时内存直通，不写临时 PMX 和临时贴图目录，输出目录只留 VRM
     if kind in ("fbx", "unitypackage"):
         fbxs, dest = _unpack_fbxs(path, log) if kind == "unitypackage" else ([path], None)
         try:
@@ -619,15 +617,11 @@ def _convert_model(path, kind, out_dir, opts, log, edits=None, name=None):
         finally:
             if dest:
                 shutil.rmtree(dest, ignore_errors=True)
-    work = tempfile.mkdtemp(prefix="vrmify_work_")
-    try:
-        outs = []
-        for p in to_pmx(path, kind, work, opts, log):
-            outs += _to_vrm(p, out_dir, opts, log, name=name, edits=edits,
-                            step="PMX → VRM：%s" % os.path.basename(p))
-        return outs
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
+    stem = os.path.splitext(os.path.basename(path))[0]
+    model, meta = _build_other(path, kind, opts, log, name=stem)
+    return _to_vrm(path, out_dir, opts, log, name=name or stem, edits=edits, model=model,
+                   tex_files=meta["tex_files"], opaque_tex=meta["opaque_tex"],
+                   step="PMX → VRM：%s.pmx" % stem)
 
 
 def not_an_avatar(model, weights=None):
