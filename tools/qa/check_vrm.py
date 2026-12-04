@@ -29,9 +29,10 @@ from collections import Counter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-sys.path[:0] = [os.path.join(ROOT, "formats"), os.path.join(ROOT, "convert")]
-import vrmio  # noqa: E402
-from vrmconv.humanoid import _vrm_anchor  # noqa: E402
+if __name__ == "__main__" and ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+from formats import vrmio  # noqa: E402
+from convert.vrmconv.humanoid import _vrm_anchor  # noqa: E402
 
 # ---------------------------------------------------------------- humanoid --
 _B10 = set("hips spine chest upperChest neck head leftEye rightEye jaw leftUpperLeg leftLowerLeg "

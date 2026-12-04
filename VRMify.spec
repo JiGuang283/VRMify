@@ -43,20 +43,15 @@ if is_win:
 
 a = Analysis(
     ['ui/app.py'],
-    # 模块之间是用裸名 import 的（import pipeline / pmxio …），运行期才把子目录加进 sys.path，
-    # PyInstaller 的静态分析看不到，所以子目录要写进 pathex
-    pathex=['.', 'ui', 'convert', 'formats'],
+    pathex=['.'],
     binaries=[],
     # 界面页面和预览组件（three.js / three-vrm 离线副本）；server.py 在 _MEIPASS 下按同样的相对路径找
     datas=[('ui/web', 'ui/web'), ('ui/viewer', 'ui/viewer')],
     hiddenimports=[
-        'server', 'version', 'pipeline', 'parallel', 'pmx2vrm', 'vrm_edit', 'logtext',
-        'vrmconv', 'vrmconv.humanoid', 'vrmconv.skeleton', 'vrmconv.mesh', 'vrmconv.materials',
-        'vrmconv.expressions', 'vrmconv.springbone', 'vrmconv.vrm_ext', 'vrmconv.mathutil',
-        'vrmconv.textures', 'vrmconv.autophys', 'vrmconv.morphbake', 'vrmconv.checks', 'vrmconv.springbone_v0',
-        # 其它输入格式（pipeline 里按需 import）
-        'fbx2pmx', 'fbx_reader', 'unitypackage_unpack', 'archive', 'uemodel2pmx', 'uemodelio',
-        'psk2pmx', 'pskio', 'xps2pmx', 'xpsio', 'pmxio', 'vrmio', 'imgio', 'longpath', 'unityasset',
+        # 按需延迟 import 的格式转换器与可选解压库
+        'convert.fbx2pmx', 'convert.uemodel2pmx', 'convert.psk2pmx', 'convert.xps2pmx',
+        'convert.pmx2vrm', 'convert.vrm_edit',
+        'formats.uemodelio', 'formats.unitypackage_unpack',
         'zstandard',
         # 浏览器模式下的文件对话框（子进程 --dialog）
         'tkinter', 'tkinter.filedialog',

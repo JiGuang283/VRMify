@@ -16,8 +16,9 @@ import sys
 import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(ROOT, "ui"))
-from version import __version__  # noqa: E402
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+from ui.version import __version__  # noqa: E402
 
 APP = "VRMify"
 # 随程序一起发的文档：GPL-3.0 要求附上许可证；README 里有用法和源码出处

@@ -10,5 +10,5 @@
   vrm_ext      VRMC_vrm / VRM 0.x 扩展本体
   mathutil     3x3 矩阵小工具
 
-依赖 formats/ 下的 pmxio、vrmio（作为顶层模块导入，调用方负责把 formats/ 放进 sys.path）。
+依赖 formats 包下的 pmxio、vrmio。
 """

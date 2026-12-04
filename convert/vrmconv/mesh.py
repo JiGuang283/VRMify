@@ -3,7 +3,7 @@
 import heapq
 import math
 
-import vrmio
+from formats import vrmio
 
 
 def _weights_of(v, nb, alias):

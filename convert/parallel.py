@@ -136,11 +136,8 @@ def _init(q):
 
 def _install_longpath():
     """子进程（spawn）不会跑 ui/server.py，在这里确保 Windows 超长路径兼容层已挂载。"""
-    fmt = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "formats")
-    if os.path.isdir(fmt) and fmt not in sys.path:
-        sys.path.insert(0, fmt)
     try:
-        import longpath  # noqa: F401
+        import formats.longpath  # noqa: F401
     except ImportError:
         pass
 

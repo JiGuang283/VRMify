@@ -29,10 +29,8 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 VIEWER = os.path.join(ROOT, "ui", "viewer")
-for _p in ("convert", "formats"):
-    _d = os.path.join(ROOT, _p)
-    if _d not in sys.path:
-        sys.path.insert(0, _d)
+if __name__ == "__main__" and ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
 
 # 列：[名字, 机位, 表情 {名字: 值}, 视线 (yaw, pitch) 或 None]
 SHOTS = [["全身", "body", {}, None], ["脸", "face", {}, None]]
@@ -236,7 +234,7 @@ def row_label(path, all_paths):
 
 def to_vrms(paths, tmp, log):
     """→ [(行标签, VRM 路径)]；不是 VRM 的先用当前代码转（临时目录，按 VRM 1.0 的默认选项）。"""
-    import pipeline
+    from convert import pipeline
     out = []
     for i, p in enumerate(paths):
         if p.lower().endswith(".vrm"):

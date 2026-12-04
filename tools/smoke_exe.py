@@ -32,10 +32,8 @@ import urllib.request
 import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-for _p in ("tests", "convert", "formats", os.path.join("tools", "qa"), "ui"):
-    _d = os.path.join(ROOT, _p)
-    if _d not in sys.path:
-        sys.path.insert(0, _d)
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
 APP = "VRMify"
 STATIC = ["/", "/app.js", "/core.js", "/files.js", "/options.js", "/run.js", "/preview.js", "/tune.js", "/layout.js", "/i18n.js", "/viewer/viewer-core.js", "/viewer/vendor/three/three.module.min.js",
           "/viewer/vendor/three-vrm/three-vrm.module.min.js", "/viewer/vendor/three/addons/libs/ammo.wasm.js",
@@ -48,8 +46,8 @@ class Failed(Exception):
 
 def make_inputs(folder):
     """合成模型 → {名字: 路径}：PMX、zip（PMX + 贴图）、FBX、unitypackage（里面一个 FBX）。"""
-    import fbxout
-    import synth
+    from formats import fbxout
+    from tests import synth
     pmx = synth.build(os.path.join(folder, "pmx"), "合成")
     src = os.path.dirname(synth.build(os.path.join(folder, "zip_src"), "合成zip"))     # 输出名不和 PMX 的撞
     zp = os.path.join(folder, "合成包.zip")
@@ -115,8 +113,8 @@ class Client:
 
 
 def run(exe, inputs, tmp, report, timeout):
-    import check_vrm
-    from version import __version__
+    from tools.qa import check_vrm
+    from ui.version import __version__
 
     port = free_port()
     env = dict(os.environ, VRMIFY_DATA=os.path.join(tmp, "data"))

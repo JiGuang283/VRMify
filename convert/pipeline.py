@@ -32,20 +32,14 @@ import copy
 import os
 import re
 import shutil
-import sys
 import tempfile
 import time
 import traceback
 import zipfile
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-for _p in (_HERE, os.path.join(os.path.dirname(_HERE), "formats")):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
-
-import longpath  # noqa: E402,F401  Windows 超长路径支持（子进程 / CLI 入口同样生效）
-import archive  # noqa: E402
-import parallel  # noqa: E402
+import formats.longpath  # noqa: F401  Windows 超长路径支持（子进程 / CLI 入口同样生效）
+from formats import archive
+from convert import parallel
 
 KINDS = {".pmx": "pmx", ".vrm": "vrm", ".fbx": "fbx", ".unitypackage": "unitypackage",
          ".uemodel": "uemodel", ".psk": "psk", ".pskx": "psk", ".xps": "xps", ".zip": "zip"}
@@ -185,7 +179,7 @@ def extract_zip(path, dest):
     文件名按 zip_members 的默认解码落盘后，再读每个 PMX：某个文件换一种解码正好是 PMX 引用的
     贴图路径（或 PMX 自己的模型名），就改成那个名字——否则贴图对不上，转出来没有贴图。
     """
-    import pmxio
+    from formats import pmxio
     entries = []                                     # (落盘相对路径, [候选相对路径])
     n = 0
     with zipfile.ZipFile(path) as zf:
@@ -300,19 +294,19 @@ def to_pmx(path, kind, out_dir, opts, log):
                 shutil.rmtree(dest, ignore_errors=True)
     out = os.path.join(out_dir, stem + ".pmx")
     if kind == "uemodel":
-        import uemodel2pmx
+        from convert import uemodel2pmx
         o = opts["uemodel"]
         uemodel2pmx.convert(path, out, scale_mode="auto", log=log, name=stem,
                             remove_alpha=o["alpha"], align_to=o.get("align_ref") or None,
                             force_double_sided=opts["vrm"]["double_sided"])
     elif kind == "psk":
-        import psk2pmx
+        from convert import psk2pmx
         o = _fmt_opts(opts, "psk")
         psk2pmx.convert(path, out, scale_mode="auto", log=log, name=stem,
                         jp_bones=o["jp_bones"], make_ik=o["ik"], export_morphs=o["morphs"],
                         remove_alpha=o["alpha"], force_double_sided=opts["vrm"]["double_sided"])
     elif kind == "xps":
-        import xps2pmx
+        from convert import xps2pmx
         o = opts["xps"]
         xps2pmx.convert(path, out, scale_mode="auto", log=log, name=stem,
                         jp_bones=o["jp_bones"], make_ik=o["ik"], hide_unused=o["hide_unused"],
@@ -325,7 +319,7 @@ def to_pmx(path, kind, out_dir, opts, log):
 
 def _unpack_fbxs(path, log):
     """unitypackage 解到临时目录（几百个资源文件，转完就删）→ ([FBX，大的在前], 临时目录)。"""
-    from unitypackage_unpack import unpack
+    from formats.unitypackage_unpack import unpack
     dest = tempfile.mkdtemp(prefix="vrmify_unitypackage_")
     unpack(path, dest, verbose=False, log=log)
     n = sum(len(fs) for _, _, fs in os.walk(dest))
@@ -354,7 +348,7 @@ def _unique_names(paths):
 
 def _fbx_to_pmx(fbx, out, name, o, log):
     """→ fbx2pmx.convert 的统计（其中 ["alpha"]["png_alpha"] 是已经算好的贴图透明统计）。"""
-    import fbx2pmx
+    from convert import fbx2pmx
     log("读取 FBX：%s" % os.path.basename(fbx), "info")
     scene = fbx2pmx.Scene(fbx)
     return fbx2pmx.convert(scene, out, scale_mode="auto", flip_z=o["flip_z"],
@@ -376,7 +370,7 @@ def _fbxs_to_pmx(fbxs, out_dir, o, log):
 def fbx_to_vrm(fbx, name, out_dir, opts, log, edits=None):
     """一个 FBX → VRM（内存直通，不写临时 PMX 和贴图）。→ [VRM 路径]，被「只转换人物」跳过时为 []。
     并行时在子进程里跑（parallel.run）。"""
-    import fbx2pmx
+    from convert import fbx2pmx
     o = _fmt_opts(opts, "fbx")
     log("读取 FBX：%s" % os.path.basename(fbx), "info")
     scene = fbx2pmx.Scene(fbx)
@@ -393,8 +387,8 @@ def _to_vrm(pmx, out_dir, opts, log, name=None, edits=None, model=None, step=Non
     """PMX → [VRM 路径]。opts["vrm"]["avatar_only"] 时先看是不是人物（not_an_avatar），不是就跳过、返回 []；
     检查用的模型和顶点权重接着给转换用。step：确定要转时先记一行日志。known 见 pmx_to_vrm。"""
     if opts["vrm"].get("avatar_only", True):
-        import pmxio
-        from vrmconv import mesh
+        from formats import pmxio
+        from convert.vrmconv import mesh
         if model is None:
             model = pmxio.read_pmx(pmx)
         weights = mesh.vertex_weights(model["vertices"], len(model["bones"]), {})
@@ -496,7 +490,7 @@ def find_files(root, ext):
 def pmx_to_vrm(pmx, out_dir, opts, log, name=None, edits=None, **known):
     """PMX → VRM，返回 VRM 路径。edits：界面里对这个模型做的调整（见 vrm_edit），转完套上。
     known：调用方已经读好 / 算好的 model、raw_weights、tex_alpha（见 pmx2vrm.convert）。"""
-    import pmx2vrm
+    from convert import pmx2vrm
     o = opts["vrm"]
     stem = name or os.path.splitext(os.path.basename(pmx))[0]
     out = os.path.join(out_dir, stem + ".vrm")
@@ -512,7 +506,7 @@ def pmx_to_vrm(pmx, out_dir, opts, log, name=None, edits=None, **known):
                     combo_expr=bool(o.get("combo_expr", True)), extra_expr=bool(o.get("extra_expr", True)),
                     collapse_bones=bool(o.get("collapse_bones", True)), threads=parallel.threads(), **known)
     if edits:
-        import vrm_edit
+        from convert import vrm_edit
         if not vrm_edit.is_empty(edits):
             n = vrm_edit.apply(out, edits)
             log("已应用保存的调整（%d 项）" % n, "info")
@@ -579,19 +573,19 @@ def _convert_inner(path, rel, out_dir, opts, log, edits=None, name=None):
 def _build_other(path, kind, opts, log, name):
     """uemodel / psk / xps → 内存 PMX 模型与元数据（转 VRM 直通，不写临时 PMX / 贴图、不生成无用足 IK）。"""
     if kind == "uemodel":
-        import uemodel2pmx
+        from convert import uemodel2pmx
         o = opts["uemodel"]
         return uemodel2pmx.build_model(path, scale_mode="auto", log=log, name=name,
                                        remove_alpha=o["alpha"], align_to=o.get("align_ref") or None,
                                        force_double_sided=opts["vrm"]["double_sided"])
     if kind == "psk":
-        import psk2pmx
+        from convert import psk2pmx
         o = _fmt_opts(opts, "psk")
         return psk2pmx.build_model(path, scale_mode="auto", log=log, name=name,
                                    jp_bones=o["jp_bones"], make_ik=False, export_morphs=o["morphs"],
                                    remove_alpha=o["alpha"], force_double_sided=opts["vrm"]["double_sided"])
     if kind == "xps":
-        import xps2pmx
+        from convert import xps2pmx
         o = opts["xps"]
         return xps2pmx.build_model(path, scale_mode="auto", log=log, name=name,
                                    jp_bones=o["jp_bones"], make_ik=False, hide_unused=o["hide_unused"],
@@ -632,9 +626,9 @@ def not_an_avatar(model, weights=None):
       头部（头骨及其子骨，包括头发、眼睛）没挂任何顶点，或者两只手都没挂顶点（认不出手时不看手）。
     model：PMX 路径或读好的模型（pmxio.read_pmx）；weights：已经算好的不带别名的顶点权重。
     """
-    import pmxio
-    from vrmconv import mesh
-    from vrmconv.humanoid import _map_humanoid
+    from formats import pmxio
+    from convert.vrmconv import mesh
+    from convert.vrmconv.humanoid import _map_humanoid
     m = model if isinstance(model, dict) else pmxio.read_pmx(model)
     human = _map_humanoid(m["bones"], True, {})
     parents = [b["parent"] for b in m["bones"]]

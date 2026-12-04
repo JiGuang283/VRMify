@@ -36,14 +36,12 @@ import json
 import os
 import sys
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-for _p in (_HERE, os.path.join(os.path.dirname(_HERE), "formats")):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+if __name__ == "__main__":
+    _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _root not in sys.path:
+        sys.path.insert(0, _root)
 
-import imgio          # noqa: E402
-import pmxio          # noqa: E402
-import uemodelio      # noqa: E402
+from formats import imgio, pmxio, uemodelio  # noqa: E402
 
 
 def _log_default(msg, tag=None):
@@ -920,7 +918,7 @@ def convert(path, out_path, scale_mode="fixed", lod_index=0, log=None,
     # ---- 可选：同时导出 FBX（与 PMX 同一姿势，Y-up 右手系，便于进 Blender/UE）
     if fbx_path:
         try:
-            import fbxout
+            from formats import fbxout
             st["fbx"] = fbxout.export_model(
                 fbx_path, model["vertices"], model["faces"], model["materials"],
                 model["bones"], model["morphs"],

@@ -26,8 +26,8 @@ import copy
 import os
 import time
 
-import vrmio
-from vrmconv import morphbake
+from formats import vrmio
+from convert.vrmconv import morphbake
 
 PRESETS_1 = ["happy", "angry", "sad", "relaxed", "surprised", "neutral",
              "aa", "ih", "ou", "ee", "oh", "blink", "blinkLeft", "blinkRight",

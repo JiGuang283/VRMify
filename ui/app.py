@@ -16,8 +16,10 @@ import time
 import webbrowser
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-if HERE not in sys.path:
-    sys.path.insert(0, HERE)
+if __name__ == "__main__" and not getattr(sys, "frozen", False):
+    _root = os.path.dirname(HERE)
+    if _root not in sys.path:
+        sys.path.insert(0, _root)
 
 
 def _dialog(mode):
@@ -106,8 +108,8 @@ def _diagnose(backend, mode, reason=None, detail=""):
     """启动方式和原因写进数据文件夹的 startup.log（每次启动覆盖），用户反馈问题时可以直接发过来；
     退到浏览器时把原因交给页面显示（server.Backend.mode_note）。"""
     import platform
-    import server
-    from version import __version__
+    from ui import server
+    from ui.version import __version__
     path = os.path.join(server.DATA_DIR, "startup.log")
     if reason:
         backend.mode_note = {"zh": reason[0], "en": reason[1], "kind": reason[2], "log": path}
@@ -163,7 +165,7 @@ def main(argv=None):
     except Exception:
         pass
 
-    import server
+    from ui import server
     backend, srv, url = server.serve(a.port)
     if a.paths:
         backend.add_paths(a.paths)

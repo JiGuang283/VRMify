@@ -23,18 +23,17 @@ import argparse
 import os
 import sys
 
-# 让 `python convert/pmx2vrm.py ...` 也能直接跑：脚本自己所在目录（convert/）和同级的
-# formats/ 都要进 sys.path。以前这里只加了 convert/，于是 `import pmxio` 之类会
-# ModuleNotFoundError —— 而 README 里给的命令行用法就是这么调的。
-_HERE = os.path.dirname(os.path.abspath(__file__))
-for _p in (_HERE, os.path.join(os.path.dirname(_HERE), "formats")):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
-import pmxio  # noqa: E402
-import vrmio  # noqa: E402
-from vrmconv import autophys, checks, expressions, mesh, morphbake, skeleton, springbone_v0, textures, vrm_ext  # noqa: E402
-from vrmconv.materials import MaterialBuilder  # noqa: E402
-from vrmconv.springbone import _build_springs  # noqa: E402
+if __name__ == "__main__":
+    _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _root not in sys.path:
+        sys.path.insert(0, _root)
+
+from formats import pmxio, vrmio  # noqa: E402
+from convert.vrmconv import (  # noqa: E402
+    autophys, checks, expressions, mesh, morphbake, skeleton, springbone_v0, textures, vrm_ext,
+)
+from convert.vrmconv.materials import MaterialBuilder  # noqa: E402
+from convert.vrmconv.springbone import _build_springs  # noqa: E402
 
 
 # ---------------------------------------------------------------- 主流程 --

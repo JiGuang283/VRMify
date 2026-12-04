@@ -13,10 +13,7 @@ import os
 import struct
 import zlib
 
-try:
-    import imgio
-except ImportError:
-    from . import imgio
+from . import imgio
 
 GLB_MAGIC = 0x46546C67          # "glTF"
 CHUNK_JSON = 0x4E4F534A         # "JSON"

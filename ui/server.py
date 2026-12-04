@@ -92,20 +92,13 @@ def _data_dir():
 
 
 DATA_DIR = _data_dir()
-for _p in ("convert", "formats"):
-    _d = os.path.join(ROOT, _p)
-    if _d not in sys.path:
-        sys.path.insert(0, _d)
 # Windows 超长路径（MAX_PATH 260）兼容层：要在其它模块 import 之前装上（导入即生效），
 # Unity 资源包解出的深层目录树超过 260 字符时 open / makedirs 才不会报 FileNotFoundError
-import longpath  # noqa: E402,F401
-import logtext  # noqa: E402
-import pipeline  # noqa: E402
-import parallel  # noqa: E402
-import vrm_edit  # noqa: E402
-from version import __version__  # noqa: E402
-import vrmio  # noqa: E402
-from vrmconv import textures  # noqa: E402
+import formats.longpath  # noqa: E402,F401
+from formats import vrmio  # noqa: E402
+from convert import logtext, parallel, pipeline, vrm_edit  # noqa: E402
+from convert.vrmconv import textures  # noqa: E402
+from ui.version import __version__  # noqa: E402
 
 WEB = os.path.join(ROOT, "ui", "web")
 VIEWER = os.path.join(ROOT, "ui", "viewer")
@@ -809,7 +802,7 @@ class Backend:
             return {"path": ""}
         out = {"path": r[0]}
         try:
-            import uemodelio
+            from formats import uemodelio
             spread = uemodelio.bone_spread(uemodelio.read_uemodel(r[0]))
             if spread and spread < 120.0:
                 out["warn"] = "%.0f" % spread
@@ -891,7 +884,6 @@ class Handler(SimpleHTTPRequestHandler):
             inside = False
         if not inside or not os.path.isfile(p):
             # 贴图不在 PMX 记的位置：和转换时一样按文件名在模型文件夹里找（vrmio.TextureFinder）
-            import vrmio
             with self.backend.lock:
                 finder = self.backend.finders.get(tok)
                 if finder is None:
@@ -920,7 +912,6 @@ class Handler(SimpleHTTPRequestHandler):
         if head.startswith((b"GIF8", b"RIFF")):
             return self._send_bytes(data, "image/gif" if head.startswith(b"GIF8") else "image/webp")
         try:                                    # DDS 等浏览器不认的：现转 PNG
-            import vrmio
             png = vrmio.decode_image(data)
         except Exception:  # noqa: BLE001
             png = None

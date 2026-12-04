@@ -10,14 +10,12 @@ import unittest
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-UI = os.path.join(os.path.dirname(HERE), "ui")
-if UI not in sys.path:
-    sys.path.insert(0, UI)
+ROOT = os.path.dirname(HERE)
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
 os.environ.setdefault("VRMIFY_DATA", tempfile.mkdtemp(prefix="m2v_data_"))
-import app  # noqa: E402
-import server  # noqa: E402
-import logtext  # noqa: E402,I100
-import version  # noqa: E402
+from ui import app, server, version  # noqa: E402
+from convert import logtext  # noqa: E402
 
 
 class VersionTest(unittest.TestCase):
@@ -83,7 +81,7 @@ class OutputDefaultTest(unittest.TestCase):
                          "beside")
 
     def test_app_folder_used(self):
-        import pipeline
+        from convert import pipeline
         out = tempfile.mkdtemp(prefix="m2v_app_")
         opts = pipeline.merged({"output": {"mode": "app", "app_folder": out, "subfolder": False}})
         self.assertEqual(pipeline.output_dir("X:/models/a.pmx", opts), out)
@@ -239,10 +237,9 @@ class AutoThumbTest(unittest.TestCase):
 
     def test_auto_vs_manual(self):
         import base64
-        sys.path[:0] = [os.path.join(os.path.dirname(HERE), p) for p in ("convert", "formats")] + [HERE]
-        import pmx2vrm
-        import synth
-        import vrmio
+        from convert import pmx2vrm
+        from formats import vrmio
+        from tests import synth
         tmp = tempfile.mkdtemp(prefix="m2v_thumb_")
         pmx = synth.build(os.path.join(tmp, "src"))
         vrm = os.path.join(tmp, "out.vrm")
@@ -281,11 +278,9 @@ class AutoThumbTest(unittest.TestCase):
     def test_per_model(self):
         """一个包里几个模型：缩略图各存各的、只写进自己的 VRM；旧版按文件存的那张分给各个模型。"""
         import base64
-        sys.path[:0] = [os.path.join(os.path.dirname(HERE), p) for p in ("convert", "formats")] + [HERE]
-        import pmx2vrm
-        import synth
-        import vrm_edit
-        import vrmio
+        from convert import pmx2vrm, vrm_edit
+        from formats import vrmio
+        from tests import synth
         tmp = tempfile.mkdtemp(prefix="m2v_thumbs_")
         pmx = synth.build(os.path.join(tmp, "src"))
         vrms = [os.path.join(tmp, n + ".vrm") for n in ("a", "b")]

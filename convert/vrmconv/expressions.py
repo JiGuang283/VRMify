@@ -3,7 +3,7 @@
 import re
 import unicodedata
 
-import vrmio
+from formats import vrmio
 
 from . import morphbake
 from .materials import _lin_rgb, _mmd_color, _morph_material

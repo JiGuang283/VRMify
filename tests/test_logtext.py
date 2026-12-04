@@ -7,11 +7,9 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-for _p in ("convert", "formats"):
-    _d = os.path.join(ROOT, _p)
-    if _d not in sys.path:
-        sys.path.insert(0, _d)
-import logtext  # noqa: E402
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+from convert import logtext  # noqa: E402
 
 LOG_CALLS = {"log", "_log", "_l", "lg", "say", "warn", "_warn", "note", "_note"}
 PRINTS = set()                    # 所有转换器统一走 log 回调，不再通过 stdout 捕获

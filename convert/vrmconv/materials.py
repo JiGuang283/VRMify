@@ -8,8 +8,7 @@ import io
 import math
 import os
 
-import imgio
-import vrmio
+from formats import imgio, vrmio
 
 ALPHA_GRID = 1024     # 统计 UV 覆盖区域的透明度时，贴图 alpha 缩到的最长边（像素）
 

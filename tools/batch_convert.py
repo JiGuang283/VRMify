@@ -27,8 +27,9 @@ import zipfile
 from concurrent.futures import ProcessPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path[:0] = [os.path.join(ROOT, "convert"), os.path.join(ROOT, "formats")]
-import pipeline  # noqa: E402
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+from convert import pipeline  # noqa: E402
 
 char_name = pipeline.nice_name                   # 角色文件夹名 → 输出用的角色名
 
@@ -69,8 +70,9 @@ def collect(model_dir, extract_dir, only=None):
 
 def run(job):
     folder, pmx, src, out_dir, variants, spec = job
-    sys.path[:0] = [os.path.join(ROOT, "convert"), os.path.join(ROOT, "formats")]
-    import pmx2vrm
+    if ROOT not in sys.path:
+        sys.path.insert(0, ROOT)
+    from convert import pmx2vrm
     stem = os.path.splitext(os.path.basename(pmx))[0]
     res = {"folder": folder, "char": char_name(folder), "pmx": pmx, "src": src, "stem": stem}
     for label, spring in variants:

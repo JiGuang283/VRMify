@@ -17,11 +17,11 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-for _p in ("convert", "formats"):
-    sys.path.insert(0, os.path.join(ROOT, _p))
-import pipeline  # noqa: E402
-import pmxio  # noqa: E402
-from vrmconv import checks, mesh, skeleton  # noqa: E402
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+from convert import pipeline  # noqa: E402
+from formats import pmxio  # noqa: E402
+from convert.vrmconv import checks, mesh, skeleton  # noqa: E402
 
 
 def pmx_files(paths, tmp):

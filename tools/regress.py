@@ -23,23 +23,26 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 GOLDEN = os.path.join(ROOT, "tests", ".golden")
-sys.path.insert(0, os.path.join(HERE, "qa"))
 
 
 def _use_code(root):
-    """让 import pmx2vrm / vrmio 来自 root 这份代码。"""
-    for p in (os.path.join(root, "formats"), os.path.join(root, "convert")):
-        sys.path.insert(0, p)
+    """让 convert / formats 来自 root 这份代码，同时保证本仓库 tools.qa 可导入。"""
+    root = os.path.abspath(root)
+    if root in sys.path:
+        sys.path.remove(root)
+    sys.path.insert(0, root)
+    if ROOT not in sys.path:
+        sys.path.append(ROOT)
 
 
 def _convert(pmx, out, spec):
-    import pmx2vrm
+    from convert import pmx2vrm
     pmx2vrm.convert(pmx, out, spec="1.0" if spec == "1.0" else "0.x",
                     meta={"title": os.path.splitext(os.path.basename(pmx))[0]})
 
 
 def _fingerprint(path):
-    import vrmio
+    from formats import vrmio
     g, b = vrmio.read_glb(path)
     return {"json": g, "bin_sha256": hashlib.sha256(b).hexdigest(), "bin_len": len(b),
             "size": os.path.getsize(path)}
@@ -113,7 +116,7 @@ def record(args):
 
 
 def check(args):
-    import check_vrm
+    from tools.qa import check_vrm
     try:
         with open(os.path.join(GOLDEN, "manifest.json"), encoding="utf-8") as f:
             manifest = json.load(f)
@@ -179,7 +182,7 @@ def main(argv=None):
     except Exception:
         pass
     _use_code(a.code)
-    import pmx2vrm  # noqa: F401  先从 --code 导入（check_vrm 会把本仓库的路径插到最前面）
+    from convert import pmx2vrm  # noqa: F401  先从 --code 导入
     return record(a) if a.cmd == "record" else check(a)
 
 

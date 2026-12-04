@@ -21,18 +21,13 @@ import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-for _p in (HERE, os.path.join(ROOT, "convert"), os.path.join(ROOT, "formats"), os.path.join(ROOT, "tools", "qa")):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
-import archive  # noqa: E402
-import check_vrm  # noqa: E402
-import pipeline  # noqa: E402
-import pmxio  # noqa: E402
-import pmx2vrm  # noqa: E402
-import synth  # noqa: E402
-import vrm_edit  # noqa: E402
-import vrmio  # noqa: E402
-from vrmconv import expressions, mesh, morphbake, textures  # noqa: E402
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+from formats import archive, pmxio, vrmio  # noqa: E402
+from convert import pipeline, pmx2vrm, vrm_edit  # noqa: E402
+from convert.vrmconv import expressions, mesh, morphbake, textures  # noqa: E402
+from tools.qa import check_vrm  # noqa: E402
+from tests import synth  # noqa: E402
 
 _VALIDATORS = None
 
@@ -122,7 +117,7 @@ class ConvertTest(Base):
 
     def test_auto_spring(self):
         # 去掉所有刚体：头发骨（髪1～3）应按名字自动补成 SpringBone，身体补碰撞体
-        import pmxio
+        from formats import pmxio
         m = pmxio.read_pmx(self.pmx)
         m["rigid_bodies"], m["joints"] = [], []
         bare = os.path.join(self.tmp, "src", "nophys.pmx")
@@ -138,7 +133,7 @@ class ConvertTest(Base):
 
     def test_sideways_model_is_turned(self):
         # 侧着的模型（Unreal 来的 psk 常见）：转正后和正面的结果一样
-        import pmxio
+        from formats import pmxio
         m = pmxio.read_pmx(self.pmx)
         m["rigid_bodies"], m["joints"] = [], []
         front = os.path.join(self.tmp, "src", "front.pmx")
@@ -223,7 +218,7 @@ class AlphaStatsTest(unittest.TestCase):
     def test_only_the_covered_area_counts(self):
         """贴图拼着用不到的半透明图层时，材质只按 UV 用到的部分判断透明模式；
         UV 全落在完全透明处（靠 UV 表情挪过去才显示的贴片）时按整张图。"""
-        from vrmconv.materials import MaterialBuilder
+        from convert.vrmconv.materials import MaterialBuilder
         tmp = tempfile.mkdtemp(prefix="m2v_cov_")
         # u < 0.5 不透明 · 0.5～0.75 半透明 · 0.75 以后完全透明（整张图看是半透明为主）
         with open(os.path.join(tmp, "atlas.png"), "wb") as f:
@@ -331,7 +326,7 @@ class TextureFindTest(unittest.TestCase):
     """贴图不在 PMX 记的位置：按文件名在模型文件夹里找；找不到 / 读不了的在日志里列出来。"""
 
     def test_finder(self):
-        import vrmio
+        from formats import vrmio
         tmp = tempfile.mkdtemp(prefix="m2v_tex_")
         try:
             for rel in ("tex/Body.PNG", "other/sub/body.png", "deep/face.tga", "x/a/eye.png", "y/eye.png"):
@@ -389,7 +384,7 @@ class OneSidedLayerTest(unittest.TestCase):
         return verts, faces
 
     def test_hull(self):
-        from vrmconv import materials
+        from convert.vrmconv import materials
         model = {"vertices": [], "faces": [], "materials": [],
                  "bones": [{"name": "頭", "pos": (0, 10, 0), "tail_kind": 0, "tail": (0, 0.1, 0)},
                            {"name": "玉", "pos": (5, 0, 0), "tail_kind": 0, "tail": (0, 0.1, 0)}]}
@@ -422,7 +417,7 @@ class PartialAppendTest(unittest.TestCase):
         return bones, bs, rbs, weights
 
     def test_split(self):
-        from vrmconv import skeleton
+        from convert.vrmconv import skeleton
         bones, bs, rbs, w = self.rig()
         out = skeleton.split_partial(bones, bs, w, rbs, lambda *a: None)
         self.assertEqual(sorted(out[0]), [(2, 0.5), (4, 0.5)])
@@ -438,7 +433,7 @@ class PartialAppendTest(unittest.TestCase):
         self.assertIs(skeleton.split_partial(bones, bs, w, rbs, lambda *a: None), w)
 
     def test_follow_check(self):
-        from vrmconv import checks, skeleton
+        from convert.vrmconv import checks, skeleton
         bones, bs, rbs, w = self.rig()
         found = checks.follow(bones, bs, w, w)
         self.assertEqual([(c, b, h) for c, b, h, _, _ in found], [(40, 4, "leftLowerLeg")])
@@ -449,7 +444,7 @@ class PartialAppendTest(unittest.TestCase):
 
     def test_odd_bones(self):
         from types import SimpleNamespace
-        from vrmconv import checks
+        from convert.vrmconv import checks
         vpos = [(x * 0.1, y * 0.5, 0.0) for x in range(-30, 31) for y in range(0, 41)]   # 6 宽、20 高的板
         bpos = [(0, 10, 0), (0, 14, 0), (1, 15, 0), (-1, 15, 0), (2.5, 15, 0), (-8, 15, 0), (2.9, 1, 0)]
         human = {"hips": 0, "spine": 1, "leftShoulder": 2, "rightShoulder": 3, "leftUpperArm": 4,
@@ -478,7 +473,7 @@ class LegBonesTest(unittest.TestCase):
                 b("両目", 0, (0, 15, -1)), b("左目", 0, (0.3, 15, -0.2), 9)]
 
     def test_aliases(self):
-        from vrmconv import humanoid
+        from convert.vrmconv import humanoid
         for off, merged in ((0.0, True), (0.3, True), (2.0, True), (3.0, False)):   # 足首 那一节长 5：一半是 2.5
             bones = self.leg(off)
             alias = humanoid._append_aliases(bones, humanoid._clean_parents(bones), eps=0.01)
@@ -489,7 +484,7 @@ class LegBonesTest(unittest.TestCase):
 
     def test_thigh_d_beside_its_parent(self):
         """足D 偏离 足 0.4，父骨 腰キャンセル 和 足D 重合：按 足 那一节（长 4）算容差，照样合并。"""
-        from vrmconv import humanoid
+        from convert.vrmconv import humanoid
         b = self.bone
         bones = [b("下半身", -1, (0, 11, 0)), b("腰キャンセル左", 0, (1.1, 10, -0.4)),
                  b("左足", 1, (1, 10, 0)), b("左ひざ", 2, (1, 6, 0)), b("左足D", 1, (1.1, 10, -0.4), 2)]
@@ -498,7 +493,7 @@ class LegBonesTest(unittest.TestCase):
 
     def test_same_chain_not_siblings(self):
         """足D 挂在 下半身 下、足 挂在 腰キャンセル 下：都跟着 hips 动，照样合并；挂在 全ての親 下的道具骨不并。"""
-        from vrmconv import humanoid
+        from convert.vrmconv import humanoid
         b = self.bone
         bones = [b("全ての親", -1, (0, 0, 0)), b("下半身", 0, (0, 11, 0)), b("腰キャンセル左", 1, (1, 10, 0)),
                  b("左足", 2, (1, 10, 0)), b("左ひざ", 3, (1, 6, 0)), b("左足D", 1, (1.1, 10, -0.4), 3),
@@ -509,7 +504,7 @@ class LegBonesTest(unittest.TestCase):
         self.assertNotIn(6, alias)
 
     def test_toes(self):
-        from vrmconv import humanoid
+        from convert.vrmconv import humanoid
         bones = self.leg(0.3)
         alias = humanoid._append_aliases(bones, humanoid._clean_parents(bones), eps=0.01)
         human = {"leftToes": 8}
@@ -1802,7 +1797,7 @@ class SpringV0Test(Base):
 
     def test_to_secondary_shapes(self):
         """胶囊沿轴线每隔一个半径一个球、offset 的 Z 取反；静止时就在碰撞体里、缩不下去的不碰。"""
-        from vrmconv import springbone_v0
+        from convert.vrmconv import springbone_v0
         nodes = [{"name": "root", "translation": [0, 0, 0], "children": [1, 3]},
                  {"name": "a", "translation": [0, 1, 0], "children": [2]},
                  {"name": "b", "translation": [0, -0.2, 0]},
@@ -1835,7 +1830,7 @@ class SnapshotTest(Base):
     """tools/qa/snapshots.py：无界面浏览器里用预览组件拍表情对照表（没有 Edge / Chrome 时跳过）。"""
 
     def test_sheet(self):
-        import snapshots
+        from tools.qa import snapshots
         if not snapshots.find_browser():
             self.skipTest("没有 Edge / Chrome")
         out = os.path.join(self.tmp, "snap.png")
@@ -1854,7 +1849,7 @@ class SnapshotTest(Base):
 
     def test_cleanup_stale(self):
         """遗留的截图浏览器（配置目录里记的进程已经不在了）连同配置目录一起清掉；正在跑的不动。"""
-        import snapshots
+        from tools.qa import snapshots
         tmp = tempfile.mkdtemp(prefix="m2v_snaptmp_")
         sleeper = [sys.executable, "-c", "import time; time.sleep(120)"]
         owner = subprocess.Popen(sleeper)                       # 「正在跑的截图」的主进程
@@ -1949,8 +1944,8 @@ class PipelineTest(Base):
     @unittest.skipUnless(textures.available(), "需要 Pillow")
     def test_fbx_texture_stats_reused(self):
         """FBX → VRM：判断透明时顺便算好的贴图统计交给转 VRM 那一步，贴图不再解第二遍；结果和再解一遍完全相同。"""
-        import fbx2pmx
-        import fbxout
+        from convert import fbx2pmx
+        from formats import fbxout
         from unittest import mock
         src = os.path.join(self.tmp, "stats_src")
         shutil.copytree(os.path.join(os.path.dirname(self.pmx), "tex"), os.path.join(src, "tex"))
@@ -1968,7 +1963,7 @@ class PipelineTest(Base):
 
     def test_fbx_output_is_only_vrm(self):
         """FBX → VRM：中间的 PMX 和贴图放临时目录，输出目录只有 VRM；只转 PMX 时才留 PMX + 贴图。"""
-        import fbxout
+        from formats import fbxout
         fbx = os.path.join(self.tmp, "fbx_src", "体.fbx")
         os.makedirs(os.path.dirname(fbx), exist_ok=True)
         fbxout.export_pmx(self._variant_pmx("Body"), fbx, log=lambda *a, **k: None)
@@ -1983,7 +1978,7 @@ class PipelineTest(Base):
 
     def test_unitypackage_skips_outfit(self):
         """unitypackage：解到临时目录、日志一行汇总；包里只有衣服的 FBX 跳过，输出目录只有角色的 VRM。"""
-        import fbxout
+        from formats import fbxout
         src = os.path.join(self.tmp, "up_src")
         os.makedirs(src, exist_ok=True)
         avatar, outfit = os.path.join(src, "Avatar.fbx"), os.path.join(src, "Outfit.fbx")

@@ -12,12 +12,9 @@ import os
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-for _p in ("formats", "convert"):
-    _d = os.path.join(ROOT, _p)
-    if _d not in sys.path:
-        sys.path.insert(0, _d)
-import pmxio  # noqa: E402
-import vrmio  # noqa: E402
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+from formats import pmxio, vrmio  # noqa: E402
 
 # 名字, 父骨, 位置（MMD 单位：脸朝 -Z，角色左手在 +X）
 _BONES = [

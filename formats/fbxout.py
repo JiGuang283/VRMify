@@ -30,7 +30,10 @@ import os
 import sys
 import time
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
+if __name__ == "__main__":
+    _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _root not in sys.path:
+        sys.path.insert(0, _root)
 
 
 def _log_default(msg, tag=None):
@@ -655,7 +658,7 @@ def export_model(path, verts, faces, materials, bones, morphs=None,
 
 def export_pmx(pmx_path, fbx_path, log=None, mirror_z=True):
     """直接读 PMX 再写 FBX（命令行用）。"""
-    import pmxio
+    from formats import pmxio
     m = pmxio.read_pmx(pmx_path)
     tex_dir = os.path.join(os.path.dirname(os.path.abspath(pmx_path)), "textures")
     for mt in m["materials"]:

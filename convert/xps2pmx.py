@@ -45,14 +45,12 @@ import re
 import shutil
 import sys
 
-BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-for _sub in ("formats", "convert"):
-    _p = os.path.join(BASE, _sub)
-    if os.path.isdir(_p) and _p not in sys.path:
-        sys.path.insert(0, _p)
+if __name__ == "__main__":
+    _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _root not in sys.path:
+        sys.path.insert(0, _root)
 
-import xpsio
-import pmxio
+from formats import pmxio, xpsio  # noqa: E402
 
 # toon 一律不使用：唯一正确的写法是 flag=0 / index=-1（原因见 psk2pmx.py 顶部）
 _TOON_NONE_FLAG = 0
@@ -735,7 +733,7 @@ def convert(path, out_path, scale_mode="mmd", log=None, name=None,
 
     if fbx_path:
         try:
-            import fbxout
+            from formats import fbxout
             st["fbx"] = fbxout.export_model(
                 fbx_path, model["vertices"], model["faces"], model["materials"],
                 model["bones"], [],

@@ -34,11 +34,16 @@ import shutil
 import sys
 import tarfile
 
+if __name__ == '__main__':
+    _root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if _root not in sys.path:
+        sys.path.insert(0, _root)
+
 # Windows 超长路径支持：Unity 包里的目录树很深，再叠上输出目录很容易超 260
 # 字符而报 FileNotFoundError。这个模块导入即生效，短路径行为不变。
 # 单独把本文件拷出去用时可能找不到，所以吞掉 ImportError。
 try:
-    import longpath  # noqa: F401
+    from formats import longpath  # noqa: F401
 except ImportError:                                  # pragma: no cover
     pass
 

@@ -14,14 +14,12 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-for _p in (os.path.join(ROOT, "convert"), os.path.join(ROOT, "formats")):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
-import fbx2pmx  # noqa: E402
-import unityasset  # noqa: E402
-import unitypackage_unpack  # noqa: E402
-from vrmconv.expressions import _preset_en  # noqa: E402
-from vrmconv.humanoid import _en_bone, _map_humanoid  # noqa: E402
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+from convert import fbx2pmx  # noqa: E402
+from formats import unityasset, unitypackage_unpack  # noqa: E402
+from convert.vrmconv.expressions import _preset_en  # noqa: E402
+from convert.vrmconv.humanoid import _en_bone, _map_humanoid  # noqa: E402
 
 
 class BoneNameTest(unittest.TestCase):
@@ -93,7 +91,7 @@ class ExpressionNameTest(unittest.TestCase):
         self.assertEqual(_preset_en("vrc.blink_left", False), "blink_l")
 
     def test_lookup(self):
-        from vrmconv.expressions import Lookup
+        from convert.vrmconv.expressions import Lookup
         lk = Lookup(["怒りA", "キリッ", "eyeBlink_L", "EyeBlink_R", "上L", "にこり２"])
         self.assertEqual(lk.get("怒り"), "怒りA")              # 变体后缀
         self.assertEqual(lk.get("ｷﾘｯ"), "キリッ")              # 半角片假名
@@ -103,7 +101,7 @@ class ExpressionNameTest(unittest.TestCase):
         self.assertIsNone(lk.all(("eyeBlinkLeft", "eyeWideRight")))
 
     def test_en_parts_and_arkit(self):
-        from vrmconv.expressions import Lookup, _en_part, combo_recipes
+        from convert.vrmconv.expressions import Lookup, _en_part, combo_recipes
         lk = Lookup(["Fcl_BRW_Angry", "Fcl_EYE_Joy", "Mouth_Laugh1", "Mouth_Smile1", "Eye_Smile_L", "Fcl_ALL_Sorrow"])
         self.assertEqual(_en_part(lk, "angry", 1), "Fcl_BRW_Angry")
         self.assertEqual(_en_part(lk, "happy", 2), "Fcl_EYE_Joy")       # 单边的 Eye_Smile_L 不算
@@ -280,8 +278,8 @@ class ImgioTest(unittest.TestCase):
     """共享图像工具（formats/imgio.py）：纯标准库 PNG / TGA 解码、去 alpha 与拷贝。"""
 
     def test_png_decode_and_strip_pure(self):
-        import imgio
-        import vrmio
+        from formats import imgio
+        from formats import vrmio
         tmp = tempfile.mkdtemp(prefix="m2v_img_")
         try:
             src = os.path.join(tmp, "a.png")
@@ -312,7 +310,7 @@ class ImgioTest(unittest.TestCase):
 
     def test_tga_strip_pure(self):
         import struct
-        import imgio
+        from formats import imgio
         tmp = tempfile.mkdtemp(prefix="m2v_tga_")
         try:
             # 2×1 未压缩 32-bit BGRA TGA 与 RLE 32-bit TGA
@@ -348,7 +346,7 @@ class ImgioTest(unittest.TestCase):
 
 class UemodelBoneTest(unittest.TestCase):
     def test_bone_world_and_spread(self):
-        import uemodelio
+        from formats import uemodelio
         m = uemodelio.UEModel()
         # 根骨绕 Z 转 90°（四元数 (0,0,sin45,cos45)），子骨局部 X=+100 → 世界 Y=+100
         s = math.sqrt(0.5)
@@ -367,10 +365,8 @@ class Phase1SafetyTest(unittest.TestCase):
     def test_fbx_concurrent_logs_no_stdout_mutation(self):
         """多线程同时调用 fbx2pmx.convert(log=...) 不改动 sys.stdout，日志各自隔离。"""
         import threading
-        import fbxout
-        if HERE not in sys.path:
-            sys.path.insert(0, HERE)
-        import synth
+        from formats import fbxout
+        from tests import synth
         tmp = tempfile.mkdtemp(prefix="m2v_conc_")
         try:
             pmx = synth.build(os.path.join(tmp, "src"), "Synth", english=True)
@@ -412,9 +408,9 @@ class Phase1SafetyTest(unittest.TestCase):
         import subprocess
         code = (
             "import sys; sys.path.insert(0, %r); "
-            "import parallel; parallel._init(None); "
-            "import longpath; print(longpath._installed)"
-            % os.path.join(ROOT, "convert")
+            "from convert import parallel; parallel._init(None); "
+            "from formats import longpath; print(longpath._installed)"
+            % ROOT
         )
         r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
         self.assertEqual(r.stdout.strip(), "True")
@@ -424,7 +420,7 @@ class Phase2MemoryIRTest(unittest.TestCase):
     """Phase 2：批量 pmxio.write_pmx 往返、内存去 alpha、以及非 PMX → VRM 零临时盘直通一致性。"""
 
     def test_pmxio_write_roundtrip_all_weight_types(self):
-        import pmxio
+        from formats import pmxio
         tmp = tempfile.mkdtemp(prefix="m2v_pmxrt_")
         try:
             m = pmxio.new_model("RT")
@@ -483,8 +479,8 @@ class Phase2MemoryIRTest(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_strip_alpha_bytes(self):
-        import imgio
-        import vrmio
+        from formats import imgio
+        from formats import vrmio
         raw = vrmio.encode_png(2, 1, [bytes((10, 20, 30, 0, 40, 50, 60, 128))])
         out, mime = imgio.strip_alpha_bytes(raw, "image/png")
         self.assertEqual(mime, "image/png")
@@ -499,13 +495,11 @@ class Phase2MemoryIRTest(unittest.TestCase):
     def test_fbx_memory_ir_zero_pmx_disk_and_matches_two_step(self):
         """FBX → VRM 内存直通不调用 pmxio.write_pmx / read_pmx，产物结构与「先转 PMX 再转 VRM」完全一致。"""
         from unittest import mock
-        import fbxout
-        import pipeline
-        import pmxio
-        import vrmio
-        if HERE not in sys.path:
-            sys.path.insert(0, HERE)
-        import synth
+        from formats import fbxout
+        from convert import pipeline
+        from formats import pmxio
+        from formats import vrmio
+        from tests import synth
         tmp = tempfile.mkdtemp(prefix="m2v_memir_")
         try:
             src_dir = os.path.join(tmp, "src")
