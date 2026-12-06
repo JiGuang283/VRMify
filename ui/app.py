@@ -60,8 +60,168 @@ def _safe_print(msg):
             pass
 
 
-def _dialog_linux_fallback(mode):
-    """Linux 缺少 tkinter / libtk 时的对话框兜底（zenity / kdialog）。"""
+_MODEL_FILE_GLOB = (
+    "*.pmx;*.vrm;*.zip;*.7z;*.rar;*.tar;*.tgz;*.gz;*.bz2;*.xz;"
+    "*.fbx;*.unitypackage;*.uemodel;*.psk;*.pskx;*.xps"
+)
+
+
+def _dialog_win(mode, _show=True):
+    """Windows 原生文件/目录对话框（COM IFileOpenDialog，纯标准库 ctypes，零额外依赖）。
+
+    _show=False 仅用于自动化测试验证 COM 对象创建与选项配置，不弹出模态窗口。
+    返回路径列表（取消时为 []）；COM 不可用时返回 None。
+    """
+    import ctypes
+    import uuid
+
+    ole32 = ctypes.windll.ole32
+    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    ole32.CoInitializeEx.restype = ctypes.c_long
+    ole32.CoCreateInstance.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+    ]
+    ole32.CoCreateInstance.restype = ctypes.c_long
+    ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    ole32.CoTaskMemFree.restype = None
+    ole32.CoUninitialize.argtypes = []
+    ole32.CoUninitialize.restype = None
+
+    if _show:
+        try:
+            ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        except Exception:  # noqa: BLE001
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:  # noqa: BLE001
+                pass
+
+    class _FilterSpec(ctypes.Structure):
+        _fields_ = [("pszName", ctypes.c_wchar_p), ("pszSpec", ctypes.c_wchar_p)]
+
+    def _com_call(ptr, idx, restype, *argtypes):
+        vtable = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        fn = ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vtable[idx])
+        return lambda *args: fn(ptr, *args)
+
+    def _release(ptr):
+        if ptr:
+            _com_call(ptr, 2, ctypes.c_uint32)()
+
+    def _item_path(item_ptr):
+        name_ptr = ctypes.c_void_p()
+        hr_name = _com_call(item_ptr, 5, ctypes.c_long, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p))(
+            0x80058000, ctypes.byref(name_ptr),
+        )
+        if hr_name < 0 or not name_ptr.value:
+            return None
+        try:
+            return ctypes.wstring_at(name_ptr.value)
+        finally:
+            ole32.CoTaskMemFree(name_ptr)
+
+    hr_init = ole32.CoInitializeEx(None, 0x6)  # COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE
+    need_uninit = hr_init in (0, 1)
+    if hr_init < 0 and (hr_init & 0xFFFFFFFF) != 0x80010106:  # RPC_E_CHANGED_MODE 可继续复用
+        return None
+    dlg = ctypes.c_void_p()
+    try:
+        clsid = ctypes.create_string_buffer(uuid.UUID("{DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}").bytes_le, 16)
+        iid = ctypes.create_string_buffer(uuid.UUID("{D57C7288-D4AD-4768-BE02-9D969532D960}").bytes_le, 16)
+        if ole32.CoCreateInstance(clsid, None, 1, iid, ctypes.byref(dlg)) < 0 or not dlg.value:
+            return None
+        opts = ctypes.c_uint32(0)
+        if _com_call(dlg.value, 10, ctypes.c_long, ctypes.POINTER(ctypes.c_uint32))(ctypes.byref(opts)) < 0:
+            return None
+        # FOS_NOCHANGEDIR (0x8) | FOS_FORCEFILESYSTEM (0x40) | FOS_PATHMUSTEXIST (0x800)
+        flags = opts.value | 0x00000848
+        specs = None
+        if mode == "folder":
+            flags |= 0x00000020  # FOS_PICKFOLDERS
+        elif mode == "uemodel":
+            flags |= 0x00001000  # FOS_FILEMUSTEXIST
+            specs = (_FilterSpec * 2)(("UEFormat", "*.uemodel"), ("All files", "*.*"))
+        else:
+            flags |= 0x00001200  # FOS_FILEMUSTEXIST | FOS_ALLOWMULTISELECT
+            specs = (_FilterSpec * 2)(("Models", _MODEL_FILE_GLOB), ("All files", "*.*"))
+        if _com_call(dlg.value, 9, ctypes.c_long, ctypes.c_uint32)(flags) < 0:
+            return None
+        if specs is not None:
+            if _com_call(dlg.value, 4, ctypes.c_long, ctypes.c_uint32, ctypes.c_void_p)(len(specs), specs) < 0:
+                return None
+        if not _show:
+            return []
+        hr_show = _com_call(dlg.value, 3, ctypes.c_long, ctypes.c_void_p)(None)
+        if hr_show < 0:
+            return [] if (hr_show & 0xFFFFFFFF) == 0x800704C7 else None  # ERROR_CANCELLED
+        if mode in ("folder", "uemodel"):
+            item = ctypes.c_void_p()
+            if _com_call(dlg.value, 20, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(ctypes.byref(item)) < 0:
+                return []
+            try:
+                p = _item_path(item.value) if item.value else None
+                return [p] if p else []
+            finally:
+                _release(item.value)
+        arr = ctypes.c_void_p()
+        if _com_call(dlg.value, 27, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(ctypes.byref(arr)) < 0:
+            return []
+        try:
+            count = ctypes.c_uint32(0)
+            if _com_call(arr.value, 7, ctypes.c_long, ctypes.POINTER(ctypes.c_uint32))(ctypes.byref(count)) < 0:
+                return []
+            out = []
+            get_item = _com_call(arr.value, 8, ctypes.c_long, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p))
+            for i in range(count.value):
+                item = ctypes.c_void_p()
+                if get_item(i, ctypes.byref(item)) >= 0 and item.value:
+                    try:
+                        p = _item_path(item.value)
+                        if p:
+                            out.append(p)
+                    finally:
+                        _release(item.value)
+            return out
+        finally:
+            _release(arr.value)
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        _release(dlg.value)
+        if need_uninit:
+            ole32.CoUninitialize()
+
+
+def _dialog_macos(mode):
+    """macOS 原生 Finder 文件/目录对话框（系统自带 osascript，零额外依赖）。"""
+    import shutil
+    import subprocess
+    if not shutil.which("osascript"):
+        return None
+    if mode == "folder":
+        script = "activate\nreturn POSIX path of (choose folder)"
+    elif mode == "uemodel":
+        # 自定义扩展名 .uemodel 通常无系统 UTI，避免使用 of type 导致文件变灰不可选
+        script = 'activate\nreturn POSIX path of (choose file with prompt "UEFormat (.uemodel)")'
+    else:
+        script = (
+            "activate\n"
+            "set chosen to choose file with multiple selections allowed\n"
+            'set out to ""\n'
+            "repeat with f in chosen\n"
+            "  set out to out & POSIX path of f & linefeed\n"
+            "end repeat\n"
+            "return out"
+        )
+    r = subprocess.run(["osascript", "-e", script], capture_output=True, encoding="utf-8", errors="replace")
+    if r.returncode != 0:
+        return []
+    paths = [p.rstrip("/") if p != "/" else p for p in (r.stdout or "").splitlines() if p.strip()]
+    return paths
+
+
+def _dialog_linux(mode):
+    """Linux 原生文件/目录对话框（zenity / kdialog）。"""
     import shutil
     import subprocess
     if shutil.which("zenity"):
@@ -72,7 +232,7 @@ def _dialog_linux_fallback(mode):
             cmd.extend(["--file-filter=UEFormat | *.uemodel", "--file-filter=All files | *"])
         else:
             cmd.extend(["--multiple", "--separator=\n"])
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        r = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
         return [p for p in (r.stdout or "").splitlines() if p] if r.returncode == 0 else []
     if shutil.which("kdialog"):
         if mode == "folder":
@@ -81,33 +241,22 @@ def _dialog_linux_fallback(mode):
             cmd = ["kdialog", "--getopenfilename", ".", "*.uemodel|UEFormat"]
         else:
             cmd = ["kdialog", "--getopenfilename", ".", "--multiple", "--separate-output"]
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        r = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
         return [p for p in (r.stdout or "").splitlines() if p] if r.returncode == 0 else []
-    return []
+    return None
 
 
 def _dialog(mode):
-    """浏览器模式下由后端以子进程调用：弹 tkinter 对话框，把选中的路径以 JSON 打到 stdout。"""
-    try:
-        import tkinter as tk
-        from tkinter import filedialog
-        root = tk.Tk()
-        root.withdraw()
-        root.attributes("-topmost", True)
-        if mode == "folder":
-            r = filedialog.askdirectory()
-            paths = [r] if r else []
-        elif mode == "uemodel":
-            r = filedialog.askopenfilename(filetypes=[("UEFormat", "*.uemodel"), ("All files", "*.*")])
-            paths = [r] if r else []
-        else:
-            paths = list(filedialog.askopenfilenames(filetypes=[
-                ("Models", "*.pmx *.vrm *.zip *.7z *.rar *.tar *.tgz *.gz *.bz2 *.xz *.fbx *.unitypackage *.uemodel *.psk *.pskx *.xps"),
-                ("All files", "*.*")]))
-        root.destroy()
-    except Exception:  # noqa: BLE001
-        paths = _dialog_linux_fallback(mode) if sys.platform.startswith("linux") else []
-    print(json.dumps(paths, ensure_ascii=True))
+    """浏览器模式下由后端以子进程调用：弹系统原生对话框，把选中的路径以纯 ASCII JSON 打到 stdout。"""
+    if sys.platform.startswith("win"):
+        paths = _dialog_win(mode)
+    elif sys.platform == "darwin":
+        paths = _dialog_macos(mode)
+    elif sys.platform.startswith("linux"):
+        paths = _dialog_linux(mode)
+    else:
+        paths = None
+    print(json.dumps(paths or [], ensure_ascii=True))
 
 
 def _webview2_ok():

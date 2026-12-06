@@ -545,5 +545,19 @@ class Phase2MemoryIRTest(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class FbxReaderBinaryGuardTest(unittest.TestCase):
+    def test_load_binary_rejects_non_binary_even_under_optimize(self):
+        from formats import fbx_reader
+        tmp = tempfile.mkdtemp(prefix="vrmify_fbx_guard_")
+        try:
+            p = os.path.join(tmp, "bad.fbx")
+            with open(p, "wb") as f:
+                f.write(b"; ASCII or corrupt header\n")
+            with self.assertRaises(ValueError):
+                fbx_reader._load_binary(p)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -555,24 +555,43 @@ class WindowFallbackTest(unittest.TestCase):
         buf = io.BytesIO()
         cp1252_out = io.TextIOWrapper(buf, encoding="cp1252", errors="strict")
         wanted = ["D:\\模型\\叶瞬光\\初音ミク.pmx"]
-
-        class _FakeTk:
-            def withdraw(self): pass
-            def attributes(self, *a): pass
-            def destroy(self): pass
-
-        fake_tk = types.ModuleType("tkinter")
-        fake_tk.Tk = _FakeTk
-        fake_fd = types.ModuleType("tkinter.filedialog")
-        fake_fd.askopenfilenames = lambda **kw: tuple(wanted)
-        fake_tk.filedialog = fake_fd
-        with mock.patch.dict(sys.modules, {"tkinter": fake_tk, "tkinter.filedialog": fake_fd}), \
+        with mock.patch.object(sys, "platform", "win32"), \
+                mock.patch.object(app, "_dialog_win", return_value=wanted) as mock_win, \
                 mock.patch.object(sys, "stdout", cp1252_out):
             app._dialog("files")
+        mock_win.assert_called_once_with("files")
         cp1252_out.flush()
         raw = buf.getvalue()
         self.assertTrue(all(b < 128 for b in raw))
         self.assertEqual(json.loads(raw.decode("utf-8")), wanted)
+
+    def test_dialog_platform_dispatch_and_macos_linux_parsers(self):
+        """_dialog 按平台路由至原生对话框，取消或缺失工具时输出空 JSON 数组。"""
+        import io
+        import subprocess
+        # macOS 多选与目录尾部斜杠归一化
+        fake_res = subprocess.CompletedProcess(["osascript"], 0, "/Users/a/模型/\n/Users/a/测试.pmx\n", "")
+        with mock.patch("shutil.which", return_value="/usr/bin/osascript"), \
+                mock.patch("subprocess.run", return_value=fake_res):
+            self.assertEqual(app._dialog_macos("files"), ["/Users/a/模型", "/Users/a/测试.pmx"])
+        cancel_res = subprocess.CompletedProcess(["osascript"], 1, "", "User canceled. (-128)")
+        with mock.patch("shutil.which", return_value="/usr/bin/osascript"), \
+                mock.patch("subprocess.run", return_value=cancel_res):
+            self.assertEqual(app._dialog_macos("folder"), [])
+        # Linux 无 zenity/kdialog 时返回 None，_dialog 规范输出 []
+        buf = io.StringIO()
+        with mock.patch.object(sys, "platform", "linux"), \
+                mock.patch("shutil.which", return_value=None), \
+                mock.patch.object(sys, "stdout", buf):
+            app._dialog("files")
+        self.assertEqual(json.loads(buf.getvalue()), [])
+
+    def test_dialog_win_com_setup_without_showing_ui(self):
+        """Windows 实机验证 COM IFileOpenDialog 实例创建、选项与扩展名过滤器配置不报错。"""
+        if not sys.platform.startswith("win"):
+            self.skipTest("Windows only")
+        for mode in ("files", "folder", "uemodel"):
+            self.assertEqual(app._dialog_win(mode, _show=False), [], mode)
 
     def test_webview2_check_runs(self):
         self.assertIsInstance(app._webview2_ok(), bool)

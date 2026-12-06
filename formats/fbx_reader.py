@@ -140,8 +140,10 @@ def _read_node(d, p, wide):
 
 
 def _load_binary(path):
-    d = open(path, "rb").read()
-    assert d[:20] == b"Kaydara FBX Binary  ", "not a binary FBX"
+    with open(path, "rb") as f:
+        d = f.read()
+    if d[:20] != b"Kaydara FBX Binary  ":
+        raise ValueError("not a binary FBX")
     ver = struct.unpack_from("<I", d, 23)[0]
     wide = ver >= 7500
     p = 27

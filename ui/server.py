@@ -1327,7 +1327,7 @@ class Backend:
 
     # ---------------------------------------------------------- dialogs --
     def pick(self, folder=False, output=False, uemodel=False):
-        """系统对话框。pywebview 窗口用它自己的；浏览器模式起一个 tkinter 子进程。"""
+        """系统对话框。pywebview 窗口用它自己的；浏览器模式起一个原生对话框子进程。"""
         if self.window is not None:
             import webview
             if folder or output:
