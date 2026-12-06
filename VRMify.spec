@@ -13,7 +13,7 @@ import sys
 is_win = sys.platform.startswith('win')
 is_mac = sys.platform == 'darwin'
 app_name = 'VRMify'
-icon_file = 'ui/icon.ico' if is_win else None      # 由 tools/make_icon.py 生成
+icon_file = 'ui/icon.ico' if is_win else ('ui/icon.icns' if is_mac else None)      # 由 tools/make_icon.py 生成
 
 # ---- 版本号：唯一来源是 ui/version.py，写进 exe 的「属性 → 详细信息」
 with open(os.path.join('ui', 'version.py'), encoding='utf-8') as _f:
@@ -55,7 +55,7 @@ a = Analysis(
         'zstandard',
         # 浏览器模式下的文件对话框（子进程 --dialog）
         'tkinter', 'tkinter.filedialog',
-    ],
+    ] + (['webview.platforms.cocoa'] if is_mac else []),
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -77,7 +77,7 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    console=False,
+    console=not (is_win or is_mac),
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,
@@ -93,4 +93,15 @@ coll = COLLECT(
     name=app_name,
 )
 if is_mac:
-    app = BUNDLE(coll, name=f'{app_name}.app', icon=icon_file, bundle_identifier='com.vrmify.app')
+    app = BUNDLE(
+        coll,
+        name=f'{app_name}.app',
+        icon=icon_file,
+        bundle_identifier='com.vrmify.app',
+        info_plist={
+            'CFBundleShortVersionString': app_version,
+            'CFBundleVersion': app_version,
+            'NSHighResolutionCapable': True,
+            'LSMinimumSystemVersion': '12.0',
+        },
+    )

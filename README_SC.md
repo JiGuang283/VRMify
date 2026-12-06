@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/JiGuang283/VRMify/releases/latest"><img src="https://img.shields.io/github/v/release/JiGuang283/VRMify?label=download" alt="最新版本"></a>
-  <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078d4" alt="Windows 10 / 11">
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-0078d4" alt="Windows / macOS / Linux">
   <img src="https://img.shields.io/badge/VRM-1.0%20%7C%200.x-7b61ff" alt="VRM 1.0 / 0.x">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-007ec6" alt="许可证：GPL-3.0"></a>
 </p>
@@ -26,7 +26,7 @@
 
 ## 亮点
 
-- **一个窗口，不用安装。** Windows 绿色版 exe，转换器本身是纯 Python，不需要配置 Blender、Unity 或插件。
+- **一个窗口，不用安装。** 提供 Windows、macOS、Linux 免安装包，转换器本身是纯 Python，不需要配置 Blender、Unity 或插件。
 - **转出来就好看。** 按 PMX 的 toon 贴图生成 MToon 卡通着色，透明按贴图逐张判定，A-pose 自动抬成 T-pose，
   情绪表情像 VRoid 一样眉、眼、嘴一起变。
 - **物理手感接近原生 VRM。** PMX 刚体换算成 VRM 1.0 SpringBone 链和碰撞体，裙摆做了专门处理；
@@ -66,16 +66,18 @@
 
 ## 快速开始
 
-1. 到 [Releases](https://github.com/JiGuang283/VRMify/releases/latest) 下载 `VRMify-v<版本>-win64.zip`，
-   解压后运行 `VRMify.exe`。
+1. 到 [Releases](https://github.com/JiGuang283/VRMify/releases/latest) 下载对应系统的发布包：
+   - **Windows (x64)**：`VRMify-v<版本>-win64.zip`，解压后运行 `VRMify.exe`。
+   - **macOS (Apple Silicon)**：`VRMify-v<版本>-macos-arm64.zip`，解压后打开 `VRMify.app`。
+   - **Linux (x64)**：`VRMify-v<版本>-linux-x64.tar.gz`，解压后运行 `./VRMify`（自动在浏览器打开界面）。
 2. 把模型文件、文件夹或压缩包拖进窗口，点「开始转换」。
 3. 点文件旁的眼睛图标预览 VRM，需要的话在「调整」里修改。
 
 > [!NOTE]
-> 程序没有代码签名，第一次运行时 Windows 可能提示「已保护你的电脑」：点「更多信息 → 仍要运行」。
-> 窗口使用系统的 WebView2（Windows 11 自带，Windows 10 基本都有）；没有时会改用浏览器打开界面，页面顶上会说明原因，
-> 照样可以拖入或添加文件（会先复制一份）。
-> 界面和转换日志有中文、英文两种（右上角切换），第一次启动时跟随系统语言。
+> - **Windows**：程序没有代码签名，第一次运行时可能提示「已保护你的电脑」——点「更多信息 → 仍要运行」。窗口使用系统的 WebView2（Windows 11 自带，Windows 10 基本都有）；没有时会改用浏览器打开界面，页面顶上会说明原因，照样可以拖入或添加文件（会先复制一份）。
+> - **macOS**：程序未做 Apple 开发者公证，如果首次打开提示「已损坏」或「无法验证开发者」，在终端执行 `xattr -cr VRMify.app` 即可（或在「系统设置 → 隐私与安全性」中点击「仍要打开」）。配置和默认导出保存在 `~/Library/Application Support/VRMify`。
+> - **Linux**：默认使用浏览器模式（不依赖 GTK / WebKit2GTK 运行时），照常支持拖放或添加文件。
+> - 界面和转换日志有中文、英文两种（右上角切换），第一次启动时跟随系统语言。
 
 ## 支持的格式
 
@@ -85,7 +87,7 @@
 | **FBX**、**unitypackage** | Unity / VRChat 风格的模型，自动判定朝向和贴图透明 |
 | **uemodel**（UEFormat）、**psk / pskx**（Unreal ActorX） | Unreal 模型；uemodel 部件可以按整身参考对齐 |
 | **xps**（XNALara） | |
-| **zip / 7z / rar** | 展开包内模型目录可按需单模型预览，或一键全部转换；支持为加密压缩包输入解压密码（7z / rar / AES 加密 zip 借用 7-Zip、WinRAR 或 Bandizip；无密码的 7z / rar 也可用 Windows 自带的 `tar`） |
+| **zip / 7z / rar** | 展开包内模型目录可按需单模型预览，或一键全部转换；支持为加密压缩包输入解压密码（7z / rar / AES 加密 zip 借用 7-Zip、WinRAR、Bandizip 或 `unrar`；无密码的 7z / rar 也可用 Windows / macOS 自带的 `tar`） |
 | **VRM** | 在预览和「调整」里打开 |
 
 输出：**VRM 1.0** 或 **VRM 0.x**（都带 SpringBone 物理），或只转到 **PMX**。

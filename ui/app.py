@@ -60,24 +60,53 @@ def _safe_print(msg):
             pass
 
 
+def _dialog_linux_fallback(mode):
+    """Linux 缺少 tkinter / libtk 时的对话框兜底（zenity / kdialog）。"""
+    import shutil
+    import subprocess
+    if shutil.which("zenity"):
+        cmd = ["zenity", "--file-selection"]
+        if mode == "folder":
+            cmd.append("--directory")
+        elif mode == "uemodel":
+            cmd.extend(["--file-filter=UEFormat | *.uemodel", "--file-filter=All files | *"])
+        else:
+            cmd.extend(["--multiple", "--separator=\n"])
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        return [p for p in (r.stdout or "").splitlines() if p] if r.returncode == 0 else []
+    if shutil.which("kdialog"):
+        if mode == "folder":
+            cmd = ["kdialog", "--getexistingdirectory"]
+        elif mode == "uemodel":
+            cmd = ["kdialog", "--getopenfilename", ".", "*.uemodel|UEFormat"]
+        else:
+            cmd = ["kdialog", "--getopenfilename", ".", "--multiple", "--separate-output"]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        return [p for p in (r.stdout or "").splitlines() if p] if r.returncode == 0 else []
+    return []
+
+
 def _dialog(mode):
     """浏览器模式下由后端以子进程调用：弹 tkinter 对话框，把选中的路径以 JSON 打到 stdout。"""
-    import tkinter as tk
-    from tkinter import filedialog
-    root = tk.Tk()
-    root.withdraw()
-    root.attributes("-topmost", True)
-    if mode == "folder":
-        r = filedialog.askdirectory()
-        paths = [r] if r else []
-    elif mode == "uemodel":
-        r = filedialog.askopenfilename(filetypes=[("UEFormat", "*.uemodel"), ("All files", "*.*")])
-        paths = [r] if r else []
-    else:
-        paths = list(filedialog.askopenfilenames(filetypes=[
-            ("Models", "*.pmx *.vrm *.zip *.7z *.rar *.tar *.tgz *.gz *.bz2 *.xz *.fbx *.unitypackage *.uemodel *.psk *.pskx *.xps"),
-            ("All files", "*.*")]))
-    root.destroy()
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        if mode == "folder":
+            r = filedialog.askdirectory()
+            paths = [r] if r else []
+        elif mode == "uemodel":
+            r = filedialog.askopenfilename(filetypes=[("UEFormat", "*.uemodel"), ("All files", "*.*")])
+            paths = [r] if r else []
+        else:
+            paths = list(filedialog.askopenfilenames(filetypes=[
+                ("Models", "*.pmx *.vrm *.zip *.7z *.rar *.tar *.tgz *.gz *.bz2 *.xz *.fbx *.unitypackage *.uemodel *.psk *.pskx *.xps"),
+                ("All files", "*.*")]))
+        root.destroy()
+    except Exception:  # noqa: BLE001
+        paths = _dialog_linux_fallback(mode) if sys.platform.startswith("linux") else []
     print(json.dumps(paths, ensure_ascii=True))
 
 
@@ -252,7 +281,11 @@ def main(argv=None):
             import webview
         except ImportError:
             webview = None
-            _diagnose(backend, "浏览器", NO_PYWEBVIEW)
+            # Linux 打包版刻意不捆绑 GTK / WebKit2GTK，默认走浏览器模式，不弹缺少 pywebview 的警告
+            if getattr(sys, "frozen", False) and sys.platform.startswith("linux"):
+                _diagnose(backend, "浏览器（Linux 默认模式）")
+            else:
+                _diagnose(backend, "浏览器", NO_PYWEBVIEW)
         except Exception as ex:  # noqa: BLE001  依赖加载失败（如 DLL 异常）：退回浏览器
             import traceback
             webview = None
@@ -276,7 +309,8 @@ def main(argv=None):
                 backend.window = win
 
                 def on_start():
-                    _diagnose(backend, "独立窗口（WebView2）", detail=detail)
+                    eng = "WebView2" if os.name == "nt" else ("WKWebView" if sys.platform == "darwin" else "pywebview")
+                    _diagnose(backend, "独立窗口（%s）" % eng, detail=detail)
                     # 拖进窗口的文件：pywebview 5+ 在 drop 事件里给出完整路径
                     try:
                         from webview.dom import DOMEventHandler

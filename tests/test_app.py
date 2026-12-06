@@ -54,6 +54,36 @@ class DataDirTest(unittest.TestCase):
     def test_writable(self):
         self.assertTrue(server._writable(tempfile.mkdtemp(prefix="m2v_w_")))
 
+    def test_macos_app_bundle_uses_application_support(self):
+        """macOS .app 即使包目录可写也不把配置/导出藏进 .app 内部，改放 ~/Library/Application Support/VRMify。"""
+        env = {k: v for k, v in os.environ.items() if k not in ("VRMIFY_DATA", "APPDATA")}
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(sys, "platform", "darwin"), \
+                mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(sys, "executable", "/Applications/VRMify.app/Contents/MacOS/VRMify"), \
+                mock.patch.object(server, "_writable", lambda d: True), \
+                mock.patch.object(os.path, "expanduser", lambda p: "/Users/alice"):
+            self.assertTrue(server._is_mac_bundle())
+            self.assertEqual(server._data_dir(),
+                             os.path.join("/Users/alice", "Library", "Application Support", "VRMify"))
+
+    def test_linux_xdg_fallback(self):
+        """Linux 程序目录不可写时优先用 $XDG_DATA_HOME/VRMify，否则回落到 ~/.local/share/VRMify。"""
+        env = {k: v for k, v in os.environ.items() if k not in ("VRMIFY_DATA", "APPDATA", "XDG_DATA_HOME")}
+        env["XDG_DATA_HOME"] = "/tmp/xdg_home"
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(sys, "platform", "linux"), \
+                mock.patch.object(os, "name", "posix"), \
+                mock.patch.object(server, "_writable", lambda d: False):
+            self.assertEqual(server._data_dir(), os.path.join("/tmp/xdg_home", "VRMify"))
+        env.pop("XDG_DATA_HOME")
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(sys, "platform", "linux"), \
+                mock.patch.object(os, "name", "posix"), \
+                mock.patch.object(server, "_writable", lambda d: False), \
+                mock.patch.object(os.path, "expanduser", lambda p: "/home/alice"):
+            self.assertEqual(server._data_dir(), os.path.join("/home/alice", ".local", "share", "VRMify"))
+
 
 class OutputDefaultTest(unittest.TestCase):
     """界面默认保存到程序目录下的 vrm；旧设置文件里是旧默认值（源文件旁）的换成新默认。"""
@@ -358,6 +388,22 @@ class LanguageTest(unittest.TestCase):
                     b.close()
         self.assertIn(server.system_lang(), server.LANGS)
 
+    def test_macos_apple_languages_fallback(self):
+        """macOS Finder 启动 .app 时无 LANG/LC_ALL：回落读 defaults read -g AppleLanguages。"""
+        import locale
+        env = {k: v for k, v in os.environ.items() if k not in ("LC_ALL", "LC_MESSAGES", "LANG")}
+        for stdout, want in (
+            ('(\n    "zh-Hans-CN",\n    "en-US"\n)\n', "zh_CN"),
+            ('(\n    "en-US",\n    "ja-JP"\n)\n', "en"),
+        ):
+            fake_r = types.SimpleNamespace(stdout=stdout, returncode=0)
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(os, "name", "posix"), \
+                    mock.patch.object(sys, "platform", "darwin"), \
+                    mock.patch.object(locale, "getlocale", return_value=(None, None)), \
+                    mock.patch.object(server.subprocess, "run", return_value=fake_r):
+                self.assertEqual(server.system_lang(), want)
+
     def test_log_events_carry_english(self):
         tmp = tempfile.mkdtemp(prefix="m2v_lang_")
         with mock.patch.object(server, "SETTINGS", os.path.join(tmp, "settings.json")), \
@@ -530,6 +576,121 @@ class WindowFallbackTest(unittest.TestCase):
 
     def test_webview2_check_runs(self):
         self.assertIsInstance(app._webview2_ok(), bool)
+
+    def test_frozen_linux_browser_mode_has_no_warning(self):
+        """Linux 打包版默认不捆绑 pywebview：直接走浏览器模式且不弹黄色警告横幅。"""
+        import builtins
+        real_import = builtins.__import__
+
+        def block_webview(name, *a, **kw):
+            if name == "webview":
+                raise ImportError("no webview")
+            return real_import(name, *a, **kw)
+
+        calls, made = [], []
+        real_serve = server.serve
+
+        def serve(port=0):
+            r = real_serve(port)
+            made.append(r[0])
+            return r
+
+        with mock.patch.object(builtins, "__import__", side_effect=block_webview), \
+                mock.patch.object(sys, "frozen", True, create=True), \
+                mock.patch.object(sys, "platform", "linux"), \
+                mock.patch.object(server, "serve", serve), \
+                mock.patch.object(app, "_browser_loop", lambda *a: calls.append(a)):
+            app.main(["--port", "0"])
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0][2])
+        self.assertIsNone(made[0].mode_note)
+
+
+class CrossPlatformHelpersTest(unittest.TestCase):
+    """macOS / Linux 内存检测、打包平台标识、冒烟脚本跨平台解包逻辑。"""
+
+    def test_parallel_free_memory_linux_meminfo(self):
+        import builtins
+        import io
+        from convert import parallel
+        fake_mem = "MemTotal:       16384000 kB\nMemFree:         1048576 kB\nMemAvailable:   12582912 kB\n"
+        real_open = builtins.open
+
+        def fake_open(path, *a, **kw):
+            if path == "/proc/meminfo":
+                return io.StringIO(fake_mem)
+            return real_open(path, *a, **kw)
+
+        with mock.patch.object(os, "name", "posix"), \
+                mock.patch.object(os.path, "exists", lambda p: p == "/proc/meminfo"), \
+                mock.patch.object(builtins, "open", side_effect=fake_open):
+            self.assertAlmostEqual(parallel.free_memory_gb(), 12.0, places=3)
+
+    def test_parallel_free_memory_macos_vm_stat(self):
+        import subprocess
+        from convert import parallel
+        # 16384 B/page * (65536 + 131072 + 32768 + 32768) pages = 4.0 GiB
+        fake_vm = (
+            "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+            "Pages free:                               65536.\n"
+            "Pages active:                            200000.\n"
+            "Pages inactive:                          131072.\n"
+            "Pages speculative:                        32768.\n"
+            "Pages purgeable:                          32768.\n"
+        )
+        with mock.patch.object(os, "name", "posix"), \
+                mock.patch.object(sys, "platform", "darwin"), \
+                mock.patch.object(os.path, "exists", lambda p: False), \
+                mock.patch.object(subprocess, "check_output", return_value=fake_vm):
+            self.assertAlmostEqual(parallel.free_memory_gb(), 4.0, places=3)
+
+    def test_build_release_platform_tag(self):
+        from tools import build_release
+        cases = [
+            ("win32", "AMD64", "win64"),
+            ("darwin", "arm64", "macos-arm64"),
+            ("darwin", "x86_64", "macos-x64"),
+            ("linux", "x86_64", "linux-x64"),
+            ("linux", "aarch64", "linux-arm64"),
+        ]
+        for plat, mach, want in cases:
+            with mock.patch.object(sys, "platform", plat), \
+                    mock.patch.object(build_release.platform, "machine", return_value=mach):
+                self.assertEqual(build_release._platform_tag(), want)
+
+    def test_smoke_find_exe_linux_tar_gz_and_macos_app(self):
+        import shutil
+        import tarfile
+        from tools import smoke_exe
+        tmp = tempfile.mkdtemp(prefix="m2v_smoke_find_")
+        try:
+            # 1) Linux .tar.gz 解包并定位可执行文件 VRMify
+            src_dir = os.path.join(tmp, "src_lin", "VRMify")
+            os.makedirs(src_dir)
+            bin_path = os.path.join(src_dir, "VRMify")
+            with open(bin_path, "wb") as f:
+                f.write(b"#!/bin/sh\n")
+            os.chmod(bin_path, 0o755)
+            tgz = os.path.join(tmp, "VRMify-v1.0.8-linux-x64.tar.gz")
+            with tarfile.open(tgz, "w:gz") as tf:
+                tf.add(src_dir, arcname="VRMify")
+            out_lin = os.path.join(tmp, "out_lin")
+            with mock.patch.object(sys, "platform", "linux"):
+                found = smoke_exe.find_exe(tgz, out_lin)
+            self.assertTrue(os.path.isfile(found))
+            self.assertEqual(os.path.basename(found), "VRMify")
+
+            # 2) macOS .app 目录定位 VRMify.app/Contents/MacOS/VRMify
+            mac_dir = os.path.join(tmp, "mac_stage", "VRMify", "VRMify.app", "Contents", "MacOS")
+            os.makedirs(mac_dir)
+            mac_bin = os.path.join(mac_dir, "VRMify")
+            with open(mac_bin, "wb") as f:
+                f.write(b"\xcf\xfa\xed\xfe")
+            with mock.patch.object(sys, "platform", "darwin"):
+                found_mac = smoke_exe.find_exe(os.path.join(tmp, "mac_stage"), tmp)
+            self.assertEqual(os.path.normpath(found_mac), os.path.normpath(mac_bin))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 class UploadTest(unittest.TestCase):

@@ -68,21 +68,35 @@ def _writable(folder):
         return False
 
 
+def _is_mac_bundle():
+    """是否在 macOS 的 .app 包内运行（包内不可写用户数据，否则文件藏进包里且破坏签名）。"""
+    return (sys.platform == "darwin" and getattr(sys, "frozen", False)
+            and ".app/Contents/MacOS" in sys.executable.replace("\\", "/"))
+
+
 def _data_dir():
     """settings.json / edits.json 放哪：
 
     * 环境变量 VRMIFY_DATA（测试 / 调试用，不动用户自己的设置）；
-    * 否则放程序旁边（exe 所在文件夹 / 源码根目录）——绿色版解压到哪都能带着设置走；
-    * 程序旁边写不了（比如放进了 C:\\Program Files）时改放 %APPDATA%\\VRMify。以前叫 Model-To-VRM：
+    * 便携版放程序旁边（exe 所在文件夹 / 源码根目录；macOS .app 除外，不写进应用包内部）；
+    * 否则放系统用户数据目录：Windows 用 %APPDATA%\\VRMify，macOS 用 ~/Library/Application Support/VRMify，
+      Linux 用 $XDG_DATA_HOME/VRMify（默认 ~/.local/share/VRMify）。以前叫 Model-To-VRM：
       旧文件夹还在、新的还没有时改名过去（设置、调整、输出都在里面），改不了名就接着用旧的。
     """
     env = os.environ.get("VRMIFY_DATA")
     if env:
         return env
     beside = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else ROOT
-    if _writable(beside):
+    if not _is_mac_bundle() and _writable(beside):
         return beside
-    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    if os.environ.get("APPDATA"):
+        base = os.environ["APPDATA"]
+    elif sys.platform == "darwin":
+        base = os.path.join(os.path.expanduser("~"), "Library", "Application Support")
+    elif os.name == "nt":
+        base = os.path.expanduser("~")
+    else:
+        base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
     new, old = os.path.join(base, "VRMify"), os.path.join(base, "Model-To-VRM")
     if not os.path.exists(new) and os.path.isdir(old):
         try:
@@ -119,7 +133,17 @@ def system_lang():
             import ctypes
             return "zh_CN" if (ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3FF) == 0x04 else "en"
         import locale
-        loc = os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG")             or (locale.getlocale()[0] or "")
+        loc = os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG") \
+            or (locale.getlocale()[0] or "")
+        if (not loc or loc.split(".")[0].upper() in ("C", "POSIX")) and sys.platform == "darwin":
+            # Finder 双击 .app 启动时环境变量里常没有 LANG（或为 C），改读 macOS 首选语言列表
+            r = subprocess.run(["defaults", "read", "-g", "AppleLanguages"],
+                               capture_output=True, text=True, timeout=3)
+            for line in (r.stdout or "").splitlines():
+                s = line.strip().strip('",')
+                if s and s not in ("(", ")"):
+                    loc = s
+                    break
         return "zh_CN" if loc.lower().startswith("zh") else "en"
     except Exception:  # noqa: BLE001
         return "zh_CN"
@@ -1237,7 +1261,7 @@ class Backend:
             elif sys.platform == "darwin":
                 subprocess.Popen(["open", "-R", path])
             else:
-                subprocess.Popen(["xdg-open", os.path.dirname(path)])
+                subprocess.Popen(["xdg-open", path if os.path.isdir(path) else os.path.dirname(path)])
             return True
         except OSError:
             return False

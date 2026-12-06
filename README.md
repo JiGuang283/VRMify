@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/JiGuang283/VRMify/releases/latest"><img src="https://img.shields.io/github/v/release/JiGuang283/VRMify?label=download" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078d4" alt="Windows 10 / 11">
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-0078d4" alt="Windows / macOS / Linux">
   <img src="https://img.shields.io/badge/VRM-1.0%20%7C%200.x-7b61ff" alt="VRM 1.0 / 0.x">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-007ec6" alt="License: GPL-3.0"></a>
 </p>
@@ -26,7 +26,7 @@
 
 ## Highlights
 
-- **One window, nothing to install.** A portable exe for Windows. The converter itself is plain Python, so there
+- **One window, nothing to install.** Portable builds for Windows, macOS and Linux. The converter itself is plain Python, so there
   is no Blender, Unity or add-on chain to set up.
 - **Looks right out of the box.** MToon toon shading built from the PMX toon textures, transparency decided per
   texture, A-pose raised to T-pose, and VRoid-style emotion presets that move brows, eyes and mouth together.
@@ -68,17 +68,18 @@
 
 ## Quick start
 
-1. Download `VRMify-v<version>-win64.zip` from [Releases](https://github.com/JiGuang283/VRMify/releases/latest),
-   unzip it and run `VRMify.exe`.
+1. Download the build for your platform from [Releases](https://github.com/JiGuang283/VRMify/releases/latest):
+   - **Windows (x64)**: `VRMify-v<version>-win64.zip` — unzip and run `VRMify.exe`.
+   - **macOS (Apple Silicon)**: `VRMify-v<version>-macos-arm64.zip` — unzip and open `VRMify.app`.
+   - **Linux (x64)**: `VRMify-v<version>-linux-x64.tar.gz` — extract and run `./VRMify` (opens in your browser).
 2. Drag model files, folders or archives into the window and click **Start conversion**.
 3. Click the eye icon next to a file to preview the VRM; adjust it in **Tune** if needed.
 
 > [!NOTE]
-> The exe isn't code-signed, so Windows may show "Windows protected your PC" the first time: click **More info →
-> Run anyway**. The window uses the system WebView2 (built into Windows 11 and almost every Windows 10); without it
-> the UI opens in your browser, says why at the top, and still takes dropped or added files (they are copied first).
-> The interface and the conversion log are in English or Chinese (switch at the top
-> right); the first start follows the system language.
+> - **Windows**: the exe isn't code-signed, so SmartScreen may show "Windows protected your PC" the first time — click **More info → Run anyway**. The window uses the system WebView2 (built into Windows 11 and almost every Windows 10); without it the UI opens in your browser, says why at the top, and still takes dropped or added files (they are copied first).
+> - **macOS**: the app isn't notarized with an Apple developer certificate; if Gatekeeper says it is damaged or can't be verified, run `xattr -cr VRMify.app` in Terminal (or allow it under **System Settings → Privacy & Security → Open Anyway**). Settings and default exports are stored in `~/Library/Application Support/VRMify`.
+> - **Linux**: runs in browser mode by default (no GTK / WebKit2GTK dependency required); dropped or added files work the same way.
+> - The interface and conversion log are in English or Chinese (switch at the top right); the first start follows the system language.
 
 ## Supported formats
 
@@ -88,7 +89,7 @@
 | **FBX**, **unitypackage** | Unity / VRChat-style models; facing and texture alpha are detected |
 | **uemodel** (UEFormat), **psk / pskx** (Unreal ActorX) | Unreal models; uemodel parts can be aligned to a full-body reference |
 | **xps** (XNALara) | |
-| **zip / 7z / rar** | lists models inside so you can preview any one on demand, or converts them all; supports entering a password for encrypted archives (7z / rar / AES zip use 7-Zip, WinRAR or Bandizip; unencrypted 7z / rar also work with Windows' `tar`) |
+| **zip / 7z / rar** | lists models inside so you can preview any one on demand, or converts them all; supports entering a password for encrypted archives (7z / rar / AES zip use 7-Zip, WinRAR, Bandizip or `unrar`; unencrypted 7z / rar also work with built-in `tar` on Windows & macOS) |
 | **VRM** | opens in the preview and the Tune panel |
 
 Output: **VRM 1.0** or **VRM 0.x** (both with SpringBone physics), or **PMX** only.

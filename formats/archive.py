@@ -114,13 +114,16 @@ def _find(names, dirs):
 
 
 def _bsdtar():
-    """Windows 自带的 tar.exe 是 bsdtar；Git 带的 GNU tar 解不了 7z / rar，不能用 PATH 里的。"""
+    """Windows 自带的 tar.exe 和 macOS 自带的 /usr/bin/tar 都是 bsdtar（libarchive）；
+    Git 带的 GNU tar 解不了 7z / rar，按 --version 校验后再用。"""
     cands = []
     if sys.platform == "win32":
         cands.append(os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "tar.exe"))
+    elif sys.platform == "darwin":
+        cands.extend(["/opt/homebrew/bin/bsdtar", "/usr/local/bin/bsdtar", "/usr/bin/tar"])
     for n in ("bsdtar",):
         p = shutil.which(n)
-        if p:
+        if p and p not in cands:
             cands.append(p)
     for p in cands:
         if not os.path.isfile(p):
@@ -145,16 +148,18 @@ def tools(refresh=False):
         pf = [os.environ.get(k) for k in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)")]
         pf = [p for p in pf if p]
         reg = _reg_paths()
+        # macOS 从 Finder 启动 .app 时 PATH 不含 Homebrew 目录；Linux 也顺带兜底常见 bin 目录
+        unix_dirs = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] if sys.platform != "win32" else []
         try:
             import py7zr  # noqa: F401
             has_py7zr = True
         except Exception:  # noqa: BLE001
             has_py7zr = False
         _TOOLS = {
-            "7z": _find(("7z.exe", "7za.exe", "7zz.exe", "7z", "7za", "7zz"),
-                        reg + [os.path.join(p, "7-Zip") for p in pf]),
+            "7z": _find(("7z.exe", "7za.exe", "7zz.exe", "7z", "7za", "7zz", "7zr"),
+                        reg + [os.path.join(p, "7-Zip") for p in pf] + unix_dirs),
             "unrar": _find(("UnRAR.exe", "Rar.exe", "unrar", "rar"),
-                           reg + [os.path.join(p, "WinRAR") for p in pf]),
+                           reg + [os.path.join(p, "WinRAR") for p in pf] + unix_dirs),
             "bandizip": _find(("bz.exe",), reg + [os.path.join(p, "Bandizip") for p in pf]),
             "bsdtar": _bsdtar(),
             "py7zr": has_py7zr,

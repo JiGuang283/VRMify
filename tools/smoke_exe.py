@@ -72,15 +72,47 @@ def make_inputs(folder):
 
 
 def find_exe(target, tmp):
-    if os.path.isfile(target) and target.lower().endswith(".zip"):
-        with zipfile.ZipFile(target) as z:
-            z.extractall(os.path.join(tmp, "app"))
-        target = os.path.join(tmp, "app")
+    low = target.lower()
+    if os.path.isfile(target) and low.endswith(".zip"):
+        dest = os.path.join(tmp, "app")
+        os.makedirs(dest, exist_ok=True)
+        if sys.platform == "darwin":
+            subprocess.run(["ditto", "-x", "-k", target, dest], check=True)
+        else:
+            with zipfile.ZipFile(target) as z:
+                z.extractall(dest)
+                if os.name != "nt":
+                    for info in z.infolist():
+                        mode = info.external_attr >> 16
+                        if mode & 0o111:
+                            p = os.path.join(dest, info.filename)
+                            if os.path.isfile(p):
+                                os.chmod(p, mode & 0o777)
+        target = dest
+    elif os.path.isfile(target) and low.endswith((".tar.gz", ".tgz")):
+        dest = os.path.join(tmp, "app")
+        os.makedirs(dest, exist_ok=True)
+        with tarfile.open(target) as tf:
+            tf.extractall(dest)
+        target = dest
     if os.path.isdir(target):
+        if sys.platform.startswith("win"):
+            for d, _, fs in os.walk(target):
+                if APP + ".exe" in fs:
+                    return os.path.join(d, APP + ".exe")
+            raise Failed("在 %s 里没找到 %s.exe" % (target, APP))
+        if sys.platform == "darwin":
+            for d, dirs, _ in os.walk(target):
+                if APP + ".app" in dirs:
+                    cand = os.path.join(d, APP + ".app", "Contents", "MacOS", APP)
+                    if os.path.isfile(cand):
+                        return cand
         for d, _, fs in os.walk(target):
-            if APP + ".exe" in fs:
-                return os.path.join(d, APP + ".exe")
-        raise Failed("在 %s 里没找到 %s.exe" % (target, APP))
+            if APP in fs:
+                p = os.path.join(d, APP)
+                if os.path.isfile(p) and os.access(p, os.X_OK):
+                    return p
+        raise Failed("在 %s 里没找到可执行程序 %s" % (target, APP))
     return target
 
 

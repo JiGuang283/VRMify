@@ -44,9 +44,14 @@ def main():
     imgs = [draw(s) for s in SIZES]
     ico = os.path.join(ROOT, "ui", "icon.ico")
     imgs[-1].save(ico, sizes=[(s, s) for s in SIZES], append_images=imgs[:-1])
+    icns = os.path.join(ROOT, "ui", "icon.icns")
+    icns_sizes = [16, 32, 64, 128, 256, 512]
+    icns_imgs = [draw(s) for s in icns_sizes]
+    icns_imgs[-1].save(icns, format="ICNS", append_images=icns_imgs[:-1])
     png = os.path.join(ROOT, "ui", "web", "icon.png")
     draw(64).save(png, optimize=True)
     print(ico)
+    print(icns)
     print(png)
 
 

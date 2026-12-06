@@ -46,9 +46,34 @@ def free_memory_gb():
             m.dwLength = ctypes.sizeof(m)
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
                 return m.ullAvailPhys / 1024 ** 3
+        elif os.path.exists("/proc/meminfo"):
+            # Linux：MemAvailable 包含可回收页缓存，比 SC_AVPHYS_PAGES（仅纯空闲）准确得多
+            info = {}
+            with open("/proc/meminfo", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    k, _, rest = line.partition(":")
+                    parts = rest.split()
+                    if parts and parts[0].isdigit():
+                        info[k.strip()] = int(parts[0])
+            kb = info.get("MemAvailable") or (info.get("MemFree", 0) + info.get("Cached", 0))
+            if kb:
+                return kb / 1024 ** 2
+        elif sys.platform == "darwin":
+            import re
+            import subprocess
+            out = subprocess.check_output(["vm_stat"], text=True, timeout=3)
+            m = re.search(r"page size of (\d+) bytes", out)
+            ps = int(m.group(1)) if m else 4096
+            pages = 0
+            for key in ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable"):
+                mm = re.search(r"%s:\s+(\d+)" % key, out)
+                if mm:
+                    pages += int(mm.group(1))
+            if pages:
+                return pages * ps / 1024 ** 3
         else:
             return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 1024 ** 3
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError, Exception):  # noqa: BLE001
         pass
     return 8.0
 
@@ -79,7 +104,10 @@ def cores():
                     elif key.strip() == "core id":
                         seen.add((phys, val.strip()))
             n = len(seen)
-    except (OSError, ValueError, AttributeError):
+        elif sys.platform == "darwin":
+            import subprocess
+            n = int(subprocess.check_output(["sysctl", "-n", "hw.physicalcpu"], text=True, timeout=3).strip())
+    except (OSError, ValueError, AttributeError, Exception):  # noqa: BLE001
         n = 0
     return n or os.cpu_count() or 1
 
