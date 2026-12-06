@@ -17,8 +17,11 @@
 <body>
 <header class="topbar">
   <div class="brand"><span class="logo">◆</span> VRMify <span class="ver" id="ver"></span></div>
-  <div class="seg small" id="langSeg">
-    <button data-lang="zh_CN">中文</button><button data-lang="en">EN</button>
+  <div class="topbar-right">
+    <button id="rulesBtn" class="btn ghost small rules-btn" hidden><span data-i18n="rulesBtn"></span><span id="rulesBadge" class="badge" hidden></span></button>
+    <div class="seg small" id="langSeg">
+      <button data-lang="zh_CN">中文</button><button data-lang="en">EN</button>
+    </div>
   </div>
 </header>
 <div id="modeNote" class="mode-note" hidden></div>
@@ -319,6 +322,27 @@
       <button type="submit" id="pwSubmit" class="btn small primary" data-i18n="pwUnlock"></button>
     </div>
   </form>
+</div>
+<div id="rulesModal" class="modal" hidden>
+  <div class="modal-card rules-card">
+    <div class="modal-head">
+      <h2 data-i18n="rulesTitle"></h2>
+      <button type="button" id="rulesClose" class="icon" aria-label="Close">✕</button>
+    </div>
+    <div class="rules-dir-row">
+      <span id="rulesDir" class="path"></span>
+      <button type="button" id="rulesOpenDir" class="btn small" data-i18n="rulesOpenDir"></button>
+      <button type="button" id="rulesReload" class="btn small" data-i18n="rulesReload"></button>
+    </div>
+    <ul id="rulesList" class="rules-list"></ul>
+    <div id="rulesEmpty" class="hint flush" data-i18n="rulesEmptyHint" hidden></div>
+    <div class="modal-foot rules-foot">
+      <span id="rulesSummary" class="muted"></span>
+      <button type="button" id="rulesHideBtn" class="link small" data-i18n="rulesHideEntry" hidden></button>
+      <button type="button" id="rulesRefreshPv" class="btn small primary" data-i18n="rulesRefreshPv" hidden></button>
+      <button type="button" id="rulesCloseBtn" class="btn small" data-i18n="rulesClose"></button>
+    </div>
+  </div>
 </div>
 <div id="toast" class="toast"></div>
 <script type="module" src="app.js"></script>

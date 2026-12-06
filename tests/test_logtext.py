@@ -106,6 +106,10 @@ class LogTextTest(unittest.TestCase):
                 "Materials: skipped 2 permanently invisible materials (Skin_Hide, 高光2) (zero alpha with no controlling morph)",
             "表情：跳过 27 个调姿骨骼表情（T-Pose、A-Pose），避免污染身体网格":
                 "Expressions: skipped 27 pose-calibration bone morphs (T-Pose, A-Pose) to avoid polluting body meshes",
+            "规则：bad.json 格式有误已跳过（语法错误）":
+                "Rules: skipped invalid file bad.json (语法错误)",
+            "规则：已应用 2 个自定义规则（01.json、02.json）":
+                "Rules: applied 2 custom rule files (01.json, 02.json)",
         }
         for zh, en in cases.items():
             self.assertEqual(logtext.to_en(zh), en)

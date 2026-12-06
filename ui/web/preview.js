@@ -72,6 +72,7 @@ export async function previewFile(id, opts) {
   const body = { id };
   if (o.output !== undefined) body.output = o.output;
   if (o.member !== undefined && o.member !== null) body.member = o.member;
+  if (o.forceTemp) body.force_temp = true;
   const r = await api('/api/preview', body);
   if (id !== S.current) return;
   if (r.url) {

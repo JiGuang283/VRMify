@@ -1,0 +1,620 @@
+# -*- coding: utf-8 -*-
+"""可配置转换规则引擎（纯 JSON、零外部依赖）。
+
+三层加载顺序：
+  1. 内置基础规则：convert/rules/default.json（随 PyInstaller 打包，只读）
+  2. 用户规则目录：<DATA_DIR>/rules/*.json（按文件名排序叠在内置之上；可用 disabled 黑名单停用）
+  3. 显式传入规则：CLI --rules <文件或目录> 或 Python API 参数
+
+合并语义（增量补丁）：
+  * dict：递归合并；值为 None（JSON null）时删除对应键
+  * list：直接写数组表示整表替换；写 {"append": [...], "prepend": [...], "remove": [...]} 做增量编辑
+
+条件指纹（when，可选）：
+  * 顶层 "when": {"bone_re": "...", "mat_re": "...", "morph_re": "...", "comment_re": "...", "name_re": "..."}
+  * 默认 null（始终生效）；设置后在 pmx2vrm.convert() 读完 model 时按模型内部结构匹配（全部条件 AND）。
+
+跨多进程：
+  * 仅传递纯 JSON 可序列化的 spec dict（{"dir": ..., "disabled": [...], "extra": [...]}）给子进程，
+    子进程内按需加载并编译正则，避免 pickle 已编译对象。
+"""
+import copy
+import functools
+import hashlib
+import json
+import os
+import re
+import sys
+
+
+SUPPORTED_VERSION = 1
+TOP_KEYS = frozenset({"version", "name", "description", "when", "bones", "expressions", "materials", "physics"})
+SECTION_KEYS = ("bones", "expressions", "materials", "physics")
+WHEN_KEYS = frozenset({"bone_re", "mat_re", "morph_re", "comment_re", "name_re"})
+PANEL_NUM = {"brow": 1, "eye": 2, "mouth": 3, "1": 1, "2": 2, "3": 3}
+
+_POLICY_NUM_RANGES = {
+    "omega": (0.0, 20.0, False),          # (lo, hi, allow_none)
+    "drag": (0.0, 0.999, False),
+    "gravity": (0.0, 5.0, False),
+    "seg_min": (0.001, 2.0, False),
+    "hit_min": (0.0, 1.0, False),
+    "hit_max": (0.001, 1.0, False),
+    "min_len": (0.0, 2.0, False),
+    "stiff_min": (0.0, 50.0, False),
+    "stiff_max": (0.01, 100.0, False),
+    "omega_max": (0.05, 20.0, True),
+}
+
+EXAMPLE_FILENAME = "example.json.disabled"
+EXAMPLE_CONTENT = """{
+  "version": 1,
+  "name": "自定义规则示例（改名为 .json 即生效）",
+  "description": "本文件以 .disabled 结尾默认不生效；复制并改名为 my_rules.json 后在规则管理中点击「重新加载」即可生效。",
+  "when": null,
+  "expressions": {
+    "combos": {
+      "sad": {
+        "eye": {
+          "prepend": [["示例哭眼", 0.6]]
+        }
+      }
+    },
+    "extras": {
+      "hide_highlight_exact_mats": {
+        "append": ["my_eye_hi"]
+      }
+    }
+  },
+  "physics": {
+    "policies": {
+      "hair": {
+        "drag": 0.65
+      }
+    }
+  }
+}
+"""
+
+
+def default_path():
+    """内置 default.json 的磁盘路径（兼容源码运行与 PyInstaller 打包）。"""
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        p = os.path.join(sys._MEIPASS, "convert", "rules", "default.json")
+        if os.path.isfile(p):
+            return p
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "rules", "default.json")
+
+
+@functools.lru_cache(maxsize=1)
+def _load_default_raw():
+    with open(default_path(), encoding="utf-8") as f:
+        return json.load(f)
+
+
+def default_raw():
+    return copy.deepcopy(_load_default_raw())
+
+
+# ------------------------------------------------------------------ 校验 --
+def _check_regex(pattern, where, errors):
+    if not isinstance(pattern, str):
+        errors.append("%s 应为正则字符串" % where)
+        return
+    try:
+        re.compile(pattern)
+    except re.error as e:
+        errors.append("%s 正则语法错误：%s" % (where, e))
+
+
+def _is_list_patch(val):
+    return isinstance(val, dict) and bool(val) and set(val).issubset({"append", "prepend", "remove"})
+
+
+def _validate_list_or_patch(val, where, errors, elem_check=None):
+    if isinstance(val, list):
+        if elem_check:
+            for i, it in enumerate(val):
+                elem_check(it, "%s[%d]" % (where, i), errors)
+        return
+    if _is_list_patch(val):
+        for op, items in val.items():
+            if not isinstance(items, list):
+                errors.append("%s.%s 应为列表" % (where, op))
+                continue
+            if elem_check and op != "remove":
+                for i, it in enumerate(items):
+                    elem_check(it, "%s.%s[%d]" % (where, op, i), errors)
+        return
+    errors.append("%s 应为列表或 {append/prepend/remove} 补丁对象" % where)
+
+
+def _validate_combo_item(it, where, errors):
+    if not (isinstance(it, list) and len(it) == 2):
+        errors.append("%s 应为 [表情名或名列表, 权重]" % where)
+        return
+    cand, w = it
+    if not (isinstance(cand, str) or (isinstance(cand, list) and cand and all(isinstance(x, str) for x in cand))):
+        errors.append("%s[0] 应为字符串或字符串列表" % where)
+    if not isinstance(w, (int, float)) or isinstance(w, bool) or not (0.0 <= float(w) <= 2.0):
+        errors.append("%s[1] 权重应在 0～2 之间" % where)
+
+
+def validate_overlay(data):
+    """校验单份规则 JSON，返回错误消息列表（空列表表示通过）。"""
+    errors = []
+    if not isinstance(data, dict):
+        return ["顶层必须是 JSON 对象（{...}）"]
+
+    ver = data.get("version")
+    if ver is not None and (not isinstance(ver, int) or isinstance(ver, bool) or ver != SUPPORTED_VERSION):
+        errors.append("不支持的规则版本 version=%r（当前支持 %d）" % (ver, SUPPORTED_VERSION))
+
+    unknown = sorted(set(data) - TOP_KEYS)
+    if unknown:
+        errors.append("未知的顶层字段：%s" % ", ".join(unknown))
+
+    when = data.get("when")
+    if when is not None:
+        if not isinstance(when, dict):
+            errors.append("when 应为对象或 null")
+        else:
+            bad_w = sorted(set(when) - WHEN_KEYS)
+            if bad_w:
+                errors.append("when 包含未知字段：%s" % ", ".join(bad_w))
+            for k, v in when.items():
+                if k in WHEN_KEYS and v is not None:
+                    _check_regex(v, "when.%s" % k, errors)
+
+    bones = data.get("bones")
+    if bones is not None:
+        if not isinstance(bones, dict):
+            errors.append("bones 应为对象")
+        else:
+            for k in ("mmd_to_vrm", "alt_to_vrm", "en_bones", "en_limbs", "en_fingers"):
+                if k in bones and bones[k] is not None and not isinstance(bones[k], dict):
+                    errors.append("bones.%s 应为字典" % k)
+            if "en_prefixes" in bones and bones["en_prefixes"] is not None:
+                _validate_list_or_patch(bones["en_prefixes"], "bones.en_prefixes", errors, _check_regex)
+
+    expr = data.get("expressions")
+    if expr is not None:
+        if not isinstance(expr, dict):
+            errors.append("expressions 应为对象")
+        else:
+            for k in ("preset_1_0", "preset_0_x", "preset_cn"):
+                if k in expr and expr[k] is not None and not isinstance(expr[k], dict):
+                    errors.append("expressions.%s 应为字典" % k)
+            combos = expr.get("combos")
+            if combos is not None:
+                if not isinstance(combos, dict):
+                    errors.append("expressions.combos 应为字典")
+                else:
+                    for preset, parts in combos.items():
+                        if parts is None:
+                            continue
+                        if not isinstance(parts, dict):
+                            errors.append("expressions.combos.%s 应为 {brow/eye/mouth: [...]} 对象" % preset)
+                            continue
+                        for pk, pv in parts.items():
+                            if pk not in PANEL_NUM:
+                                errors.append("expressions.combos.%s.%s 面板名应为 brow / eye / mouth" % (preset, pk))
+                                continue
+                            if pv is not None:
+                                _validate_list_or_patch(pv, "expressions.combos.%s.%s" % (preset, pk),
+                                                        errors, _validate_combo_item)
+            extras = expr.get("extras")
+            if extras is not None:
+                if not isinstance(extras, dict):
+                    errors.append("expressions.extras 应为对象")
+                else:
+                    for k in ("hide_highlight_morph_re", "hide_highlight_mat_re",
+                              "hide_highlight_hi_re", "hide_highlight_eye_re", "hide_highlight_not_re"):
+                        if k in extras and extras[k] is not None:
+                            _check_regex(extras[k], "expressions.extras.%s" % k, errors)
+                    for k in ("hide_highlight_exact_mats", "tongue"):
+                        if k in extras and extras[k] is not None:
+                            _validate_list_or_patch(extras[k], "expressions.extras.%s" % k, errors)
+
+    mats = data.get("materials")
+    if mats is not None:
+        if not isinstance(mats, dict):
+            errors.append("materials 应为对象")
+        else:
+            for k in ("prune_dead_alpha0", "ignore_global_alpha_morph"):
+                if k in mats and mats[k] is not None and not isinstance(mats[k], bool):
+                    errors.append("materials.%s 应为布尔值" % k)
+
+    phys = data.get("physics")
+    if phys is not None:
+        if not isinstance(phys, dict):
+            errors.append("physics 应为对象")
+        else:
+            cls = phys.get("classify")
+            if cls is not None:
+                if not isinstance(cls, dict):
+                    errors.append("physics.classify 应为对象")
+                else:
+                    for k, v in cls.items():
+                        if v is not None:
+                            _check_regex(v, "physics.classify.%s" % k, errors)
+            pols = phys.get("policies")
+            if pols is not None:
+                if not isinstance(pols, dict):
+                    errors.append("physics.policies 应为对象")
+                else:
+                    for pname, pval in pols.items():
+                        if pval is None:
+                            continue
+                        if not isinstance(pval, dict):
+                            errors.append("physics.policies.%s 应为对象" % pname)
+                            continue
+                        for fk, fv in pval.items():
+                            if fk == "collide":
+                                if not isinstance(fv, bool):
+                                    errors.append("physics.policies.%s.collide 应为布尔值" % pname)
+                            elif fk in _POLICY_NUM_RANGES:
+                                lo, hi, allow_none = _POLICY_NUM_RANGES[fk]
+                                if fv is None and allow_none:
+                                    continue
+                                if not isinstance(fv, (int, float)) or isinstance(fv, bool) or not (lo <= float(fv) <= hi):
+                                    errors.append("physics.policies.%s.%s 应在 %g～%g 之间" % (pname, fk, lo, hi))
+            ap = phys.get("autophys")
+            if ap is not None:
+                if not isinstance(ap, dict):
+                    errors.append("physics.autophys 应为对象")
+                else:
+                    for k, v in ap.items():
+                        if v is not None:
+                            _check_regex(v, "physics.autophys.%s" % k, errors)
+
+    return errors
+
+
+# ------------------------------------------------------------------ 合并 --
+def _merge_list(base, patch):
+    if isinstance(patch, list):
+        return copy.deepcopy(patch)
+    out = copy.deepcopy(base) if isinstance(base, list) else []
+    if "remove" in patch:
+        rem = patch["remove"]
+        out = [x for x in out if x not in rem]
+    if "prepend" in patch:
+        pre = [copy.deepcopy(x) for x in patch["prepend"] if x not in out]
+        out = pre + out
+    if "append" in patch:
+        for x in patch["append"]:
+            if x not in out:
+                out.append(copy.deepcopy(x))
+    return out
+
+
+def merge_data(base, overlay):
+    """把 overlay 增量合并进 base（返回新 dict，不修改入参）。"""
+    out = copy.deepcopy(base)
+    if not isinstance(overlay, dict):
+        return out
+    for k, v in overlay.items():
+        if k in ("version", "name", "description", "when"):
+            continue
+        if v is None:
+            out.pop(k, None)
+        elif k in out and isinstance(out[k], list) and (isinstance(v, list) or _is_list_patch(v)):
+            out[k] = _merge_list(out[k], v)
+        elif k in out and isinstance(out[k], dict) and isinstance(v, dict):
+            out[k] = merge_data(out[k], v)
+        elif _is_list_patch(v):
+            out[k] = _merge_list([], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+# ---------------------------------------------------------- 编译后规则视图 --
+def _normalize_combos(combos_dict):
+    """JSON 具名面板字典 → expressions.COMBO 内部结构 {preset: [(panel_int, [(cand_or_tuple, weight)])]}。"""
+    out = {}
+    for preset, parts in (combos_dict or {}).items():
+        if not isinstance(parts, dict):
+            continue
+        seq = []
+        for pname in ("brow", "eye", "mouth", "1", "2", "3"):
+            if pname not in parts or not parts[pname]:
+                continue
+            pn = PANEL_NUM[pname]
+            cands = []
+            for item in parts[pname]:
+                if not (isinstance(item, list) and len(item) == 2):
+                    continue
+                c, w = item
+                cands.append((tuple(c) if isinstance(c, list) else c, float(w)))
+            if cands:
+                seq.append((pn, cands))
+        if seq:
+            out[preset] = seq
+    return out
+
+
+class RuleSet:
+    """已合并、已编译的不可变规则快照（供转换管线各阶段只读消费）。"""
+
+    def __init__(self, data, applied=()):
+        self.data = data
+        self.applied = tuple(applied)           # 实际套用的自定义规则文件名（不含 default）
+
+        # ---- bones
+        b = data.get("bones") or {}
+        self.mmd_to_vrm = dict(b.get("mmd_to_vrm") or {})
+        self.alt_to_vrm = dict(b.get("alt_to_vrm") or {})
+        prefs = [p for p in (b.get("en_prefixes") or ()) if p]
+        self.en_prefix_re = re.compile(r"^(?:%s)(?=[a-z])" % "|".join(prefs)) if prefs else re.compile(r"(?!)")
+        self.en_bones = dict(b.get("en_bones") or {})
+        self.en_limbs = dict(b.get("en_limbs") or {})
+        self.en_fingers = dict(b.get("en_fingers") or {})
+
+        # ---- expressions
+        e = data.get("expressions") or {}
+        self.preset_1_0 = dict(e.get("preset_1_0") or {})
+        self.preset_0_x = dict(e.get("preset_0_x") or {})
+        self.preset_cn = dict(e.get("preset_cn") or {})
+        self.combos = _normalize_combos(e.get("combos"))
+        ex = e.get("extras") or {}
+        self.hl_off_re = re.compile(ex.get("hide_highlight_morph_re") or "(?!)", re.I)
+        self.hl_mat_re = re.compile(ex.get("hide_highlight_mat_re") or "(?!)", re.I)
+        self.hl_hi_re = re.compile(ex.get("hide_highlight_hi_re") or "(?!)", re.I)
+        self.hl_eye_re = re.compile(ex.get("hide_highlight_eye_re") or "(?!)", re.I)
+        self.hl_not_re = re.compile(ex.get("hide_highlight_not_re") or "(?!)", re.I)
+        self.hl_exact_mats = frozenset((x or "").strip().lower() for x in (ex.get("hide_highlight_exact_mats") or ()) if x)
+        self.tongue = list(ex.get("tongue") or ())
+
+        # ---- materials
+        m = data.get("materials") or {}
+        self.prune_dead_alpha0 = bool(m.get("prune_dead_alpha0", True))
+        self.ignore_global_alpha_morph = bool(m.get("ignore_global_alpha_morph", True))
+
+        # ---- physics
+        p = data.get("physics") or {}
+        self.phys_classify = {k: re.compile(v, re.I) for k, v in (p.get("classify") or {}).items() if v}
+        self.phys_policies = copy.deepcopy(p.get("policies") or {})
+        self.phys_guards = copy.deepcopy(p.get("guards") or {})
+        ap = p.get("autophys") or {}
+        self.auto_swing_re = re.compile(ap.get("swing_re") or "(?!)", re.I)
+        self.auto_never_re = re.compile(ap.get("never_re") or "(?!)", re.I)
+        self.auto_face_re = re.compile(ap.get("face_re") or "(?!)", re.I)
+        self.auto_hair_re = re.compile(ap.get("hair_re") or "(?!)", re.I)
+        self.auto_skirt_re = re.compile(ap.get("skirt_re") or "(?!)", re.I)
+
+
+@functools.lru_cache(maxsize=1)
+def default_ruleset():
+    """缓存的默认规则快照（零自定义规则时直接复用，无开销）。"""
+    return RuleSet(_load_default_raw(), applied=())
+
+
+# ------------------------------------------------------------ 条件指纹匹配 --
+def matches_when(when, model):
+    """判定条件指纹 when 是否匹配当前 PMX/内存模型（全部指定条件 AND）。"""
+    if not when:
+        return True
+    if not model:
+        return False
+    if when.get("bone_re"):
+        pat = re.compile(when["bone_re"], re.I)
+        if not any(pat.search(b.get("name") or "") or pat.search(b.get("name_en") or "")
+                   for b in (model.get("bones") or ())):
+            return False
+    if when.get("mat_re"):
+        pat = re.compile(when["mat_re"], re.I)
+        if not any(pat.search(m.get("name") or "") or pat.search(m.get("name_en") or "")
+                   for m in (model.get("materials") or ())):
+            return False
+    if when.get("morph_re"):
+        pat = re.compile(when["morph_re"], re.I)
+        if not any(pat.search(mo.get("name") or "") or pat.search(mo.get("name_en") or "")
+                   for mo in (model.get("morphs") or ())):
+            return False
+    if when.get("comment_re"):
+        pat = re.compile(when["comment_re"], re.I)
+        text = (model.get("comment") or "") + "\n" + (model.get("comment_en") or "")
+        if not pat.search(text):
+            return False
+    if when.get("name_re"):
+        pat = re.compile(when["name_re"], re.I)
+        text = (model.get("name") or "") + "\n" + (model.get("name_en") or "")
+        if not pat.search(text):
+            return False
+    return True
+
+
+# -------------------------------------------------------- 目录扫描与规则束 --
+def _read_overlay_file(path):
+    """读取并校验单份用户规则文件 → 元数据 + 解析后数据 dict。"""
+    fname = os.path.basename(path)
+    stem = os.path.splitext(fname)[0]
+    info = {
+        "file": fname,
+        "path": os.path.abspath(path),
+        "name": stem,
+        "description": "",
+        "ok": False,
+        "errors": [],
+        "sections": [],
+        "conditional": False,
+        "data": None,
+    }
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        info["errors"] = [str(e)]
+        return info
+    errs = validate_overlay(data)
+    if isinstance(data, dict):
+        if isinstance(data.get("name"), str) and data["name"].strip():
+            info["name"] = data["name"].strip()
+        if isinstance(data.get("description"), str):
+            info["description"] = data["description"].strip()
+        info["sections"] = [k for k in SECTION_KEYS if k in data and data[k] is not None]
+        info["conditional"] = bool(data.get("when"))
+    if errs:
+        info["errors"] = errs
+        return info
+    info["ok"] = True
+    info["data"] = data
+    return info
+
+
+def scan_dir(rules_dir, disabled=()):
+    """扫描用户规则目录中的所有 *.json 文件（按文件名排序），返回状态字典列表。"""
+    if not rules_dir or not os.path.isdir(rules_dir):
+        return []
+    dis = set(disabled or ())
+    out = []
+    try:
+        names = sorted(f for f in os.listdir(rules_dir)
+                       if f.lower().endswith(".json") and os.path.isfile(os.path.join(rules_dir, f)))
+    except OSError:
+        return []
+    for fn in names:
+        info = _read_overlay_file(os.path.join(rules_dir, fn))
+        info["enabled"] = fn not in dis
+        out.append(info)
+    return out
+
+
+def compute_sig(entries):
+    """按已启用且合法的规则文件列表计算内容指纹哈希（用于预览缓存失效判定）。"""
+    h = hashlib.md5()
+    h.update(b"v1")
+    for it in entries:
+        if not it.get("enabled") or not it.get("ok"):
+            continue
+        p = it["path"]
+        try:
+            with open(p, "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        h.update(b"\x00")
+        h.update(it["file"].encode("utf-8"))
+        h.update(b"\x01")
+        h.update(raw)
+    return h.hexdigest()[:12]
+
+
+def ensure_rules_dir(rules_dir):
+    """确保规则目录存在；目录内还没有任何 .json 或示例模板时写入 example.json.disabled。"""
+    os.makedirs(rules_dir, exist_ok=True)
+    try:
+        existing = os.listdir(rules_dir)
+    except OSError:
+        existing = []
+    has_any = any(f.lower().endswith((".json", ".json.disabled")) for f in existing)
+    ex_path = os.path.join(rules_dir, EXAMPLE_FILENAME)
+    if not has_any and not os.path.exists(ex_path):
+        try:
+            with open(ex_path, "w", encoding="utf-8") as f:
+                f.write(EXAMPLE_CONTENT)
+        except OSError:
+            pass
+    return rules_dir
+
+
+class RuleBundle:
+    """加载后的规则层集合（支持按模型指纹求值出最终 RuleSet）。"""
+
+    def __init__(self, entries):
+        self.entries = list(entries)            # [{file, path, name, enabled, ok, errors, sections, conditional, data}]
+        self.sig = compute_sig(self.entries)
+
+    @classmethod
+    def from_spec(cls, spec=None):
+        """从纯 JSON spec / 文件路径 / 目录路径加载规则束。
+
+        spec 支持：
+          * None / {}                               → 仅内置 default
+          * str（.json 文件或目录路径）               → 加载该文件或目录
+          * list[str]                               → 依次加载文件/目录
+          * dict {"dir": ..., "disabled": [...], "extra": [...]}
+          * RuleBundle / RuleSet                    → 直接复用
+        """
+        if isinstance(spec, cls):
+            return spec
+        if not spec:
+            return cls([])
+        entries = []
+        if isinstance(spec, str):
+            paths = [spec]
+            rules_dir, disabled = None, ()
+        elif isinstance(spec, (list, tuple)):
+            paths = list(spec)
+            rules_dir, disabled = None, ()
+        elif isinstance(spec, dict):
+            rules_dir = spec.get("dir") or None
+            disabled = spec.get("disabled") or ()
+            extra = spec.get("extra") or ()
+            paths = [extra] if isinstance(extra, str) else list(extra)
+        else:
+            return cls([])
+
+        if rules_dir:
+            entries.extend(scan_dir(rules_dir, disabled=disabled))
+        for p in paths:
+            if not p:
+                continue
+            if os.path.isdir(p):
+                entries.extend(scan_dir(p, disabled=()))
+            elif os.path.isfile(p):
+                info = _read_overlay_file(p)
+                info["enabled"] = True
+                entries.append(info)
+            else:
+                entries.append({
+                    "file": os.path.basename(p) or p,
+                    "path": os.path.abspath(p),
+                    "name": os.path.basename(p) or p,
+                    "description": "",
+                    "enabled": True,
+                    "ok": False,
+                    "errors": ["文件不存在：%s" % p],
+                    "sections": [],
+                    "conditional": False,
+                    "data": None,
+                })
+        return cls(entries)
+
+    def resolve_for_model(self, model=None, log=None):
+        """针对给定模型合并所有启用且命中条件指纹的规则层，返回不可变 RuleSet。"""
+        if not self.entries:
+            return default_ruleset()
+        active_ok = []
+        for it in self.entries:
+            if not it.get("enabled"):
+                continue
+            if not it.get("ok"):
+                if log:
+                    log("规则：%s 格式有误已跳过（%s）" % (it["file"], "；".join(it["errors"][:2])), "warn")
+                continue
+            when = (it["data"] or {}).get("when")
+            if when and not matches_when(when, model):
+                continue
+            active_ok.append(it)
+        if not active_ok:
+            return default_ruleset()
+        merged = default_raw()
+        applied = []
+        for it in active_ok:
+            merged = merge_data(merged, it["data"])
+            applied.append(it["file"])
+        if log and applied:
+            log("规则：已应用 %d 个自定义规则（%s）" % (len(applied), "、".join(applied)))
+        return RuleSet(merged, applied=applied)
+
+
+def resolve(rules=None, model=None, log=None):
+    """统一入口：将 None / RuleSet / RuleBundle / spec dict / 路径解析为 RuleSet。"""
+    if isinstance(rules, RuleSet):
+        return rules
+    if rules is None:
+        return default_ruleset()
+    return RuleBundle.from_spec(rules).resolve_for_model(model=model, log=log)

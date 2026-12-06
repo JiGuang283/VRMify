@@ -12,6 +12,7 @@ import { applyLayout } from './layout.js';
 import { fillPreviewPanels, loadModel, previewFile, showBusy, syncPreviewBar, syncPreviewStale, viewer } from './preview.js';
 import { T, loadTune, renderTune } from './tune.js';
 import { queueThumb, setOnThumb } from './thumbs.js';
+import { renderRulesModal, syncRulesBtn } from './rules.js';
 
 function applyLang() {
   document.documentElement.lang = S.lang === 'en' ? 'en' : 'zh-CN';
@@ -26,6 +27,8 @@ function applyLang() {
   syncPreviewBar();
   fillPreviewPanels(viewer.info);
   if (!$('tunePanel').hidden) renderTune();
+  syncRulesBtn();
+  renderRulesModal();
 }
 setOnOptsChange(syncPreviewStale);
 // why the app runs in the browser instead of its own window (ui/app.py), with what still works there
@@ -45,7 +48,8 @@ document.querySelectorAll('[data-lang]').forEach((b) => b.addEventListener('clic
 async function loadState() {
   const st = await api('/api/state');
   Object.assign(S, { files: st.files, opts: st.opts, lang: st.lang, busy: st.busy, seq: st.seq, native: st.native,
-    features: st.features || {}, appOut: st.app_out || '', ui: st.ui || {}, modeNote: st.mode_note || null });
+    features: st.features || {}, appOut: st.app_out || '', ui: st.ui || {}, modeNote: st.mode_note || null,
+    rules: st.rules || { show: false, active: 0, sig: '' } });
   if (S.current && !S.files.some((f) => f.id === S.current)) {
     S.current = null;
     S.pv = { fid: null, member: null, source: null, model: null, optsSig: null, stale: false };

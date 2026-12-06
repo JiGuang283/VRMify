@@ -12,7 +12,7 @@
      _emit_springs 仅在确实有可输出链时统一改写节点父子关系、创建虚拟尾节点并汇总日志。
 """
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 
 from .mathutil import _I3, _m3mul, _m3vec
@@ -77,6 +77,53 @@ class SpringConfig:
     leg_proxy_max: float = 1.0                # 代理平移上限（倍腿半径）
     leg_proxy_grid: float = 0.005             # 代理平移去重网格（m）
     policies: dict = field(default_factory=lambda: dict(DEFAULT_POLICIES))
+
+    @classmethod
+    def from_rules(
+        cls,
+        rules=None,
+        *,
+        include_lower=True,
+        stiffness_mul=1.0,
+        gravity=None,
+        gravity_lower=None,
+        spring_opts=None,
+    ):
+        """从 RuleSet 构造 SpringConfig；仅当调用方显式给出 gravity / spring_opts 时覆盖规则值。"""
+        if spring_opts:
+            # 保留旧的参数扫描（spring_opts）入口兼容；同时把显式重力透传下去
+            kw = dict(spring_opts)
+            if gravity is not None:
+                kw.setdefault("gravity", gravity)
+            if gravity_lower is not None:
+                kw.setdefault("gravity_lower", gravity_lower)
+            return cls.from_legacy(include_lower=include_lower, stiffness_mul=stiffness_mul, **kw)
+        policies = dict(DEFAULT_POLICIES)
+        raw_pols = (rules.phys_policies if rules is not None else None) or {}
+        for kind, p in raw_pols.items():
+            if not isinstance(p, dict):
+                continue
+            base = policies.get(kind, DEFAULT_POLICIES["hair"])
+            policies[kind] = SpringPolicy(
+                omega=float(p.get("omega", base.omega)),
+                drag=float(p.get("drag", base.drag)),
+                gravity=float(p.get("gravity", base.gravity)),
+                seg_min=float(p.get("seg_min", base.seg_min)),
+                hit_min=float(p.get("hit_min", base.hit_min)),
+                min_len=float(p.get("min_len", base.min_len)),
+                hit_max=float(p.get("hit_max", base.hit_max)),
+                stiff_min=float(p.get("stiff_min", base.stiff_min)),
+                stiff_max=float(p.get("stiff_max", base.stiff_max)),
+                omega_max=None if p.get("omega_max", base.omega_max) is None else float(p.get("omega_max", base.omega_max)),
+                collide=bool(p.get("collide", base.collide)),
+            )
+        if gravity is not None:
+            for k in ("hair", "arm", "leg"):
+                if k in policies:
+                    policies[k] = replace(policies[k], gravity=float(gravity))
+        if gravity_lower is not None and "skirt" in policies:
+            policies["skirt"] = replace(policies["skirt"], gravity=float(gravity_lower))
+        return cls(include_lower=include_lower, stiffness_mul=stiffness_mul, policies=policies)
 
     @classmethod
     def from_legacy(

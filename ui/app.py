@@ -266,10 +266,13 @@ def main(argv=None):
     ap.add_argument("--browser", action="store_true", help="用系统浏览器，不用 pywebview 窗口")
     ap.add_argument("--no-open", action="store_true", help="只启动服务并打印地址（调试用）")
     ap.add_argument("--port", type=int, default=0)
+    ap.add_argument("--rules-ui", action="store_true", help="显示高级转换规则管理入口")
     a = ap.parse_args(argv)
 
     from ui import server
     backend, srv, url = server.serve(a.port)
+    if a.rules_ui:
+        backend.rules_ui_flag = True
     if a.paths:
         backend.add_paths(a.paths)
 

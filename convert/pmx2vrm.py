@@ -29,6 +29,7 @@ if __name__ == "__main__":
         sys.path.insert(0, _root)
 
 from formats import pmxio, vrmio  # noqa: E402
+from convert import rules as rules_mod  # noqa: E402
 from convert.vrmconv import (  # noqa: E402
     autophys, checks, expressions, mesh, morphbake, skeleton, springbone, springbone_v0, textures, vrm_ext,
 )
@@ -41,10 +42,10 @@ def convert(pmx_path, vrm_path, spec="1.0", scale_mode="auto",
             max_morphs=None, log=None, force_double_sided=False,
             tpose=True, outline=False, sparse_morphs=True,
             spring=True, spring_skirt=True, spring_stiffness=1.0,
-            spring_gravity=0.0, spring_gravity_skirt=0.1, spring_center=True,
+            spring_gravity=None, spring_gravity_skirt=None, spring_center=True,
             spring_opts=None, tex_max=0, tex_jpeg=False, auto_spring=True, gaze=True,
             combo_expr=True, extra_expr=True, collapse_bones=True, model=None, raw_weights=None, tex_alpha=None,
-            tex_files=None, opaque_tex=None, threads=4):
+            tex_files=None, opaque_tex=None, threads=4, rules=None):
     """PMX → VRM，返回统计 dict。log(msg, tag=None) 用于输出进度。
 
     各阶段在 vrmconv/ 里：skeleton（骨骼、T-pose、节点）→ springbone（物理）→
@@ -93,7 +94,8 @@ def convert(pmx_path, vrm_path, spec="1.0", scale_mode="auto",
 
     if model is None:
         model = pmxio.read_pmx(pmx_path)
-    skeleton.fix_facing(model, _log)
+    rs = rules_mod.resolve(rules, model=model, log=_log)
+    skeleton.fix_facing(model, _log, rules=rs)
     base_dir = os.path.dirname(os.path.abspath(pmx_path)) if pmx_path else ""
     verts = model["vertices"]
     bones = model["bones"]
@@ -145,7 +147,8 @@ def convert(pmx_path, vrm_path, spec="1.0", scale_mode="auto",
     # 骨骼表情烘焙用不带别名的权重，网格用带别名的：先算前者，后者只重算挂在别名骨上的顶点
     if raw_weights is None:
         raw_weights = mesh.vertex_weights(verts, len(bones), {})
-    bs = skeleton.prepare_bones(bones, is1, _log, weighted={b for wl in raw_weights for b, w in wl if w > 0})
+    bs = skeleton.prepare_bones(bones, is1, _log,
+                                weighted={b for wl in raw_weights for b, w in wl if w > 0}, rules=rs)
     vweights = mesh.vertex_weights(verts, len(bones), bs.alias, base=raw_weights)
     for n, rb, rp, lb, lp in mesh.mirror_mismatches(verts, raw_weights, vweights, bs.human_b):
         _log("权重：左右对称的 %d 对顶点，右侧主要绑在 %s（%s），左侧却绑在 %s（%s），"
@@ -183,15 +186,15 @@ def convert(pmx_path, vrm_path, spec="1.0", scale_mode="auto",
     # ---- PMX 物理 → SpringBone（1.0 写 VRMC_springBone；0.x 由同一份结果换算成 secondaryAnimation）
     spring_ext = None
     if spring and auto_spring and autophys.needed(model):
-        autophys.synthesize(model, bs.parents, bs.alias, bs.human_b, _log)
+        autophys.synthesize(model, bs.parents, bs.alias, bs.human_b, _log, rules=rs)
     # 按比例跟随的付与骨拆权重：放在自动补物理之后，补出来的摆动骨也算带物理、不拆
     vweights = skeleton.split_partial(bones, bs, vweights, model.get("rigid_bodies"), _log)
     checks.report(bones, bs, raw_weights, vweights, bpos, vpos, scale, _log)
     if spring:
-        spring_cfg = springbone.SpringConfig.from_legacy(
-            include_lower=spring_skirt, stiffness_mul=spring_stiffness,
+        spring_cfg = springbone.SpringConfig.from_rules(
+            rs, include_lower=spring_skirt, stiffness_mul=spring_stiffness,
             gravity=spring_gravity, gravity_lower=spring_gravity_skirt,
-            **(spring_opts or {}))
+            spring_opts=spring_opts)
         spring_ext = springbone.build_springs(
             model, bs.parents, bs.alias, bs.human_b, glob, bpos, scale, xf,
             tree.bone_node, tree.node_pos, tree.add_node, cfg=spring_cfg,
@@ -219,7 +222,7 @@ def convert(pmx_path, vrm_path, spec="1.0", scale_mode="auto",
     gb.samplers.append(vrmio.default_sampler())
     gaze_extra = _gaze(model, bs.human_b, is1, gaze, _log, look)
     if extra_expr and max_morphs != 0:
-        expressions.add_extras(model, _log)
+        expressions.add_extras(model, _log, rules=rs)
     flat_panels = []
     flat = expressions._flatten_morphs(model["morphs"], model, gaze_extra, weights=raw_weights,
                                        human_b=bs.human_b, alias=bs.alias, out_panels=flat_panels, log=_log)
@@ -233,7 +236,7 @@ def convert(pmx_path, vrm_path, spec="1.0", scale_mode="auto",
     mats = MaterialBuilder(model, base_dir, gb, is1, flat, outline=outline,
                            force_double_sided=force_double_sided,
                            tex_opt=textures.Optimizer(tex_max, tex_jpeg), known_alpha=tex_alpha,
-                           tex_files=tex_files, opaque_tex=opaque_tex, scale=scale)
+                           tex_files=tex_files, opaque_tex=opaque_tex, scale=scale, rules=rs)
     mats.prefetch(threads)
     prims, mat_gidx = mesh.build_primitives(model, xf, xf_dir, vpos, vnrm, vweights,
                                             reverse_winding, mats.make, skip_mats=mats.dead_mats)
@@ -251,7 +254,7 @@ def convert(pmx_path, vrm_path, spec="1.0", scale_mode="auto",
     expr = expressions.build_expressions(flat, prims, mats, mat_gidx, gb, xf, vmat,
                                          is1, sparse_morphs, _log, combo=combo_expr,
                                          hidden={d for _, d, _ in gaze_split.values()},
-                                         flat_panels=flat_panels)
+                                         flat_panels=flat_panels, rules=rs)
     target_names = expr["target_names"]
     _gaze_binds(expr, gaze_split, look, is1)
 
@@ -435,11 +438,12 @@ def main(argv=None):
                     help="跳过下半身（hips / 腿）下的物理链，通常是裙摆")
     ap.add_argument("--spring-stiffness", type=float, default=1.0,
                     help="SpringBone 硬度整体倍率（默认 1.0，越大越硬）")
-    ap.add_argument("--spring-gravity", type=float, default=0.0,
-                    help="SpringBone 重力（头发等，默认 0：保持 PMX 原造型；"
-                         "斜着散开的长发加重力会被拉垂）")
-    ap.add_argument("--spring-gravity-skirt", type=float, default=0.1,
-                    help="下半身（裙摆）SpringBone 重力（默认 0.1，抬腿时裙片落回腿上）")
+    ap.add_argument("--spring-gravity", type=float, default=None,
+                    help="覆盖 SpringBone 重力（头发等，默认沿用规则配置）")
+    ap.add_argument("--spring-gravity-skirt", type=float, default=None,
+                    help="覆盖下半身（裙摆）SpringBone 重力（默认沿用规则配置）")
+    ap.add_argument("--rules", action="append", default=None,
+                    help="额外加载的规则 JSON 文件或目录（可多次指定，叠在内置默认规则之上）")
     ap.add_argument("--no-auto-spring", action="store_true",
                     help="模型没有物理刚体时不自动补（默认按骨骼名给头发、裙摆、袖子等加 SpringBone）")
     ap.add_argument("--no-combo-expr", action="store_true",
@@ -487,6 +491,7 @@ def main(argv=None):
                  sparse_morphs=not a.dense_morphs,
                  tex_max=a.tex_max, tex_jpeg=a.tex_jpeg, gaze=not a.no_gaze, combo_expr=not a.no_combo_expr, extra_expr=not a.no_extra_expr,
                  collapse_bones=not a.keep_control_bones,
+                 rules=a.rules,
                  log=lambda msg, tag=None: print(msg))
     print("完成：%s（%.2f MB）" % (out, st["bytes"] / 1048576.0))
     return 0

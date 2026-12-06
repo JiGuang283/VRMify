@@ -3,30 +3,14 @@
 import math
 import re
 
+from convert import rules as _rules
 from .mathutil import _I3, _align, _axis_angle, _m3mul, _m3T, _m3vec, _to_axis_angle
 
 
 # --------------------------------------------------------- 骨骼名映射表 ----
-MMD_TO_VRM = {
-    "下半身": "hips",
-    "上半身": "spine",
-    "上半身2": "chest",
-    "上半身3": "upperChest",
-    "首": "neck",
-    "頭": "head",
-    # 「両目」是双眼共用的控制骨，不对应任何一只眼，不能映射成 leftEye
-    # （以前这么写，导致左右眼都绑到両目上，而真正的 左目 被挤掉）。
-    "左目": "leftEye", "右目": "rightEye",
-    "左肩": "leftShoulder", "右肩": "rightShoulder",
-    "左腕": "leftUpperArm", "右腕": "rightUpperArm",
-    "左ひじ": "leftLowerArm", "右ひじ": "rightLowerArm",
-    "左肘": "leftLowerArm", "右肘": "rightLowerArm",
-    "左手首": "leftHand", "右手首": "rightHand",
-    "左足": "leftUpperLeg", "右足": "rightUpperLeg",
-    "左ひざ": "leftLowerLeg", "右ひざ": "rightLowerLeg",
-    "左足首": "leftFoot", "右足首": "rightFoot",
-    "左つま先": "leftToes", "右つま先": "rightToes",
-}
+# 默认词典单一来源：convert/rules/default.json（支持通过 RuleSet 增量覆盖）
+_DEF_RULES = _rules.default_ruleset()
+MMD_TO_VRM = dict(_DEF_RULES.mmd_to_vrm)
 # 手指不放进 MMD_TO_VRM：骨位名取决于规范版本和模型有哪几节，见 _finger_slots。
 #   VRM 1.0：拇指 Metacarpal / Proximal / Distal，其余 Proximal / Intermediate / Distal
 #   VRM 0.x：拇指也是 Proximal / Intermediate / Distal（0.x 没有 Metacarpal）
@@ -58,51 +42,22 @@ def _finger_slots(finger, digits, is1):
     names = ("Metacarpal", "Proximal", "Distal") if is1 else ("Proximal", "Intermediate", "Distal")
     return {d: names[d] for d in (0, 1, 2) if d in digits}
 
-# 英文名兜底
-ALT_TO_VRM = {
-    "hips": "hips", "spine": "spine", "chest": "chest",
-    "upperchest": "upperChest", "neck": "neck", "head": "head",
-    "leye": "leftEye", "reye": "rightEye",
-    "lowerbody": "hips", "upperbody": "spine", "upperbody2": "chest",
-    "lshoulder": "leftShoulder", "rshoulder": "rightShoulder",
-    "larm": "leftUpperArm", "rarm": "rightUpperArm",
-    "lelbow": "leftLowerArm", "relbow": "rightLowerArm",
-    "lwrist": "leftHand", "rwrist": "rightHand",
-    "lleg": "leftUpperLeg", "rleg": "rightUpperLeg",
-    "lknee": "leftLowerLeg", "rknee": "rightLowerLeg",
-    "lankle": "leftFoot", "rankle": "rightFoot",
-    "ltoe": "leftToes", "rtoe": "rightToes",
-}
+# 英文名兜底（与 default.json 同步）
+ALT_TO_VRM = dict(_DEF_RULES.alt_to_vrm)
 
 # 英文骨名（FBX 转来的 PMX 保留原名）：去掉前缀和左右标记后**整段**匹配，
 # 不会误伤 J_L_HairTail_00、skirt_L_01 这类非人形骨。
 #   HumanIK / Mixamo / Unity：Character1_LeftUpLeg、mixamorig:LeftForeArm、Chr_LeftHandIndex1
 #   VRoid：J_Bip_L_UpperArm、J_Bip_C_Chest      Blender：thigh.L、upper_arm.R
 #   3ds Max Biped：Bip001 L Thigh、Bip001 Spine1
-_EN_PREFIX = re.compile(r"^(?:character\d*|chr|bip0*1|jbipc|jbip|j|def|org|mch|armature|skeleton|root|rig|"
-                        r"cc_base|valvebiped_bip01|bip01)(?=[a-z])")
+_EN_PREFIX = _DEF_RULES.en_prefix_re
 _EN_SIDE = re.compile(r"(?:^|[^a-z])(l|r)(?:[^a-z]|$)|left|right")
-_EN_BONES = {
-    "hips": "hips", "hip": "hips", "pelvis": "hips",
-    "spine": "spine", "spine0": "spine", "spine1": "chest", "spine01": "chest", "spine2": "upperChest",
-    "spine02": "upperChest", "chest": "chest", "upperchest": "upperChest",
-    "neck": "neck", "neck1": "neck", "head": "head",
-}
-_EN_LIMBS = {
-    "eye": "Eye", "shoulder": "Shoulder", "clavicle": "Shoulder",
-    "arm": "UpperArm", "upperarm": "UpperArm",
-    "forearm": "LowerArm", "lowerarm": "LowerArm", "elbow": "LowerArm",
-    "hand": "Hand", "wrist": "Hand",
-    "upleg": "UpperLeg", "upperleg": "UpperLeg", "thigh": "UpperLeg", "hip": "UpperLeg",
-    "leg": "LowerLeg", "lowerleg": "LowerLeg", "calf": "LowerLeg", "shin": "LowerLeg", "knee": "LowerLeg",
-    "foot": "Foot", "ankle": "Foot",
-    "toebase": "Toes", "toe": "Toes", "toes": "Toes", "toe0": "Toes",
-}
-_EN_FINGERS = {"thumb": "Thumb", "index": "Index", "middle": "Middle", "ring": "Ring",
-               "pinky": "Little", "little": "Little"}
+_EN_BONES = dict(_DEF_RULES.en_bones)
+_EN_LIMBS = dict(_DEF_RULES.en_limbs)
+_EN_FINGERS = dict(_DEF_RULES.en_fingers)
 
 
-def _en_bone(name, thumb_metacarpal=False):
+def _en_bone(name, thumb_metacarpal=False, rules=None):
     """英文骨名 → ("slot", 骨位) / ("finger", (side, finger, 节号 0～3)) / None。
 
     节号按 MMD 的口径：拇指 0～2（VRM 1.0 的 Metacarpal / Proximal / Distal），其余手指 1～3；
@@ -112,6 +67,10 @@ def _en_bone(name, thumb_metacarpal=False):
     VRM 1.0 风格叫 Metacarpal / Proximal / Distal——同一个 Proximal 指的节不一样，
     所以由调用方看整副骨架里有没有 ThumbMetacarpal（thumb_metacarpal）。
     """
+    en_prefix = rules.en_prefix_re if rules is not None else _EN_PREFIX
+    en_bones = rules.en_bones if rules is not None else _EN_BONES
+    en_limbs = rules.en_limbs if rules is not None else _EN_LIMBS
+    en_fingers = rules.en_fingers if rules is not None else _EN_FINGERS
     s = (name or "").split(":")[-1].split("|")[-1].lower()
     m = _EN_SIDE.search(s.replace(".", "_").replace(" ", "_"))
     side = None
@@ -120,30 +79,34 @@ def _en_bone(name, thumb_metacarpal=False):
     base = re.sub(r"left|right", "", s)
     base = re.sub(r"(?:^|[_. ])[lr](?=[_. ]|$)", "_", base)       # _L / .L / " L " / J_Bip_L_
     base = re.sub(r"[^a-z0-9]", "", base)
-    base = _EN_PREFIX.sub("", base)
+    base = en_prefix.sub("", base)
     if not base:
         return None
     if side is None:
-        v = _EN_BONES.get(base)
+        v = en_bones.get(base)
         return ("slot", v) if v else None
     if base.startswith("hand") and base[4:] and not base[4:].isdigit():
         base = base[4:]                                              # HumanIK: LeftHandIndex1
     m = re.fullmatch(r"(thumb|index|middle|ring|pinky|little)(\d)", base)
     if m:
-        f, d = _EN_FINGERS[m.group(1)], int(m.group(2))
+        f, d = en_fingers.get(m.group(1)), int(m.group(2))
+        if f is None:
+            return None
         if f == "Thumb":
             d -= 1
         return ("finger", (side, f, d)) if 0 <= d <= 3 and not (f != "Thumb" and d == 0) else None
     m = re.fullmatch(r"(thumb|index|middle|ring|pinky|little)(metacarpal|proximal|intermediate|distal)", base)
     if m:
-        f, seg = _EN_FINGERS[m.group(1)], m.group(2)
+        f, seg = en_fingers.get(m.group(1)), m.group(2)
+        if f is None:
+            return None
         if f == "Thumb":
             segs = {"metacarpal": 0, "proximal": 1, "distal": 2} if thumb_metacarpal else \
                 {"proximal": 0, "intermediate": 1, "distal": 2}
         else:
             segs = {"proximal": 1, "intermediate": 2, "distal": 3}
         return ("finger", (side, f, segs[seg])) if seg in segs else None
-    v = _EN_LIMBS.get(base)
+    v = en_limbs.get(base)
     return ("slot", side + v) if v else None
 
 
@@ -227,7 +190,7 @@ def _reparent(parents, child, new_parent):
     return True
 
 
-def _append_aliases(bones, parents, eps, loose=0.5):
+def _append_aliases(bones, parents, eps, loose=0.5, rules=None):
     """「付与回転 100%」跟随付与親的骨 → 付与親，返回 {骨: 付与親}。
 
     典型是 足D / ひざD / 足首D：网格权重全在 D 骨上，D 骨靠 PMX 的付与
@@ -244,6 +207,7 @@ def _append_aliases(bones, parents, eps, loose=0.5):
     不合并的话它在 VRM 里完全不动，挂在付与親子骨上的部分（鞋尖）却跟着转，鞋子从中间裂开。
     付与率不是 1 的（ひざ補助 的 0.5 等）见 skeleton.split_partial；负的（腰キャンセル 的 -1）不动。
     """
+    mmd_map = rules.mmd_to_vrm if rules is not None else MMD_TO_VRM
     n = len(bones)
     alias, near = {}, {}
     for i, b in enumerate(bones):
@@ -261,7 +225,7 @@ def _append_aliases(bones, parents, eps, loose=0.5):
         d = math.dist(b["pos"], bones[src]["pos"])
         if d <= eps:
             alias[i] = src
-        elif not MMD_TO_VRM.get(b["name"]):
+        elif not mmd_map.get(b["name"]):
             near[i] = (src, d)
 
     def resolve(i):
@@ -270,7 +234,7 @@ def _append_aliases(bones, parents, eps, loose=0.5):
             seen.add(i)
             i = alias[i]
         return i
-    hset = set(_map_humanoid(bones, True, {}).values()) if near else set()
+    hset = set(_map_humanoid(bones, True, {}, rules=rules).values()) if near else set()
 
     def anchor(i):                   # 往上第一根 humanoid 骨（并入的骨按付与親算）
         seen = set()
@@ -323,8 +287,10 @@ def _pick_toes(bones, human, alias, weighted):
             del human[slot]
 
 
-def _map_humanoid(bones, is1, alias):
+def _map_humanoid(bones, is1, alias, rules=None):
     """PMX 骨 → VRM humanoid 骨位，返回 {骨位: PMX 骨索引}。"""
+    mmd_map = rules.mmd_to_vrm if rules is not None else MMD_TO_VRM
+    alt_map = rules.alt_to_vrm if rules is not None else ALT_TO_VRM
     human = {}
     fingers = {}                     # (side, finger) → {节号: 骨索引}
     alias_human = {}                 # 并入付与親的 MMD 核心骨 → 付与親（防 右目 → 右目lim 丢槽位）
@@ -343,7 +309,7 @@ def _map_humanoid(bones, is1, alias):
                 alias_fingers.setdefault(fk[:2], {}).setdefault(fk[2], dst)
                 alias_dst_slots.setdefault(dst, set()).add(("finger", fk))
             else:
-                v = MMD_TO_VRM.get(b["name"])
+                v = mmd_map.get(b["name"])
                 if v:
                     alias_human.setdefault(v, dst)
                     alias_dst_slots.setdefault(dst, set()).add(("slot", v))
@@ -352,17 +318,17 @@ def _map_humanoid(bones, is1, alias):
         if fk:
             fingers.setdefault(fk[:2], {}).setdefault(fk[2], i)
             continue
-        v = MMD_TO_VRM.get(b["name"])
+        v = mmd_map.get(b["name"])
         if v:
             human.setdefault(v, i)
         else:
             # 英文名只补位：有的模型旁边另放一套控制骨（左肩調整 …），英文名和本体一样（L_Shoulder），
             # 排在前面的话会抢走 左肩 的骨位，肩膀跑到模型外面
-            v = ALT_TO_VRM.get(_norm(b.get("name_en") or ""))
+            v = alt_map.get(_norm(b.get("name_en") or ""))
             if v:
                 alt.setdefault(v, i)
         if not v:
-            r = _en_bone(b["name"], thumb_mc)
+            r = _en_bone(b["name"], thumb_mc, rules=rules)
             if r and r[0] == "finger":
                 en.setdefault(("finger",) + r[1][:2], {}).setdefault(r[1][2], i)
             elif r:
@@ -378,7 +344,7 @@ def _map_humanoid(bones, is1, alias):
     for side in ("left", "right"):
         sh = [i for i, b in enumerate(bones) if i not in alias
               and re.search(r"clavicle|shoulder", b["name"] or "", re.I)
-              and (_en_bone(b["name"]) or ("", ""))[1] == side + "Shoulder"]
+              and (_en_bone(b["name"], rules=rules) or ("", ""))[1] == side + "Shoulder"]
         if len(sh) == 2 and side + "UpperArm" not in en:
             par = bones[sh[1]].get("parent")
             a, b = (sh[0], sh[1]) if par == sh[0] else (sh[1], sh[0]) if bones[sh[0]].get("parent") == sh[1] else (None, None)

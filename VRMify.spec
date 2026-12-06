@@ -45,8 +45,8 @@ a = Analysis(
     ['ui/app.py'],
     pathex=['.'],
     binaries=[],
-    # 界面页面和预览组件（three.js / three-vrm 离线副本）；server.py 在 _MEIPASS 下按同样的相对路径找
-    datas=[('ui/web', 'ui/web'), ('ui/viewer', 'ui/viewer')],
+    # 界面页面、预览组件和内置转换规则；打包后在 _MEIPASS 下按同样的相对路径找
+    datas=[('ui/web', 'ui/web'), ('ui/viewer', 'ui/viewer'), ('convert/rules', 'convert/rules')],
     hiddenimports=[
         # 按需延迟 import 的格式转换器与可选解压库
         'convert.fbx2pmx', 'convert.uemodel2pmx', 'convert.psk2pmx', 'convert.xps2pmx',

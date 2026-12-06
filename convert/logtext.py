@@ -262,6 +262,9 @@ TEMPLATES = {
     "表情：补充 tongue（%s）": "Expressions: added tongue ({0})",
     "表情：跳过 %d 个调姿骨骼表情（%s），避免污染身体网格":
         "Expressions: skipped {0} pose-calibration bone morphs ({1}) to avoid polluting body meshes",
+    # ---- 规则引擎
+    "规则：%s 格式有误已跳过（%s）": "Rules: skipped invalid file {0} ({1})",
+    "规则：已应用 %d 个自定义规则（%s）": "Rules: applied {0} custom rule files ({1})",
     # ---- 材质 / 贴图
     "材质透明模式：不透明 %d · 裁剪（MASK）%d · 半透明（BLEND）%d":
         "Material transparency: {0} opaque · {1} cutout (MASK) · {2} semi-transparent (BLEND)",

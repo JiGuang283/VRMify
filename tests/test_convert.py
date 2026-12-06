@@ -1057,8 +1057,9 @@ class ExtraExprTest(Base):
         def mats(*names):
             return {"materials": [{"name": n, "faces": 3} for n in names], "textures": []}
         hl = expressions._highlight_materials
-        self.assertEqual(hl(mats("目光", "ハイライト", "MI_Eye hi", "eye hi1", "MI_Eye1+hi2", "eye+hi")), [0, 1, 2, 3, 4, 5])
-        self.assertEqual(hl(mats("髪高光", "目", "白目", "hip", "Chihiro", "hi")), [])
+        self.assertEqual(hl(mats("目光", "ハイライト", "MI_Eye hi", "eye hi1", "MI_Eye1+hi2", "eye+hi",
+                                 "目hl", "hi", "hi+", "Eyes+")), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+        self.assertEqual(hl(mats("髪高光", "目", "白目", "hip", "Chihiro", "shirt")), [])
 
 
 class SplitMeshTest(Base):

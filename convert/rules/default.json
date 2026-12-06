@@ -1,0 +1,371 @@
+{
+  "version": 1,
+  "name": "内置默认规则",
+  "description": "VRMify 内置基础转换规则（覆盖主流 MMD 与多厂商二游绑定规范）",
+  "when": null,
+  "bones": {
+    "mmd_to_vrm": {
+      "下半身": "hips",
+      "上半身": "spine",
+      "上半身2": "chest",
+      "上半身3": "upperChest",
+      "首": "neck",
+      "頭": "head",
+      "左目": "leftEye",
+      "右目": "rightEye",
+      "左肩": "leftShoulder",
+      "右肩": "rightShoulder",
+      "左腕": "leftUpperArm",
+      "右腕": "rightUpperArm",
+      "左ひじ": "leftLowerArm",
+      "右ひじ": "rightLowerArm",
+      "左肘": "leftLowerArm",
+      "右肘": "rightLowerArm",
+      "左手首": "leftHand",
+      "右手首": "rightHand",
+      "左足": "leftUpperLeg",
+      "右足": "rightUpperLeg",
+      "左ひざ": "leftLowerLeg",
+      "右ひざ": "rightLowerLeg",
+      "左足首": "leftFoot",
+      "右足首": "rightFoot",
+      "左つま先": "leftToes",
+      "右つま先": "rightToes"
+    },
+    "alt_to_vrm": {
+      "hips": "hips",
+      "spine": "spine",
+      "chest": "chest",
+      "upperchest": "upperChest",
+      "neck": "neck",
+      "head": "head",
+      "leye": "leftEye",
+      "reye": "rightEye",
+      "lowerbody": "hips",
+      "upperbody": "spine",
+      "upperbody2": "chest",
+      "lshoulder": "leftShoulder",
+      "rshoulder": "rightShoulder",
+      "larm": "leftUpperArm",
+      "rarm": "rightUpperArm",
+      "lelbow": "leftLowerArm",
+      "relbow": "rightLowerArm",
+      "lwrist": "leftHand",
+      "rwrist": "rightHand",
+      "lleg": "leftUpperLeg",
+      "rleg": "rightUpperLeg",
+      "lknee": "leftLowerLeg",
+      "rknee": "rightLowerLeg",
+      "lankle": "leftFoot",
+      "rankle": "rightFoot",
+      "ltoe": "leftToes",
+      "rtoe": "rightToes"
+    },
+    "en_prefixes": [
+      "character\\d*",
+      "chr",
+      "bip0*1",
+      "jbipc",
+      "jbip",
+      "j",
+      "def",
+      "org",
+      "mch",
+      "armature",
+      "skeleton",
+      "root",
+      "rig",
+      "cc_base",
+      "valvebiped_bip01",
+      "bip01"
+    ],
+    "en_bones": {
+      "hips": "hips",
+      "hip": "hips",
+      "pelvis": "hips",
+      "spine": "spine",
+      "spine0": "spine",
+      "spine1": "chest",
+      "spine01": "chest",
+      "spine2": "upperChest",
+      "spine02": "upperChest",
+      "chest": "chest",
+      "upperchest": "upperChest",
+      "neck": "neck",
+      "neck1": "neck",
+      "head": "head"
+    },
+    "en_limbs": {
+      "eye": "Eye",
+      "shoulder": "Shoulder",
+      "clavicle": "Shoulder",
+      "arm": "UpperArm",
+      "upperarm": "UpperArm",
+      "forearm": "LowerArm",
+      "lowerarm": "LowerArm",
+      "elbow": "LowerArm",
+      "hand": "Hand",
+      "wrist": "Hand",
+      "upleg": "UpperLeg",
+      "upperleg": "UpperLeg",
+      "thigh": "UpperLeg",
+      "hip": "UpperLeg",
+      "leg": "LowerLeg",
+      "lowerleg": "LowerLeg",
+      "calf": "LowerLeg",
+      "shin": "LowerLeg",
+      "knee": "LowerLeg",
+      "foot": "Foot",
+      "ankle": "Foot",
+      "toebase": "Toes",
+      "toe": "Toes",
+      "toes": "Toes",
+      "toe0": "Toes"
+    },
+    "en_fingers": {
+      "thumb": "Thumb",
+      "index": "Index",
+      "middle": "Middle",
+      "ring": "Ring",
+      "pinky": "Little",
+      "little": "Little"
+    }
+  },
+  "expressions": {
+    "preset_1_0": {
+      "まばたき": "blink",
+      "瞬き": "blink",
+      "びっくり": "surprised",
+      "怒り": "angry",
+      "怒る": "angry",
+      "悲しみ": "sad",
+      "困る": "sad",
+      "にこり": "happy",
+      "笑い": "happy",
+      "にやり": "happy",
+      "あ": "aa",
+      "あ２": "aa",
+      "い": "ih",
+      "う": "ou",
+      "え": "ee",
+      "お": "oh"
+    },
+    "preset_0_x": {
+      "まばたき": "blink",
+      "瞬き": "blink",
+      "怒り": "angry",
+      "悲しみ": "sorrow",
+      "困る": "sorrow",
+      "にこり": "joy",
+      "笑い": "joy",
+      "あ": "a",
+      "あ２": "a",
+      "い": "i",
+      "う": "u",
+      "え": "e",
+      "お": "o"
+    },
+    "preset_cn": {
+      "眨眼": "blink",
+      "闭眼": "blink",
+      "啊": "aa",
+      "阿": "aa",
+      "咿": "ih",
+      "伊": "ih",
+      "呜": "ou",
+      "乌": "ou",
+      "诶": "ee",
+      "欸": "ee",
+      "哦": "oh",
+      "喔": "oh",
+      "开心": "happy",
+      "高兴": "happy",
+      "微笑": "happy",
+      "生气": "angry",
+      "愤怒": "angry",
+      "伤心": "sad",
+      "难过": "sad",
+      "悲伤": "sad",
+      "惊讶": "surprised",
+      "吃惊": "surprised",
+      "放松": "relaxed"
+    },
+    "combos": {
+      "happy": {
+        "brow": [
+          ["にこり", 1.0],
+          ["にこり2", 1.0],
+          ["喜び", 1.0],
+          ["上", 0.3],
+          ["@en", 1.0]
+        ],
+        "eye": [
+          ["笑い", 1.0],
+          ["笑い2", 1.0],
+          ["喜び", 1.0],
+          ["なごみ", 1.0],
+          ["@en", 1.0],
+          [["eyeBlinkLeft", "eyeBlinkRight"], 0.8]
+        ],
+        "mouth": [
+          ["にやり", 1.0],
+          ["口角上げ", 1.0],
+          ["にやり２", 1.0],
+          [["左口角上げ", "右口角上げ"], 1.0],
+          ["@en", 1.0],
+          [["mouthSmileLeft", "mouthSmileRight"], 1.0]
+        ]
+      },
+      "angry": {
+        "brow": [
+          ["怒り", 0.5],
+          ["@en", 0.5],
+          [["browDownLeft", "browDownRight"], 0.5]
+        ],
+        "eye": [
+          ["怒り目", 0.3],
+          ["ｷﾘｯ", 0.3],
+          ["じと目", 0.25],
+          ["ジト目", 0.25],
+          ["@en", 0.3],
+          [["eyeSquintLeft", "eyeSquintRight"], 0.3]
+        ],
+        "mouth": [
+          ["口角下げ", 0.4],
+          [["口角下げ左", "口角下げ右"], 0.4],
+          ["ムッ", 0.4],
+          ["∧", 0.3],
+          ["怒った", 0.3],
+          ["@en", 0.4],
+          [["mouthFrownLeft", "mouthFrownRight"], 0.4]
+        ]
+      },
+      "sad": {
+        "brow": [
+          ["困る", 1.0],
+          ["悲しい", 1.0],
+          ["悲しむ", 1.0],
+          ["@en", 1.0],
+          ["browInnerUp", 1.0]
+        ],
+        "eye": [
+          ["悲しむ", 0.6],
+          ["垂れ目", 0.6],
+          ["たれ目", 0.6],
+          ["悲しい目", 0.6],
+          ["@en", 0.6]
+        ],
+        "mouth": [
+          ["心配する", 1.0],
+          ["口角下げ", 0.5],
+          [["口角下げ左", "口角下げ右"], 0.5],
+          ["@en", 1.0],
+          [["mouthFrownLeft", "mouthFrownRight"], 0.7]
+        ]
+      },
+      "relaxed": {
+        "brow": [
+          ["にこり", 0.5],
+          ["喜び", 0.5],
+          ["上", 0.2],
+          ["@en", 0.5]
+        ],
+        "eye": [
+          ["慈愛", 1.0],
+          ["笑い目", 1.0],
+          ["笑い目+", 1.0],
+          ["喜び", 0.7],
+          ["なごみ", 1.0],
+          ["@en", 1.0],
+          ["笑い", 1.0],
+          [["eyeBlinkLeft", "eyeBlinkRight"], 0.4]
+        ],
+        "mouth": [
+          ["にやり", 0.6],
+          ["口角上げ", 0.6],
+          [["左口角上げ", "右口角上げ"], 0.6],
+          ["@en", 0.6],
+          [["mouthSmileLeft", "mouthSmileRight"], 0.6]
+        ]
+      },
+      "surprised": {
+        "brow": [
+          ["上", 0.7],
+          [["左上", "右上"], 0.7],
+          ["@en", 0.7],
+          [["browInnerUp", "browOuterUpLeft", "browOuterUpRight"], 0.7]
+        ],
+        "eye": [
+          ["びっくり", 1.0],
+          ["見開く", 1.0],
+          ["驚かす", 1.0],
+          ["目大", 1.0],
+          ["@en", 1.0],
+          [["eyeWideLeft", "eyeWideRight"], 1.0]
+        ]
+      }
+    },
+    "extras": {
+      "hide_highlight_morph_re": "(ハイライト|ﾊｲﾗｲﾄ|高光|目光|瞳光|eye[ _]?hi\\d*|hi[ _]?light|high[ _]?light)[ _]*(消し?|消失|消去|オフ|ｵﾌ|off|なし|無し|hide|隠し?)",
+      "hide_highlight_mat_re": "目光|瞳光|ハイライト|ﾊｲﾗｲﾄ|高光|high[ _]?light|hi[ _]?light|eye[ _]?hi(?![a-z])|目hl",
+      "hide_highlight_hi_re": "(?:^|[^a-z])(?:hi|hl)\\d*(?:[^a-z]|$)",
+      "hide_highlight_eye_re": "目|瞳|眼|eye",
+      "hide_highlight_not_re": "髪|髮|发|hair",
+      "hide_highlight_exact_mats": ["hi", "hi+", "eyes+"],
+      "tongue": [
+        "舌出し",
+        "舌だし",
+        "ぺろっ",
+        "ぺろり",
+        "べー",
+        "吐舌",
+        "吐舌头",
+        "tongueOut",
+        "tongue_out",
+        "てへぺろ"
+      ]
+    }
+  },
+  "materials": {
+    "prune_dead_alpha0": true,
+    "ignore_global_alpha_morph": true
+  },
+  "physics": {
+    "classify": {
+      "bust": "(?:胸|bust|mune|breast|oppai|boob)",
+      "tail_cape": "(?:tail|尾|しっぽ|shippo|cape|披风|披肩|pf_|マント|mantle|cloak|wing|翼|羽)",
+      "ribbon": "(?:ribbon|ribon|リボン|带|帶|bow|蝴蝶结|结|結|tie|belt|strap|背掛|背挂|飘|piao|怀表|lace|流苏|tassel|铃|bell|衣襟|衣領|衣领|bag|包|瓶|牌)",
+      "skirt": "(?:skirt|裙|スカート|dress|suso|裾|coat|外套|衣摆|下摆)",
+      "sleeve": "(?:sleeve|袖|sode|cuff|(?<![a-z])wd_)"
+    },
+    "policies": {
+      "hair":      { "omega": 0.15, "drag": 0.60, "gravity": 0.00, "seg_min": 0.12, "hit_min": 0.010, "hit_max": 0.05, "min_len": 0.05, "stiff_min": 2.0, "stiff_max": 10.0, "omega_max": null, "collide": true  },
+      "skirt":     { "omega": 2.00, "drag": 0.60, "gravity": 0.10, "seg_min": 0.05, "hit_min": 0.045, "hit_max": 0.05, "min_len": 0.05, "stiff_min": 2.0, "stiff_max": 10.0, "omega_max": null, "collide": true  },
+      "arm":       { "omega": 0.50, "drag": 0.60, "gravity": 0.00, "seg_min": 0.12, "hit_min": 0.010, "hit_max": 0.05, "min_len": 0.12, "stiff_min": 2.0, "stiff_max": 10.0, "omega_max": null, "collide": false },
+      "leg":       { "omega": 0.15, "drag": 0.60, "gravity": 0.00, "seg_min": 0.12, "hit_min": 0.010, "hit_max": 0.05, "min_len": 0.12, "stiff_min": 2.0, "stiff_max": 10.0, "omega_max": null, "collide": true  },
+      "bust":      { "omega": 0.30, "drag": 0.80, "gravity": 0.00, "seg_min": 0.08, "hit_min": 0.010, "hit_max": 0.05, "min_len": 0.04, "stiff_min": 2.0, "stiff_max": 10.0, "omega_max": 1.05, "collide": false },
+      "ribbon":    { "omega": 0.30, "drag": 0.62, "gravity": 0.02, "seg_min": 0.06, "hit_min": 0.010, "hit_max": 0.05, "min_len": 0.05, "stiff_min": 0.6, "stiff_max": 10.0, "omega_max": 1.15, "collide": true  },
+      "tail_cape": { "omega": 0.28, "drag": 0.65, "gravity": 0.00, "seg_min": 0.10, "hit_min": 0.015, "hit_max": 0.05, "min_len": 0.06, "stiff_min": 0.8, "stiff_max": 10.0, "omega_max": 1.15, "collide": true  }
+    },
+    "guards": {
+      "verlet_omega_factor": 0.90,
+      "hit_len_ratio": 0.50,
+      "gravity_rest_budget": 0.015,
+      "bust_max_len": 0.12,
+      "bust_max_bones": 3,
+      "narrow_joint_deg": 12.0,
+      "narrow_joint_drag": 0.80,
+      "long_chain_joints": 10,
+      "long_chain_drag": 0.72,
+      "shrink_leg_col_kinds": ["skirt", "ribbon", "tail_cape"],
+      "prune_unreachable_colliders": true
+    },
+    "autophys": {
+      "swing_re": "hair|kami|髪|ahoge|bang|fringe|pony|twin|braid|skirt|スカート|suso|裾|dress|sode|sleeve|袖|ribbon|ribon|リボン|necktie|cape|cloak|mantle|scarf|マフラー|tassel|frill|フリル|tail|尻尾|shippo|しっぽ|coat|jacket_?(?:l|r|b|f)",
+      "never_re": "mune|bust|breast|chichi|oppai|胸|pai_|^pai|twist|twst|捩|roll|(?:^|_)ik|ik(?:$|_)|helper|ctrl|control|adj|root|dummy|ダミー|先$|tip$|nub$|ndl|offset|target|master|aim|socket|attach|weapon|gun|holster|pocket|pouch|buckle|shell|prop|point",
+      "face_re": "eye|目|jaw|顎|tongue|舌|teeth|tooth|歯|mouth|口|brow|眉|lid|瞼|cheek|頬|nose|鼻|face|顔|lip|唇|chin|smile|crease|corner|nostril|temple|forehead|lash|pupil|iris|dimple|hat|cap|crown|glass|megane|眼鏡|horn|角|acc|ear|耳|head_?end|headtop|top$",
+      "hair_re": "hair|kami|髪|bang|fringe|pony|twin|braid",
+      "skirt_re": "skirt|スカート|suso|裾|dress"
+    }
+  }
+}

@@ -16,7 +16,7 @@ from .humanoid import (REQUIRED_0X, REQUIRED_1_0, _HIPS_Y, _SYNTH, _append_alias
 from .mathutil import _I3, _m3vec
 
 
-def fix_facing(model, log):
+def fix_facing(model, log, rules=None):
     """PMX 约定左手在 +X、脸朝 -Z。从 humanoid 的左右肩 / 胯算出左右方向，不在 X 轴上时
     绕 Y 轴转最近的 90° 倍数（Unreal 的前方是另一根轴，psk / uemodel 转来的模型常常侧着；
     xps / FBX 偶尔背对）。侧着的模型做 T-pose 时会把向前伸的手臂当成下垂的再转 90°。
@@ -26,7 +26,7 @@ def fix_facing(model, log):
     bones = model["bones"]
     if model.get("rigid_bodies"):
         return 0
-    human = _map_humanoid(bones, True, {})
+    human = _map_humanoid(bones, True, {}, rules=rules)
     pairs = [(human[a], human[b]) for a, b in (("leftUpperArm", "rightUpperArm"), ("leftUpperLeg", "rightUpperLeg"),
                                                 ("leftShoulder", "rightShoulder")) if a in human and b in human]
     if not pairs:
@@ -69,7 +69,7 @@ def fix_facing(model, log):
     return deg
 
 
-def prepare_bones(bones, is1, log, weighted=()):
+def prepare_bones(bones, is1, log, weighted=(), rules=None):
     """→ SimpleNamespace(parents, alias, required, human_b, order, remap)。
 
     1) 付与 100% 的骨（足D 等）并入付与親：权重与子骨都转过去
@@ -78,7 +78,7 @@ def prepare_bones(bones, is1, log, weighted=()):
     """
     nb = len(bones)
     parents = _clean_parents(bones)
-    alias = _append_aliases(bones, parents, eps=0.01)
+    alias = _append_aliases(bones, parents, eps=0.01, rules=rules)
     if alias:
         for i, dst in alias.items():
             for c in range(nb):
@@ -94,7 +94,7 @@ def prepare_bones(bones, is1, log, weighted=()):
     # 1.0 规范里 chest / neck 可选，但不少程序、动作数据默认有（比如按躯干关节生成布娃娃），
     # 缺的话和 0.x 一样补占位骨
     required = REQUIRED_0X
-    human_b = _map_humanoid(bones, is1, alias)
+    human_b = _map_humanoid(bones, is1, alias, rules=rules)
     _pick_toes(bones, human_b, alias, set(weighted))
     _fix_humanoid_hierarchy(human_b, parents, bones, set(required), log)
     order, remap = _topo_bones(parents)

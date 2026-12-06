@@ -257,3 +257,28 @@ details.sec > summary:hover { color: var(--text); }
 .mini { background: none; border: 1px solid var(--line); border-radius: 5px; cursor: pointer; padding: 0 5px; font-size: 11px; color: var(--muted); }
 .mini:hover { color: var(--text); background: var(--hover); }
 .tune-foot .btn.primary { padding: 2px 10px; font-weight: 600; }
+.topbar-right { display: flex; align-items: center; gap: 8px; }
+.rules-btn { display: inline-flex; align-items: center; gap: 4px; }
+.rules-btn[hidden] { display: none; }
+.rules-card { width: min(520px, 94vw); max-height: 82vh; }
+.rules-dir-row { display: flex; align-items: center; gap: 6px; }
+.rules-dir-row .path { flex: 1; min-width: 0; font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rules-list { list-style: none; margin: 0; padding: 0; overflow-y: auto; max-height: 44vh; border: 1px solid var(--line); border-radius: 7px; }
+.rule-row { padding: 7px 10px; border-bottom: 1px solid var(--line); display: flex; flex-direction: column; gap: 4px; }
+.rule-row:last-child { border-bottom: none; }
+.rule-row.builtin { flex-direction: row; align-items: center; justify-content: space-between; background: var(--hover); }
+.rule-row.dim-row { opacity: .65; }
+.rule-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.rule-main { display: flex; align-items: center; gap: 8px; min-width: 0; cursor: pointer; }
+.rule-name { display: flex; flex-direction: column; min-width: 0; }
+.rule-name b { font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rule-sub { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rule-tags { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; justify-content: flex-end; flex-shrink: 0; }
+.chip.rule-ok { background: color-mix(in srgb, var(--ok, #22c55e) 16%, transparent); color: var(--ok, #22c55e); }
+.chip.rule-off { background: var(--hover); color: var(--muted); }
+.chip.rule-err-chip { background: color-mix(in srgb, var(--err, #ef4444) 18%, transparent); color: var(--err, #ef4444); }
+.chip.rule-cond { background: var(--accent-soft); color: var(--accent); }
+.rule-desc { font-size: 11px; color: var(--muted); padding-left: 22px; }
+.rule-err { font-size: 11px; color: var(--err, #ef4444); padding-left: 22px; word-break: break-word; }
+.rules-foot { align-items: center; }
+.rules-foot .muted { flex: 1; font-size: 11px; color: var(--muted); }

@@ -111,7 +111,7 @@ DATA_DIR = _data_dir()
 # Unity 资源包解出的深层目录树超过 260 字符时 open / makedirs 才不会报 FileNotFoundError
 import formats.longpath  # noqa: E402,F401
 from formats import archive, vrmio  # noqa: E402
-from convert import logtext, parallel, pipeline, vrm_edit  # noqa: E402
+from convert import logtext, parallel, pipeline, rules as rules_mod, vrm_edit  # noqa: E402
 from convert.vrmconv import textures  # noqa: E402
 from ui.version import __version__  # noqa: E402
 
@@ -123,6 +123,7 @@ APP_OUT = os.path.normpath(os.path.join(DATA_DIR, "vrm"))
 _OLD_DEFAULT_OUTPUT = {"mode": "beside", "folder": "", "subfolder": True}
 EDITS = os.path.join(DATA_DIR, "edits.json")
 EDITS_DIR = os.path.join(DATA_DIR, "edits")
+RULES_DIR = os.path.join(DATA_DIR, "rules")
 LANGS = ("zh_CN", "en")
 
 
@@ -173,9 +174,9 @@ def _opts_sig(opts):
     return hashlib.md5(sig.encode("utf-8")).hexdigest()[:12]
 
 
-def _preview_key(src, opts, member=None):
-    """临时预览 VRM 的缓存键：源文件 + 修改时间 + 转换设置的指纹（容器内单模型再加 member）。"""
-    base = "%s|%s|%s" % (os.path.normcase(src), os.path.getmtime(src), _opts_sig(opts))
+def _preview_key(src, opts, member=None, rules_sig=""):
+    """临时预览 VRM 的缓存键：源文件 + 修改时间 + 转换设置的指纹 + 规则指纹（容器内单模型再加 member）。"""
+    base = "%s|%s|%s|%s" % (os.path.normcase(src), os.path.getmtime(src), _opts_sig(opts), rules_sig or "")
     return base if member is None else "%s|%s" % (base, member)
 
 
@@ -229,11 +230,30 @@ _UI_LIMITS = {"left": (300, 900), "side": (220, 900), "sideWide": (280, 900)}
 
 def _clean_ui(ui):
     out = {}
-    for k, (lo, hi) in _UI_LIMITS.items():
-        v = (ui or {}).get(k) if isinstance(ui, dict) else None
-        if isinstance(v, (int, float)) and not isinstance(v, bool):
-            out[k] = int(min(hi, max(lo, v)))
+    if isinstance(ui, dict):
+        for k, (lo, hi) in _UI_LIMITS.items():
+            v = ui.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                out[k] = int(min(hi, max(lo, v)))
+        if isinstance(ui.get("rules_ui"), bool):
+            out["rules_ui"] = ui["rules_ui"]
     return out
+
+
+def _open_dir(path):
+    """在系统文件管理器中直接打开文件夹本身（区别于 reveal 的选中所在位置）。"""
+    if not path or not os.path.isdir(path):
+        return False
+    try:
+        if os.name == "nt":
+            os.startfile(os.path.normpath(path))
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        else:
+            subprocess.Popen(["xdg-open", path])
+        return True
+    except OSError:
+        return False
 
 
 def _pw_kind(err):
@@ -247,7 +267,7 @@ def _pw_kind(err):
 
 
 class Backend:
-    def __init__(self):
+    def __init__(self, rules_ui=False):
         self.lock = threading.RLock()
         self.cond = threading.Condition(self.lock)
         self.files = {}                 # id → 文件条目（插入顺序即列表顺序）
@@ -262,11 +282,15 @@ class Backend:
         self.stop_flag = False
         self.window = None              # pywebview 窗口（有的话用它的原生对话框）
         self.mode_note = None           # 退到浏览器模式的原因 {zh, en, log}（app.py 设置，页面顶上显示）
+        self.rules_ui_flag = bool(rules_ui)
+        self._rules_entries = []
+        self.rules_sig = ""
         self.last_seen = time.time()
         _sweep_stale_previews()
         self.tmp = tempfile.mkdtemp(prefix="vrmify_preview_")
         self.opts, self.lang, self.ui = self._load_settings()
         self.edits = self._load_edits()
+        self._refresh_rules()
 
     # --------------------------------------------------------- settings --
     def _load_settings(self):
@@ -370,13 +394,81 @@ class Backend:
             e["need_password"] = f["need_password"]
         return e
 
+    # ------------------------------------------------------------ rules --
+    def _rules_disabled(self):
+        r = self.opts.get("rules")
+        dis = r.get("disabled") if isinstance(r, dict) else []
+        return [str(x) for x in dis if isinstance(x, str)] if isinstance(dis, list) else []
+
+    def _refresh_rules(self):
+        entries = rules_mod.scan_dir(RULES_DIR, disabled=self._rules_disabled())
+        self._rules_entries = entries
+        self.rules_sig = rules_mod.compute_sig(entries)
+        return entries
+
+    def _rules_summary(self):
+        entries = self._rules_entries
+        active = sum(1 for it in entries if it.get("enabled") and it.get("ok"))
+        show = bool(entries) or self.rules_ui_flag or bool(self.ui.get("rules_ui"))
+        return {"show": show, "active": active, "sig": self.rules_sig}
+
+    def _rules_payload(self):
+        entries = self._rules_entries
+        active = sum(1 for it in entries if it.get("enabled") and it.get("ok"))
+        return {
+            "dir": RULES_DIR,
+            "has_custom": bool(entries),
+            "show_entry": bool(entries) or self.rules_ui_flag or bool(self.ui.get("rules_ui")),
+            "manual_ui": bool(self.ui.get("rules_ui")),
+            "cli_ui": self.rules_ui_flag,
+            "active": active,
+            "sig": self.rules_sig,
+            "builtin": {"file": "default.json", "version": rules_mod.SUPPORTED_VERSION},
+            "files": [{k: it[k] for k in ("file", "name", "description", "enabled", "ok", "errors", "sections", "conditional")}
+                      for it in entries],
+        }
+
+    def _with_rules_dir(self, opts):
+        """运行转换/预览前动态注入 RULES_DIR（绝不写入 settings.json）。"""
+        dis = list((opts.get("rules") or {}).get("disabled") or [])
+        return dict(opts, rules={"dir": RULES_DIR, "disabled": dis})
+
+    def rules_info(self):
+        with self.lock:
+            self._refresh_rules()
+            return self._rules_payload()
+
+    def rules_select(self, disabled):
+        clean = sorted({str(x) for x in (disabled or []) if isinstance(x, str) and x})
+        with self.lock:
+            self.opts.setdefault("rules", {})["disabled"] = clean
+            self._save_settings()
+            self._refresh_rules()
+            return self._rules_payload()
+
+    def rules_reload(self):
+        with self.lock:
+            self._refresh_rules()
+            return self._rules_payload()
+
+    def rules_open(self):
+        rules_mod.ensure_rules_dir(RULES_DIR)
+        opened = _open_dir(RULES_DIR)
+        with self.lock:
+            self._refresh_rules()
+            res = self._rules_payload()
+            res["opened"] = opened
+            return res
+
     def state(self):
         with self.lock:
+            self._refresh_rules()
             return {"files": [self._entry(f) for f in self.files.values()], "opts": self.opts,
                     "lang": self.lang, "busy": self.busy, "ui": self.ui,
                     "seq": self.events[-1][0] if self.events else 0,
                     "native": self.window is not None, "version": __version__,
                     "features": {"pillow": textures.available(), "auto_jobs": parallel.auto_jobs()},
+                    "rules": self._rules_summary(),
                     "app_out": APP_OUT, "mode_note": self.mode_note}
 
     def add_paths(self, paths):
@@ -515,6 +607,7 @@ class Backend:
             self.busy, self.stop_flag = True, False
             opts = json.loads(json.dumps(self.opts))
             opts["output"]["app_folder"] = APP_OUT
+            opts = self._with_rules_dir(opts)
         threading.Thread(target=self._run, args=(todo, opts), daemon=True).start()
         return True
 
@@ -861,8 +954,9 @@ class Backend:
     def _start_vrm_preview(self, fid, f, src, opts, member_info=None, keep_limit=None):
         """查临时 VRM 缓存，命中直接返回结果 dict，未命中起后台转换并返回 {"pending": True}。需在 self.lock 内调用。"""
         member_rel = member_info["rel"] if member_info else None
+        run_opts = self._with_rules_dir(opts)
         try:
-            key = _preview_key(src, opts, member=member_rel)
+            key = _preview_key(src, opts, member=member_rel, rules_sig=self.rules_sig)
         except OSError:
             return {"error": "file not found"}
         f["preview_want"] = key
@@ -879,13 +973,13 @@ class Backend:
         out_dir = os.path.join(self.tmp, fid, hashlib.md5(key.encode("utf-8")).hexdigest()[:10])
         threading.Thread(
             target=self._run_vrm_preview,
-            args=(fid, key, opts, out_dir, member_info, src, keep_limit),
+            args=(fid, key, run_opts, out_dir, member_info, src, keep_limit),
             daemon=True,
         ).start()
         return {"pending": True}
 
-    def _resolve_container_member(self, fid, f, ext, member, opts):
-        """容器已解压时解析要预览的成员（正式输出 VRM 优先，否则转单个成员的临时 VRM）。需在 self.lock 内调用。"""
+    def _resolve_container_member(self, fid, f, ext, member, opts, force_temp=False):
+        """容器已解压时解析要预览的成员（正式输出 VRM 优先，force_temp 时强制按当前设置生成临时 VRM）。需在 self.lock 内调用。"""
         members = ext["members"]
         want = member or f.get("active_member")
         m = self._find_member(members, want)
@@ -896,18 +990,19 @@ class Backend:
         if m is None:
             return {"error": "file not found"}
         f["active_member"] = m["rel"]
-        out_vrm = next((o for o in f["outputs"] if o.get("url") and vrm_edit.model_key(o["path"]) == m["name"]), None)
-        if out_vrm:
-            f["preview_want"] = ("output", out_vrm["path"])
-            return _pv_res(out_vrm["url"], out_vrm["name"], "output", member=m["rel"], model=m["name"])
+        if not force_temp:
+            out_vrm = next((o for o in f["outputs"] if o.get("url") and vrm_edit.model_key(o["path"]) == m["name"]), None)
+            if out_vrm:
+                f["preview_want"] = ("output", out_vrm["path"])
+                return _pv_res(out_vrm["url"], out_vrm["name"], "output", member=m["rel"], model=m["name"])
         keep = max(_PREVIEW_KEEP, min(8, len(members)))
         return self._start_vrm_preview(fid, f, f["path"], opts, member_info=m, keep_limit=keep)
 
-    def preview(self, fid, output=None, member=None):
+    def preview(self, fid, output=None, member=None, force_temp=False):
         """→ {"url", "name", "source", "model", …} 立即可看；或 {"pending": True}（后台完成后发 preview 事件）。
 
-        所有格式统一走 VRM 预览：有正式输出 VRM 时直接加载；否则快速转一份临时 VRM 并按设置缓存；
-        压缩包 / unitypackage 仅转换选中的单个成员（member）。
+        所有格式统一走 VRM 预览：有正式输出 VRM 时直接加载（force_temp=True 时绕过旧输出以预览新设置/规则）；
+        否则快速转一份临时 VRM 并按设置缓存；压缩包 / unitypackage 仅转换选中的单个成员（member）。
         """
         with self.lock:
             f = self.files.get(fid)
@@ -930,7 +1025,7 @@ class Backend:
                 mem_rel = matched["rel"] if matched else None
                 if matched:
                     f["active_member"] = mem_rel
-                if o.get("url"):
+                if o.get("url") and not force_temp:
                     f["preview_want"] = ("output", o["path"])
                     return _pv_res(o["url"], o["name"], "output", member=mem_rel, model=m_key)
                 if not os.path.isfile(o["path"]):
@@ -941,8 +1036,8 @@ class Backend:
             if f["kind"] in pipeline.CONTAINERS:
                 ext = self._valid_extract(f)
                 if ext:
-                    return self._resolve_container_member(fid, f, ext, member, opts)
-                vrms = [o for o in outs if o.get("url")]
+                    return self._resolve_container_member(fid, f, ext, member, opts, force_temp=force_temp)
+                vrms = [o for o in outs if o.get("url")] if not force_temp else []
                 if vrms:
                     want = member or f.get("active_member")
                     matched_m = self._find_member(f.get("members") or [], want) if want else None
@@ -962,7 +1057,9 @@ class Backend:
                         return _pv_res(pick["url"], pick["name"], "output",
                                        member=mm["rel"] if mm else None, model=mk)
                 # 尚未解压缓存：后台解压后再对单个成员生成临时 VRM
-                want_token = ("extract", fid, member or f.get("active_member"), _opts_sig(opts))
+                rsig = self.rules_sig
+                run_opts = self._with_rules_dir(opts)
+                want_token = ("extract", fid, member or f.get("active_member"), _opts_sig(opts), rsig, bool(force_temp))
                 f["preview_want"] = want_token
                 if want_token in self.preview_jobs:
                     return {"pending": True}
@@ -987,15 +1084,16 @@ class Backend:
                             if m is None:
                                 m = _default_member(members)
                             ff["active_member"] = m["rel"]
-                            out_vrm = next((o for o in ff["outputs"] if o.get("url")
-                                            and vrm_edit.model_key(o["path"]) == m["name"]), None)
+                            out_vrm = (None if force_temp else next(
+                                (o for o in ff["outputs"] if o.get("url")
+                                 and vrm_edit.model_key(o["path"]) == m["name"]), None))
                             if out_vrm:
                                 ff["preview_want"] = ("output", out_vrm["path"])
                                 res_ev = _pv_res(out_vrm["url"], out_vrm["name"], "output",
                                                  member=m["rel"], model=m["name"])
                             else:
                                 res_ev = None
-                                key = _preview_key(ff["path"], opts, member=m["rel"])
+                                key = _preview_key(ff["path"], opts, member=m["rel"], rules_sig=rsig)
                                 ff["preview_want"] = key
                                 cache = ff.setdefault("previews", {})
                                 if key in cache and os.path.isfile(cache[key][1]):
@@ -1015,7 +1113,7 @@ class Backend:
                         elif keep_key is not None:
                             with self.lock:
                                 self.preview_jobs.discard(want_token)
-                            self._run_vrm_preview(fid, keep_key, opts, out_dir,
+                            self._run_vrm_preview(fid, keep_key, run_opts, out_dir,
                                                   member_info=m, keep_limit=keep_limit)
                             return
                     except Exception as e:  # noqa: BLE001
@@ -1031,7 +1129,7 @@ class Backend:
                 return {"pending": True}
 
             # 3) 单文件格式（PMX / FBX / uemodel / psk / xps）
-            vrms = [o for o in outs if o.get("url")]
+            vrms = [o for o in outs if o.get("url")] if not force_temp else []
             if vrms:
                 f["preview_want"] = ("output", vrms[-1]["path"])
                 return _pv_res(vrms[-1]["url"], vrms[-1]["name"], "output",
@@ -1324,6 +1422,8 @@ class Handler(SimpleHTTPRequestHandler):
         u = urllib.parse.urlsplit(self.path)
         if u.path == "/api/state":
             return self._json(b.state())
+        if u.path == "/api/rules":
+            return self._json(b.rules_info())
         if u.path == "/api/events":
             after = int(urllib.parse.parse_qs(u.query).get("after", ["0"])[0] or 0)
             return self._json({"events": b.wait_events(after)})
@@ -1383,7 +1483,14 @@ class Handler(SimpleHTTPRequestHandler):
             b.stop()
             return self._json({})
         if route == "/api/preview":
-            return self._json(b.preview(body.get("id"), body.get("output"), body.get("member")))
+            return self._json(b.preview(body.get("id"), body.get("output"), body.get("member"),
+                                        force_temp=bool(body.get("force_temp"))))
+        if route == "/api/rules/select":
+            return self._json(b.rules_select(body.get("disabled")))
+        if route == "/api/rules/reload":
+            return self._json(b.rules_reload())
+        if route == "/api/rules/open":
+            return self._json(b.rules_open())
         if route == "/api/archive/members":
             return self._json(b.archive_members(body.get("id")))
         if route == "/api/archive/password":
@@ -1401,9 +1508,9 @@ class Handler(SimpleHTTPRequestHandler):
         return self._json({"error": "unknown"}, 404)
 
 
-def serve(port=0):
+def serve(port=0, rules_ui=False):
     """启动后端和 HTTP 服务（后台线程），返回 (backend, server, url)。"""
-    backend = Backend()
+    backend = Backend(rules_ui=rules_ui)
     handler = type("BoundHandler", (Handler,), {"backend": backend})
     srv = ThreadingHTTPServer(("127.0.0.1", port), handler)
     srv.daemon_threads = True

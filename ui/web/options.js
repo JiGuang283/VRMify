@@ -88,6 +88,7 @@ export function previewOptsSig() {
   const o = {};
   for (const k of Object.keys(S.opts || {}).sort()) if (!PREVIEW_IGNORE.has(k)) o[k] = normVal(S.opts[k]);
   if (o.vrm && 'tex_max' in o.vrm) o.vrm.tex_max = +o.vrm.tex_max || 0;
+  o._rulesSig = (S.rules && S.rules.sig) || '';
   return JSON.stringify(o);
 }
 

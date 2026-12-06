@@ -433,7 +433,11 @@ class MaterialBuilder:
 
     def __init__(self, model, base_dir, gb, is1, flat, outline=False, force_double_sided=False,
                  tex_opt=None, known_alpha=None, tex_files=None, opaque_tex=None, scale=None,
-                 ignore_global_alpha_morph=True, prune_dead_alpha0=True):
+                 ignore_global_alpha_morph=None, prune_dead_alpha0=None, rules=None):
+        if ignore_global_alpha_morph is None:
+            ignore_global_alpha_morph = rules.ignore_global_alpha_morph if rules is not None else True
+        if prune_dead_alpha0 is None:
+            prune_dead_alpha0 = rules.prune_dead_alpha0 if rules is not None else True
         self.model = model
         self.scale = scale
         self.tex_opt = tex_opt           # textures.Optimizer：嵌入前缩小 / 转 JPEG（None = 原样）

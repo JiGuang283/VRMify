@@ -3,39 +3,23 @@
 import re
 import unicodedata
 
+from convert import rules as _rules
 from formats import vrmio
 
 from . import morphbake
 from .materials import _lin_rgb, _mmd_color, _morph_material, m_alpha
 from .mathutil import _m3vec
 
+# 默认表情词典单一来源：convert/rules/default.json（支持通过 RuleSet 增量覆盖）
+_DEF_RULES = _rules.default_ruleset()
+
 # MMD 标准表情名 → VRM 预设
 # 单眼眨眼（ウィンク…）不在表里：名字靠不住，按顶点在哪一边决定（wink_presets）
-EXPR_1_0 = {
-    "まばたき": "blink", "瞬き": "blink",
-    "びっくり": "surprised", "怒り": "angry", "怒る": "angry",
-    "悲しみ": "sad", "困る": "sad",
-    "にこり": "happy", "笑い": "happy", "にやり": "happy",
-    "あ": "aa", "あ２": "aa", "い": "ih", "う": "ou", "え": "ee", "お": "oh",
-}
-# 「真面目」是严肃的眉毛，不是 relaxed（放松、愉快）；relaxed 交给下面的组合。
-# 注意：MMD 标准表情里的「上」「下」是**眉毛**表情（眉パネル），不是视线，
-# 所以不映射到 lookUp / lookDown（以前映射了，VRM 里一看上方眉毛就跳起来）。
-# MMD 没有标准的视线表情，视线交给 lookAt（type=bone）。
-# VRM 0.x 的 presetName 规范里是小写枚举（three-vrm 也只认小写，"Joy" 会被当成自定义表情）
-EXPR_0X = {
-    "まばたき": "blink", "瞬き": "blink",
-    "怒り": "angry", "悲しみ": "sorrow", "困る": "sorrow",
-    "にこり": "joy", "笑い": "joy",
-    "あ": "a", "あ２": "a", "い": "i", "う": "u", "え": "e", "お": "o",
-}
-
+EXPR_1_0 = dict(_DEF_RULES.preset_1_0)
+EXPR_0X = dict(_DEF_RULES.preset_0_x)
 
 # 中文表情名（整张脸，单独对应一个预设；比日文名、英文名优先级低）。左右单眼的「左眨眼」等走 _WINK
-EXPR_CN = {"眨眼": "blink", "闭眼": "blink", "啊": "aa", "阿": "aa", "咿": "ih", "伊": "ih", "呜": "ou", "乌": "ou",
-           "诶": "ee", "欸": "ee", "哦": "oh", "喔": "oh", "开心": "happy", "高兴": "happy", "微笑": "happy",
-           "生气": "angry", "愤怒": "angry", "伤心": "sad", "难过": "sad", "悲伤": "sad",
-           "惊讶": "surprised", "吃惊": "surprised", "放松": "relaxed"}
+EXPR_CN = dict(_DEF_RULES.preset_cn)
 
 # 英文表情名（FBX 等转来的模型）→ VRM 1.0 预设。只在日文名没占用这个预设时才用。
 #   VRChat：vrc.v_aa / vrc.blink_left    VRoid：Fcl_MTH_A / Fcl_EYE_Close_L / Fcl_ALL_Joy
@@ -61,32 +45,7 @@ _TO_0X = {"happy": "joy", "aa": "a", "ih": "i", "ou": "u", "ee": "e", "oh": "o",
 # 每个部位按 MMD 名 → 英文部位名 → ARKit 的顺序找，取第一个模型里有的。
 EN = "@en"
 _L_R = lambda a: (a + "Left", a + "Right")        # noqa: E731  ARKit 的左右一对
-COMBO = {
-    "happy": [(1, [("にこり", 1.0), ("にこり2", 1.0), ("喜び", 1.0), ("上", 0.3), (EN, 1.0)]),
-              (2, [("笑い", 1.0), ("笑い2", 1.0), ("喜び", 1.0), ("なごみ", 1.0), (EN, 1.0),
-                   (_L_R("eyeBlink"), 0.8)]),
-              (3, [("にやり", 1.0), ("口角上げ", 1.0), ("にやり２", 1.0), (EN, 1.0), (_L_R("mouthSmile"), 1.0)])],
-    # 生气比 MMD 原表情含蓄（和 VRoid 的 Angry 差不多）：VRM 预设通常和眨眼、口型、别的预设叠着用
-    # （游戏常拿 angry 当「痛苦、用力」，再叠 ih / oh / 闭眼）。满值的「怒り」皱眉太重、「ｷﾘｯ」是瞪眼、
-    # 「∧」拱起的嘴叠上张嘴就成了龇牙，所以都降权重，嘴优先用嘴角下撇
-    "angry": [(1, [("怒り", 0.5), (EN, 0.5), (_L_R("browDown"), 0.5)]),
-              (2, [("怒り目", 0.3), ("ｷﾘｯ", 0.3), ("じと目", 0.25), ("ジト目", 0.25), (EN, 0.3),
-                   (_L_R("eyeSquint"), 0.3)]),
-              (3, [("口角下げ", 0.4), ("ムッ", 0.4), ("∧", 0.3), ("怒った", 0.3), (EN, 0.4),
-                   (_L_R("mouthFrown"), 0.4)])],
-    # 难过不用「じと目」「∧」：半眯眼 + 撇嘴就是生气的样子（游戏里 sad 和 angry 分不出来）。
-    # 星铁系模型没有难过的眼形，只用眉毛 +「心配する」（担心的波浪嘴）
-    "sad": [(1, [("困る", 1.0), ("悲しい", 1.0), ("悲しむ", 1.0), (EN, 1.0), ("browInnerUp", 1.0)]),
-            (2, [("悲しむ", 0.6), ("垂れ目", 0.6), (EN, 0.6)]),
-            (3, [("心配する", 1.0), ("口角下げ", 0.5), (EN, 1.0), (_L_R("mouthFrown"), 0.7)])],
-    "relaxed": [(1, [("にこり", 0.5), ("喜び", 0.5), ("上", 0.2), (EN, 0.5)]),
-                (2, [("慈愛", 1.0), ("笑い目", 1.0), ("喜び", 0.7), ("なごみ", 1.0), (EN, 1.0),
-                     (_L_R("eyeBlink"), 0.4)]),
-                (3, [("にやり", 0.6), ("口角上げ", 0.6), (EN, 0.6), (_L_R("mouthSmile"), 0.6)])],
-    # 惊讶只睁眼、抬眉，不张嘴：常和口型（aa / oh）、生气叠用，再带张嘴会撑得过大
-    "surprised": [(1, [("上", 0.7), (EN, 0.7), (("browInnerUp",) + _L_R("browOuterUp"), 0.7)]),
-                  (2, [("びっくり", 1.0), ("見開く", 1.0), ("驚かす", 1.0), (EN, 1.0), (_L_R("eyeWide"), 1.0)])],
-}
+COMBO = _DEF_RULES.combos
 # 名字对应不上单个表情时的退路（1.0 名）：ARKit 的眨眼、口型（粗略：张嘴 / 嘟嘴 / 噘圆 / 咧嘴）。
 # ARKit 的笑眼用 eyeBlink 半闭（eyeSquint 只抬下眼睑，很多模型几乎看不出来）。
 # 第一项必须有，后面的有就加上
@@ -230,7 +189,7 @@ def _covers_any(deltas, a, b):
     return _covers(da, db) or _covers(db, da)
 
 
-def combo_recipes(deltas, panel, lookup=None):
+def combo_recipes(deltas, panel, lookup=None, rules=None):
     """→ {预设（1.0 名）: [(表情名, 权重, 部位 1 眉 / 2 目 / 3 口)]}（ARKit 左右一对时同一部位有两项）。
 
     deltas：表情名 → 顶点偏移（只算有顶点偏移的表情）；panel：表情名 → PMX 面板。
@@ -238,9 +197,10 @@ def combo_recipes(deltas, panel, lookup=None):
     （眉 / 目 / 口）时不算（比如眼睛面板的「喜び」不当眉毛）；「其他」面板不限制（有的模型眉毛放在那里）。
     和已选的部位动同一批顶点（_covers）的候选跳过、换下一个。至少两个部位找到才组合。
     """
+    combo_table = rules.combos if rules is not None else COMBO
     lookup = lookup or Lookup(deltas)
     out = {}
-    for p, parts in COMBO.items():
+    for p, parts in combo_table.items():
         got = []                              # [(名字元组, 权重, 部位)]
         for pn, cands in parts:
             for c, w in cands:
@@ -306,16 +266,14 @@ def _wink_sides(flat, vertices):
 
 
 # ---- 补充的自定义表情（add_extras）：名字统一，程序按名字就能找到
-# 关掉眼睛高光的表情（模型自带时用它；几组高光各有一个时合起来）
-_HL_OFF = re.compile(r"(ハイライト|ﾊｲﾗｲﾄ|高光|目光|瞳光|eye[ _]?hi\d*|hi[ _]?light|high[ _]?light)"
-                     r"[ _]*(消し?|消失|消去|オフ|ｵﾌ|off|なし|無し|hide|隠し?)", re.I)
-# 眼睛高光材质（模型没有上面的表情时，生成一个把它们收起来的表情）
-_HL_MAT = re.compile(r"目光|瞳光|ハイライト|ﾊｲﾗｲﾄ|高光|high[ _]?light|hi[ _]?light|eye[ _]?hi(?![a-z])", re.I)
-_HL_HI = re.compile(r"(?:^|[^a-z])hi\d*(?:[^a-z]|$)", re.I)       # 「hi」「hi2」「+hi」这样单独的词
-_HL_EYE = re.compile(r"目|瞳|眼|eye", re.I)
-_HL_NOT = re.compile(r"髪|髮|发|hair", re.I)                         # 头发高光不算
-# 吐舌：按顺序取模型里第一个有的（てへぺろ 还带着眨一只眼，放最后）
-TONGUE = ["舌出し", "舌だし", "ぺろっ", "ぺろり", "べー", "吐舌", "吐舌头", "tongueOut", "tongue_out", "てへぺろ"]
+# 关掉眼睛高光的表情 / 高光材质 / 吐舌词典（与 default.json 同步）
+_HL_OFF = _DEF_RULES.hl_off_re
+_HL_MAT = _DEF_RULES.hl_mat_re
+_HL_HI = _DEF_RULES.hl_hi_re
+_HL_EYE = _DEF_RULES.hl_eye_re
+_HL_NOT = _DEF_RULES.hl_not_re
+_HL_EXACT = _DEF_RULES.hl_exact_mats
+TONGUE = list(_DEF_RULES.tongue)
 
 
 def _dead_alpha0_raw(model):
@@ -338,9 +296,17 @@ def _dead_alpha0_raw(model):
     return dead if len(dead) < len(with_faces) else set()
 
 
-def _highlight_materials(model, prune_dead_alpha0=True):
-    """眼睛高光材质的序号：名字像高光（目光、ハイライト、eye hi …），或名字里有单独的 hi、
-    又像眼睛（eye hi1、MI_Eye+hi）；头发高光和死 alpha=0 隐藏材质除外。"""
+def _highlight_materials(model, prune_dead_alpha0=None, rules=None):
+    """眼睛高光材质的序号：名字像高光（目光、ハイライト、eye hi、目hl …），或名字精确命中
+    hide_highlight_exact_mats（如 hi / hi+ / Eyes+），或名字里有单独的 hi/hl 且像眼睛；
+    头发高光和死 alpha=0 隐藏材质除外。"""
+    hl_mat = rules.hl_mat_re if rules is not None else _HL_MAT
+    hl_hi = rules.hl_hi_re if rules is not None else _HL_HI
+    hl_eye = rules.hl_eye_re if rules is not None else _HL_EYE
+    hl_not = rules.hl_not_re if rules is not None else _HL_NOT
+    hl_exact = rules.hl_exact_mats if rules is not None else _HL_EXACT
+    if prune_dead_alpha0 is None:
+        prune_dead_alpha0 = rules.prune_dead_alpha0 if rules is not None else True
     tex = model.get("textures") or []
     dead = _dead_alpha0_raw(model) if prune_dead_alpha0 else set()
     out = []
@@ -348,10 +314,11 @@ def _highlight_materials(model, prune_dead_alpha0=True):
         name = mat.get("name") or ""
         t = mat.get("tex", -1)
         tname = tex[t].replace("\\", "/").rsplit("/", 1)[-1] if 0 <= t < len(tex) else ""
-        if _HL_NOT.search(name) or mat["faces"] < 3 or mi in dead:
+        if hl_not.search(name) or mat["faces"] < 3 or mi in dead:
             continue
-        if _HL_MAT.search(name) or (_HL_HI.search(name) and _HL_EYE.search(name)) or \
-                (_HL_EYE.search(name) and _HL_MAT.search(tname)):
+        if name.strip().lower() in hl_exact or hl_mat.search(name) or \
+                (hl_hi.search(name) and hl_eye.search(name)) or \
+                (hl_eye.search(name) and hl_mat.search(tname)):
             out.append(mi)
     return out
 
@@ -397,7 +364,7 @@ def _collapse_morph(model, mats):
     return offsets
 
 
-def add_extras(model, log, prune_dead_alpha0=True):
+def add_extras(model, log, prune_dead_alpha0=None, rules=None):
     """补充两个自定义表情，加在 model["morphs"] 末尾（之后和别的表情一样转换）：
 
     hideHighlight  关掉眼睛高光：模型有对应的表情（「ハイライト消し」「eye hi off」…）就用它（几个合成一组）；
@@ -405,6 +372,8 @@ def add_extras(model, log, prune_dead_alpha0=True):
     tongue         吐舌：模型里「舌出し」「ぺろっ」等表情的一组副本
     模型已经有同名表情时不补。返回补上的名字。
     """
+    hl_off = rules.hl_off_re if rules is not None else _HL_OFF
+    tongue_list = rules.tongue if rules is not None else TONGUE
     morphs = model["morphs"]
     names = {mo["name"] for mo in morphs}
     added = []
@@ -416,7 +385,7 @@ def add_extras(model, log, prune_dead_alpha0=True):
     if "hideHighlight" not in names:
         offs, seen_hl = [], set()
         for i, mo in enumerate(morphs):
-            if not _HL_OFF.search(mo["name"] or "") or not mo.get("offsets"):
+            if not hl_off.search(mo["name"] or "") or not mo.get("offsets"):
                 continue
             # 同名且效果完全一致的重复关高光表情去重；不同名或不同偏移的仍一并保留
             sig = (_key(mo["name"]), mo["kind"], repr(mo["offsets"]))
@@ -428,7 +397,7 @@ def add_extras(model, log, prune_dead_alpha0=True):
             group("hideHighlight", offs)
             log("表情：补充 hideHighlight（%s）" % " + ".join(morphs[i]["name"] for i in offs))
         else:
-            mats = _highlight_materials(model, prune_dead_alpha0=prune_dead_alpha0)
+            mats = _highlight_materials(model, prune_dead_alpha0=prune_dead_alpha0, rules=rules)
             offsets = _collapse_morph(model, mats) if mats else []
             if offsets:
                 morphs.append({"name": "hideHighlight", "name_en": "hideHighlight", "panel": 4, "kind": 1,
@@ -442,7 +411,7 @@ def add_extras(model, log, prune_dead_alpha0=True):
         low = {}
         for i, mo in enumerate(morphs):
             low.setdefault((mo["name"] or "").strip().lower(), i)
-        src = next((low[n.lower()] for n in TONGUE if n.lower() in low), None)
+        src = next((low[n.lower()] for n in tongue_list if n.lower() in low), None)
         if src is not None:
             group("tongue", [src])
             log("表情：补充 tongue（%s）" % morphs[src]["name"])
@@ -461,18 +430,20 @@ def wink_presets(flat, vertices, is1):
     return out
 
 
-def _table_preset(name, is1, keys=()):
+def _table_preset(name, is1, keys=(), table_key=None, cn_key=None):
     """MMD 日文名、中文名 → 预设（按 _key 比较，ｷﾘｯ / キリッ、あ２ / あ2 都认）。
     keys：模型里所有表情名的 _key；给了的话也认变体后缀（啊2、まばたきA），前提是模型里没有不带后缀的那个。"""
+    tmap = table_key if table_key is not None else _TABLE_KEY[is1]
+    cmap = cn_key if cn_key is not None else _CN_KEY
     k = _key(name)
-    if k not in _TABLE_KEY[is1] and k not in _CN_KEY:
+    if k not in tmap and k not in cmap:
         m = re.fullmatch(r"(.+?)[ab123]", k)
         if m and m.group(1) not in keys:
             k = m.group(1)
-    p = _TABLE_KEY[is1].get(k)
+    p = tmap.get(k)
     if p:
         return p
-    p = _CN_KEY.get(k)
+    p = cmap.get(k)
     if p and not is1:
         p = _TO_0X.get(p, p)
         p = p if p in PRESETS_0 else None
@@ -634,7 +605,7 @@ def report(expr_preset, blend_groups, is1, log, sources0=None):
 
 
 def build_expressions(flat, prims, mats, mat_gidx, gb, xf, vmat, is1, sparse_morphs, log,
-                      combo=True, hidden=(), flat_panels=None):
+                      combo=True, hidden=(), flat_panels=None, rules=None):
     """表情 → 各 primitive 的 morph target + VRM 表情。
 
     flat：_flatten_morphs 的结果；prims：mesh.build_primitives 的结果（往 pr["tmap"] 里写 morph target）；
@@ -647,6 +618,9 @@ def build_expressions(flat, prims, mats, mat_gidx, gb, xf, vmat, is1, sparse_mor
     绑定里的 index 先是全局的 morph target 序号、node / mesh 先写 0，分好网格后由
     mesh.remap_binds 改成各网格里的序号和网格节点。
     """
+    table_key = ({_key(n): p for n, p in (rules.preset_1_0 if is1 else rules.preset_0_x).items()}
+                 if rules is not None else _TABLE_KEY[is1])
+    cn_key = {_key(n): p for n, p in rules.preset_cn.items()} if rules is not None else _CN_KEY
     materials = mats.model["materials"]
     target_names = []
     target_set = set()
@@ -658,7 +632,7 @@ def build_expressions(flat, prims, mats, mat_gidx, gb, xf, vmat, is1, sparse_mor
     winks = wink_presets(flat, mats.model["vertices"], is1)
     # 日文名 / 中文名占用的预设，英文名不抢
     keys = {_key(n) for n, *_ in flat}
-    jp_presets = {_table_preset(n, is1, keys) for n, *_ in flat} - {None} | set(winks.values())
+    jp_presets = {_table_preset(n, is1, keys, table_key, cn_key) for n, *_ in flat} - {None} | set(winks.values())
     used_0x = set()
     mat_verts = None
     n_uv_expr = n_uv_bad = 0
@@ -686,7 +660,7 @@ def build_expressions(flat, prims, mats, mat_gidx, gb, xf, vmat, is1, sparse_mor
                                 else fallback_panel.get(mname))
                 raw_of[tk] = mname
     lookup = Lookup(delta_of, deltas=delta_of, panel=panel_of, key_of=lambda n: _key(raw_of[n]))
-    recipes = combo_recipes(delta_of, panel_of, lookup) if combo else {}
+    recipes = combo_recipes(delta_of, panel_of, lookup, rules=rules) if combo else {}
 
     def add_target(name, deltas):
         """一个 morph target → 序号。只写进它动得到的 primitive（pr["tmap"][序号] = accessor），
@@ -770,7 +744,7 @@ def build_expressions(flat, prims, mats, mat_gidx, gb, xf, vmat, is1, sparse_mor
 
         preset = None
         if best_by_name[mname][2] == i:
-            preset = winks.get(mname) or _table_preset(mname, is1, keys)
+            preset = winks.get(mname) or _table_preset(mname, is1, keys, table_key, cn_key)
             if not preset and not _WINK.search(mname):
                 preset = _preset_en(mname, is1)
                 if preset in jp_presets:

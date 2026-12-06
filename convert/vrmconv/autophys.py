@@ -12,20 +12,14 @@
 import math
 import re
 
-_SWING = re.compile(
-    r"hair|kami|髪|ahoge|bang|fringe|pony|twin|braid|"
-    r"skirt|スカート|suso|裾|dress|"
-    r"sode|sleeve|袖|"
-    r"ribbon|ribon|リボン|necktie|cape|cloak|mantle|scarf|マフラー|tassel|frill|フリル|"
-    r"tail|尻尾|shippo|しっぽ|coat|jacket_?(?:l|r|b|f)", re.I)
-_NEVER = re.compile(
-    r"mune|bust|breast|chichi|oppai|胸|pai_|^pai|twist|twst|捩|roll|(?:^|_)ik|ik(?:$|_)|helper|ctrl|"
-    r"control|adj|root|dummy|ダミー|先$|tip$|nub$|ndl|offset|target|master|aim|socket|attach|"
-    r"weapon|gun|holster|pocket|pouch|buckle|shell|prop|point", re.I)
-_FACE = re.compile(
-    r"eye|目|jaw|顎|tongue|舌|teeth|tooth|歯|mouth|口|brow|眉|lid|瞼|cheek|頬|nose|鼻|face|顔|"
-    r"lip|唇|chin|smile|crease|corner|nostril|temple|forehead|lash|pupil|iris|dimple|"
-    r"hat|cap|crown|glass|megane|眼鏡|horn|角|acc|ear|耳|head_?end|headtop|top$", re.I)
+from convert import rules as _rules
+
+_DEF_RULES = _rules.default_ruleset()
+_SWING = _DEF_RULES.auto_swing_re
+_NEVER = _DEF_RULES.auto_never_re
+_FACE = _DEF_RULES.auto_face_re
+_HAIR = _DEF_RULES.auto_hair_re
+_SKIRT = _DEF_RULES.auto_skirt_re
 
 _ARM_SEG = (("leftUpperArm", "leftLowerArm"), ("leftLowerArm", "leftHand"),
             ("rightUpperArm", "rightLowerArm"), ("rightLowerArm", "rightHand"))
@@ -89,8 +83,13 @@ def needed(model):
     return not any(rb.get("mode") in (1, 2) for rb in model.get("rigid_bodies") or [])
 
 
-def synthesize(model, parents, alias, human_b, log=None):
+def synthesize(model, parents, alias, human_b, log=None, rules=None):
     """往 model["rigid_bodies"] 里追加自动生成的刚体。返回 (摆动骨数, 碰撞体数)。"""
+    swing_re = rules.auto_swing_re if rules is not None else _SWING
+    never_re = rules.auto_never_re if rules is not None else _NEVER
+    face_re = rules.auto_face_re if rules is not None else _FACE
+    hair_re = rules.auto_hair_re if rules is not None else _HAIR
+    skirt_re = rules.auto_skirt_re if rules is not None else _SKIRT
     bones = model["bones"]
     nb = len(bones)
     human = set(human_b.values())
@@ -118,22 +117,22 @@ def synthesize(model, parents, alias, human_b, log=None):
         if b in human or b in alias:
             return False
         nm = bones[b]["name"] or ""
-        if _NEVER.search(nm):
+        if never_re.search(nm):
             return False
-        if _SWING.search(nm):
+        if swing_re.search(nm):
             return True
         # 名字看不出来、挂在头下面的：只有模型里一根名字像头发的骨都没有时才当头发
         # （Query 酱的 H01_Front）。有表情骨架的模型头下面是几十根嘴唇 / 眼睑骨，不能动
-        return by_struct and head is not None and under(b, head) and not _FACE.search(nm)
+        return by_struct and head is not None and under(b, head) and not face_re.search(nm)
 
-    by_struct = not any(re.search(r"hair|kami|髪|bang|fringe|pony|twin|braid", bones[b]["name"] or "", re.I)
+    by_struct = not any(hair_re.search(bones[b]["name"] or "")
                         for b in range(nb) if b not in human)
     dyn = [b for b in range(nb) if swing(b)]
     _leaf_tails(model, dyn, children)
     rbs = model.setdefault("rigid_bodies", [])
     for b in dyn:
         nm = (bones[b]["name"] or "").lower()
-        lower = bool(re.search(r"skirt|スカート|suso|裾|dress", nm))
+        lower = bool(skirt_re.search(nm))
         rbs.append(_rb("auto_" + (bones[b]["name"] or str(b)), b, bones[b]["pos"], 1,
                        H * (0.02 if lower else 0.012)))
 

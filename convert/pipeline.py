@@ -64,6 +64,7 @@ DEFAULTS = {
     "uemodel": {"alpha": True, "align_ref": ""},
     "psk": {"jp_bones": True, "ik": True, "morphs": True, "alpha": True},
     "xps": {"jp_bones": True, "ik": True, "hide_unused": True, "double_sided": True, "edge": False},
+    "rules": {"disabled": []},
 }
 
 
@@ -435,7 +436,7 @@ def _to_vrm(pmx, out_dir, opts, log, name=None, edits=None, model=None, step=Non
         if model is None:
             model = pmxio.read_pmx(pmx)
         weights = mesh.vertex_weights(model["vertices"], len(model["bones"]), {})
-        why = not_an_avatar(model, weights)
+        why = not_an_avatar(model, weights, rules=opts.get("rules"))
         if why:
             log("跳过 %s：%s（如需转换，请在「转换」页关闭「只转换人物」）"
                 % (name or os.path.splitext(os.path.basename(pmx))[0], why), "warn")
@@ -547,7 +548,8 @@ def pmx_to_vrm(pmx, out_dir, opts, log, name=None, edits=None, **known):
                     tex_max=int(o.get("tex_max") or 0), tex_jpeg=bool(o.get("tex_jpeg")),
                     auto_spring=bool(o.get("auto_spring", True)), gaze=bool(o.get("gaze", True)),
                     combo_expr=bool(o.get("combo_expr", True)), extra_expr=bool(o.get("extra_expr", True)),
-                    collapse_bones=bool(o.get("collapse_bones", True)), threads=parallel.threads(), **known)
+                    collapse_bones=bool(o.get("collapse_bones", True)), threads=parallel.threads(),
+                    rules=opts.get("rules"), **known)
     if edits:
         from convert import vrm_edit
         if not vrm_edit.is_empty(edits):
@@ -700,7 +702,7 @@ def _convert_model(path, kind, out_dir, opts, log, edits=None, name=None):
                    step="PMX → VRM：%s.pmx" % stem)
 
 
-def not_an_avatar(model, weights=None):
+def not_an_avatar(model, weights=None, rules=None):
     """看起来不是人物时返回原因，否则 None（「只转换人物」用）。
 
     * 道具：骨架里认不出头或腰（剑、椅子、请柬……一般只有一两根骨）。模之屋的模型包里常带着。
@@ -709,10 +711,12 @@ def not_an_avatar(model, weights=None):
     model：PMX 路径或读好的模型（pmxio.read_pmx）；weights：已经算好的不带别名的顶点权重。
     """
     from formats import pmxio
+    from convert import rules as rules_mod
     from convert.vrmconv import mesh
     from convert.vrmconv.humanoid import _map_humanoid
     m = model if isinstance(model, dict) else pmxio.read_pmx(model)
-    human = _map_humanoid(m["bones"], True, {})
+    rs = rules_mod.resolve(rules, model=m) if rules else None
+    human = _map_humanoid(m["bones"], True, {}, rules=rs)
     parents = [b["parent"] for b in m["bones"]]
 
     def subtree(root):
