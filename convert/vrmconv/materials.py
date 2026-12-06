@@ -258,7 +258,7 @@ def _winding_sign(V, F, samples=200):
     return -1.0 if dis > ag else 1.0
 
 
-def double_walled_blend(model, targets, pool=None, samples=300, ratio_min=0.5):
+def double_walled_blend(model, targets, pool=None, samples=300, ratio_min=0.5, scale=None):
     """自带内外双层表面的半透明（BLEND）材质 → {材质序号: 背面反向配对比例}。
 
     有厚度的半透明布料（如内外双层水手服、或复制翻面的双层壳）本身已同时包含外表面与内表面：
@@ -273,8 +273,9 @@ def double_walled_blend(model, targets, pool=None, samples=300, ratio_min=0.5):
     pool_set = set(targets) if pool is None else (set(pool) | set(targets))
     ys = [v["pos"][1] for v in V]
     h = (max(ys) - min(ys)) or 1.0
-    r = 0.008 * h                    # 布料双层厚度上限（160 cm 人物约 1.28 cm），远小于袖管 / 裙身直径
-    eps = 0.0005 * h                 # 允许 0 厚度翻面双层壳的微小浮点偏差
+    # 布料双层厚度上限：取 0.8% 身高与 1.0 cm（已知换算比例时）的较小值，防止超长鱼尾/翅膀拉大搜索半径
+    r = min(0.008 * h, 0.01 / scale) if (scale and scale > 0) else 0.008 * h
+    eps = min(0.0005 * h, 0.0008 / scale) if (scale and scale > 0) else 0.0005 * h
     r2 = r * r
     cell = r
     w_sign = _winding_sign(V, F)
@@ -403,8 +404,9 @@ class MaterialBuilder:
     """
 
     def __init__(self, model, base_dir, gb, is1, flat, outline=False, force_double_sided=False,
-                 tex_opt=None, known_alpha=None, tex_files=None, opaque_tex=None):
+                 tex_opt=None, known_alpha=None, tex_files=None, opaque_tex=None, scale=None):
         self.model = model
+        self.scale = scale
         self.tex_opt = tex_opt           # textures.Optimizer：嵌入前缩小 / 转 JPEG（None = 原样）
         # {贴图文件的 normcase 绝对路径: png_alpha_stats 结果}：调用方已经统计过的（FBX 转换时解过）
         self.known_alpha = known_alpha or {}
@@ -761,7 +763,7 @@ class MaterialBuilder:
         targets = [mi for mi, gi in self.blend_mats.items() if self.materials[gi]["doubleSided"]]
         if not targets:
             return
-        self.double_walled = double_walled_blend(self.model, targets, pool=set(self.blend_mats))
+        self.double_walled = double_walled_blend(self.model, targets, pool=set(self.blend_mats), scale=self.scale)
         for mi in self.double_walled:
             gi = self.blend_mats[mi]
             self.materials[gi]["doubleSided"] = False

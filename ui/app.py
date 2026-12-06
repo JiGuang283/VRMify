@@ -300,6 +300,7 @@ def main(argv=None):
         pass
     finally:
         srv.shutdown()
+        srv.server_close()
         backend.close()
 
 

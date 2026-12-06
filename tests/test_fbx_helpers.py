@@ -172,8 +172,10 @@ class UnityAssetTest(unittest.TestCase):
 
         def tex(name, guid):
             p = os.path.join(a, "Chara/Textures", name)
-            open(p, "wb").write(b"x")
-            open(p + ".meta", "w").write("fileFormatVersion: 2\nguid: %s\n" % guid)
+            with open(p, "wb") as f:
+                f.write(b"x")
+            with open(p + ".meta", "w", encoding="utf-8") as f:
+                f.write("fileFormatVersion: 2\nguid: %s\n" % guid)
         tex("tex_body.tga", "a" * 32)
         tex("tex_body_n.tga", "b" * 32)
         tex("tex_hair.png", "c" * 32)

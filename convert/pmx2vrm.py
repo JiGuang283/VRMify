@@ -228,7 +228,7 @@ def convert(pmx_path, vrm_path, spec="1.0", scale_mode="auto",
     mats = MaterialBuilder(model, base_dir, gb, is1, flat, outline=outline,
                            force_double_sided=force_double_sided,
                            tex_opt=textures.Optimizer(tex_max, tex_jpeg), known_alpha=tex_alpha,
-                           tex_files=tex_files, opaque_tex=opaque_tex)
+                           tex_files=tex_files, opaque_tex=opaque_tex, scale=scale)
     mats.prefetch(threads)
     prims, mat_gidx = mesh.build_primitives(model, xf, xf_dir, vpos, vnrm, vweights,
                                             reverse_winding, mats.make)

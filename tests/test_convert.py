@@ -2189,7 +2189,8 @@ class PipelineTest(Base):
         z = os.path.join(self.tmp, "locked.zip")
         with zipfile.ZipFile(z, "w") as zf:
             zf.write(self.pmx, "m/a.pmx")
-        data = bytearray(open(z, "rb").read())
+        with open(z, "rb") as f:
+            data = bytearray(f.read())
         for sig, off in ((b"PK\x03\x04", 6), (b"PK\x01\x02", 8)):     # 本地头和中央目录的加密标志位
             i = data.find(sig)
             data[i + off] |= 0x01

@@ -85,7 +85,7 @@
 | **FBX**、**unitypackage** | Unity / VRChat 风格的模型，自动判定朝向和贴图透明 |
 | **uemodel**（UEFormat）、**psk / pskx**（Unreal ActorX） | Unreal 模型；uemodel 部件可以按整身参考对齐 |
 | **xps**（XNALara） | |
-| **zip / 7z / rar** | 找出里面的模型并转换；7z / rar 借用 7-Zip、WinRAR、Bandizip 或 Windows 自带的 `tar`。有密码的包请先自己解压，再拖入文件夹 |
+| **zip / 7z / rar** | 展开包内模型目录可按需单模型预览，或一键全部转换；支持为加密压缩包输入解压密码（7z / rar / AES 加密 zip 借用 7-Zip、WinRAR 或 Bandizip；无密码的 7z / rar 也可用 Windows 自带的 `tar`） |
 | **VRM** | 在预览和「调整」里打开 |
 
 输出：**VRM 1.0** 或 **VRM 0.x**（都带 SpringBone 物理），或只转到 **PMX**。
