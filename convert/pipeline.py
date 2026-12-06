@@ -44,6 +44,7 @@ from convert import parallel
 KINDS = {".pmx": "pmx", ".vrm": "vrm", ".fbx": "fbx", ".unitypackage": "unitypackage",
          ".uemodel": "uemodel", ".psk": "psk", ".pskx": "psk", ".xps": "xps", ".zip": "zip"}
 ARCHIVES = {"zip", "7z", "rar", "tar"}
+CONTAINERS = ARCHIVES | {"unitypackage"}
 CONVERTIBLE = {"pmx", "fbx", "unitypackage", "uemodel", "psk", "xps"} | ARCHIVES
 
 DEFAULTS = {
@@ -536,30 +537,69 @@ def extract_archive(path, kind, dest, log=None):
     return archive.extract(path, dest, log)
 
 
+def scan_archive(path, kind, dest, log=None):
+    """解压压缩包到 dest（包里套包再解一层），返回 (文件数, 候选模型列表)。
+    每个模型为 {"rel", "path", "name", "kind", "size"}（有 PMX 时只列 PMX，与实际转换清单一致）。"""
+    log = log or (lambda m, t=None: None)
+    n = extract_archive(path, kind, dest, log)
+    found = find_inputs(dest)
+    inner = [p for p in found if classify(p) in CONVERTIBLE - ARCHIVES]
+    if not inner:                # 包里套包（zip 里放 7z 之类）：再解一层
+        for i, p in enumerate(x for x in found if classify(x) in ARCHIVES):
+            sub = os.path.join(dest, "__inner%d" % i)
+            log("解压内层压缩包 %s" % os.path.relpath(p, dest), "info")
+            n += extract_archive(p, classify(p), sub, log)
+            inner += [q for q in find_inputs(sub) if classify(q) in CONVERTIBLE - ARCHIVES]
+    pmx = [p for p in inner if classify(p) == "pmx"]
+    todo = pmx or inner          # 有 PMX 就只转 PMX（同包里的 FBX 等通常是同一个模型）
+    names = _unique_names(todo)
+    members = [{"rel": os.path.relpath(p, dest).replace("\\", "/"), "path": p, "name": names[i],
+                "kind": classify(p), "size": os.path.getsize(p)} for i, p in enumerate(todo)]
+    return n, members
+
+
+def scan_container(path, kind, dest, log=None):
+    """解压压缩包或 unitypackage 到 dest，返回 (文件数, 候选模型列表)；没有可转换模型时抛出 RuntimeError。"""
+    log = log or (lambda m, t=None: None)
+    if kind in ARCHIVES:
+        n, members = scan_archive(path, kind, dest, log)
+        log("解压出 %d 个文件，其中模型 %d 个：%s" % (n, len(members), "、".join(
+            os.path.relpath(m["path"], dest) for m in members)), "info")
+        if not members:
+            raise RuntimeError("压缩包中没有可转换的模型（PMX / FBX / uemodel / psk / xps）")
+        return n, members
+    if kind == "unitypackage":
+        from formats.unitypackage_unpack import unpack
+        unpack(path, dest, verbose=False, log=log)
+        n = sum(len(fs) for _, _, fs in os.walk(dest))
+        fbxs = [p for p in find_files(dest, ".fbx") if os.path.getsize(p) > 1024]
+        log("解包 %s：%d 个文件，%d 个 FBX" % (os.path.basename(path), n, len(fbxs)), "info")
+        if not fbxs:
+            raise RuntimeError("包中没有 FBX 文件")
+        fbxs.sort(key=lambda p: -os.path.getsize(p))
+        names = _unique_names(fbxs)
+        members = [{"rel": os.path.relpath(p, dest).replace("\\", "/"), "path": p, "name": names[i],
+                    "kind": "fbx", "size": os.path.getsize(p)} for i, p in enumerate(fbxs)]
+        return n, members
+    raise ValueError("不支持的输入：%s" % kind)
+
+
+def convert_member(member, out_dir, opts=None, log=None, edits=None):
+    """转换已解压容器里的单个模型（单模型预览用）。member 为 scan_container 返回的条目。"""
+    opts = merged(opts)
+    log = log or (lambda m, t=None: None)
+    return _convert_inner(member["path"], member["rel"], out_dir, opts, log, edits=edits, name=member.get("name"))
+
+
 def _convert_archive(path, kind, out_dir, opts, log, edits=None):
     tmp = tempfile.mkdtemp(prefix="vrmify_%s_" % kind)
     try:
-        n = extract_archive(path, kind, tmp, log)
-        found = find_inputs(tmp)
-        inner = [p for p in found if classify(p) in CONVERTIBLE - ARCHIVES]
-        if not inner:                # 包里套包（zip 里放 7z 之类）：再解一层
-            for i, p in enumerate(x for x in found if classify(x) in ARCHIVES):
-                sub = os.path.join(tmp, "__inner%d" % i)
-                log("解压内层压缩包 %s" % os.path.relpath(p, tmp), "info")
-                n += extract_archive(p, classify(p), sub, log)
-                inner += [q for q in find_inputs(sub) if classify(q) in CONVERTIBLE - ARCHIVES]
-        pmx = [p for p in inner if classify(p) == "pmx"]
-        todo = pmx or inner          # 有 PMX 就只转 PMX（同包里的 FBX 等通常是同一个模型）
-        log("解压出 %d 个文件，其中模型 %d 个：%s" % (n, len(todo), "、".join(
-            os.path.relpath(p, tmp) for p in todo)), "info")
-        if not todo:
-            raise RuntimeError("压缩包中没有可转换的模型（PMX / FBX / uemodel / psk / xps）")
-        names = _unique_names(todo)
+        _, members = scan_container(path, kind, tmp, log)
         # 只转 PMX 时几个模型的贴图都写进输出目录的同一个 textures 文件夹：一个一个转
         each = dict(opts, jobs=1) if opts["target"] == "pmx" else opts
-        return _convert_each([(_convert_inner, (p, os.path.relpath(p, tmp), out_dir, opts),
-                               {"edits": edits, "name": names[i]}) for i, p in enumerate(todo)],
-                             names, [os.path.getsize(p) for p in todo], each, log, "压缩包中")
+        return _convert_each([(_convert_inner, (m["path"], os.path.relpath(m["path"], tmp), out_dir, opts),
+                               {"edits": edits, "name": m["name"]}) for m in members],
+                             [m["name"] for m in members], [m["size"] for m in members], each, log, "压缩包中")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

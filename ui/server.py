@@ -15,17 +15,17 @@
   POST /api/options  {opts, lang, ui} 保存选项、界面语言、栏宽（写 settings.json）
   POST /api/convert  {ids}            开始转换（ids 为空 = 全部待转的）
   POST /api/stop                      当前文件转完后停止
-  POST /api/preview  {id, output}     给某个文件准备预览（PMX 等会先快速转一份临时 VRM）；
-                                      output = 输出列表里的序号时预览那个输出（PMX 输出同样先转临时 VRM）
+  POST /api/preview  {id, output, member}
+                                      给某个文件准备 VRM 预览（未转换的会先快速转一份临时 VRM 并缓存；
+                                      member: 压缩包内模型相对路径；output: 输出列表序号）
+  POST /api/archive/members {id}      扫描压缩包 / unitypackage 里的候选模型列表（后台解压并缓存）
   POST /api/open     {path}           在资源管理器里显示文件
   POST /api/snapshot {name, data}     把预览截图存到模型旁边
   POST /api/tune     {id, model}      调整面板要的信息（可选表情、物理链、当前调整；model = 预览中的模型）
-  POST /api/tune/save  {id, edits}    保存某个文件的调整，并套到它已有的输出 / 预览 VRM 上
+  POST /api/tune/save  {id, edits, model} 保存某个文件（或包内某个模型）的调整，并套到已有的输出 / 预览 VRM 上
   POST /api/tune/thumb {id, data, auto, model} 把预览截图存成某个模型的 VRM 缩略图（data 为空 = 去掉）；
                                       auto：转换后自动截的，用户自己设过缩略图时不覆盖
   GET  /file/<token>                  预览要读的 VRM / 缩略图（只提供登记过的文件）
-  GET  /model/<token>/<相对路径>       PMX 原生预览：PMX 和它旁边的贴图（只限登记过的模型文件夹；
-                                      浏览器显示不了的 DDS 等现转 PNG）
 
 调整（表情指定、物理、标题、缩略图，见 convert/vrm_edit.py）按源文件路径存在 edits.json，
 缩略图在 edits/ 里；以后再转这个文件会自动套上。
@@ -33,6 +33,7 @@
 静态文件：/ → ui/web/，/viewer/ → ui/viewer/（three-vrm 预览组件和离线库）。
 """
 import base64
+import copy
 import hashlib
 import itertools
 import json
@@ -139,15 +140,41 @@ def _safe_name(s):
 # 预览缓存：不影响转换结果的设置不算进缓存键；每个文件最多留几份临时 VRM（压缩包转出来常有几十 MB）
 _PREVIEW_IGNORE = ("target", "jobs", "output")
 _PREVIEW_KEEP = 3
+_EXTRACT_KEEP = 3
 
 
-def _preview_key(src, opts):
-    """临时预览 VRM 的缓存键：源文件 + 修改时间 + 转换设置的指纹。以前只有前两项，
-    改了设置（VRM 版本、物理……）再点预览还是拿到用旧设置转的那份。"""
+def _opts_sig(opts):
     sig = json.dumps({k: v for k, v in opts.items() if k not in _PREVIEW_IGNORE}, sort_keys=True,
                      ensure_ascii=False)
-    return "%s|%s|%s" % (os.path.normcase(src), os.path.getmtime(src),
-                         hashlib.md5(sig.encode("utf-8")).hexdigest()[:12])
+    return hashlib.md5(sig.encode("utf-8")).hexdigest()[:12]
+
+
+def _preview_key(src, opts, member=None):
+    """临时预览 VRM 的缓存键：源文件 + 修改时间 + 转换设置的指纹（容器内单模型再加 member）。"""
+    base = "%s|%s|%s" % (os.path.normcase(src), os.path.getmtime(src), _opts_sig(opts))
+    return base if member is None else "%s|%s" % (base, member)
+
+
+def _public_members(members):
+    return [{"rel": m["rel"], "name": m["name"], "kind": m["kind"], "size": m["size"]} for m in members]
+
+
+def _default_member(members):
+    if not members:
+        return None
+    for m in members:
+        if m["size"] >= pipeline.SMALL_MODEL:
+            return m
+    return max(members, key=lambda m: m["size"])
+
+
+def _pv_res(url, name, source, member=None, model=None):
+    res = {"url": url, "name": name, "source": source}
+    if member is not None:
+        res["member"] = member
+    if model is not None:
+        res["model"] = model
+    return res
 
 
 def _sweep_stale_previews(max_age=86400):
@@ -193,9 +220,9 @@ class Backend:
         self.events = []                # [(seq, event)]
         self.seq = itertools.count(1)
         self.tokens = {}                # token → 路径（预览可读的文件）
-        self.dirs = {}                  # token → 文件夹（PMX 原生预览：模型和贴图都从这里读）
-        self.finders = {}               # token → vrmio.TextureFinder（贴图不在 PMX 记的位置时按文件名找）
         self.preview_jobs = set()       # 正在后台转的预览（缓存键）：再点预览不重复转
+        self.extract_order = []         # 已解压缓存的容器 fid（LRU，最近用过的在最后）
+        self.extract_jobs = {}          # 正在后台解压的 fid → threading.Event
         self.busy = False
         self.stop_flag = False
         self.window = None              # pywebview 窗口（有的话用它的原生对话框）
@@ -299,6 +326,11 @@ class Backend:
         e = {k: f[k] for k in ("id", "path", "name", "kind", "size", "status", "outputs", "error")}
         e["error_en"] = logtext.to_en(f["error"]) if f.get("error") else None
         e["tuned"] = not vrm_edit.is_empty(self._user_edits(self.edits.get(self._key(f))))
+        e["container"] = f["kind"] in pipeline.CONTAINERS
+        if f.get("members") is not None:
+            e["members"] = f["members"]
+        if f.get("active_member") is not None:
+            e["active_member"] = f["active_member"]
         return e
 
     def state(self):
@@ -336,17 +368,29 @@ class Backend:
         return added
 
     def remove(self, ids):
+        drop = []
         with self.lock:
             for i in ids:
                 f = self.files.get(i)
                 if f and f["status"] != "running":
                     del self.files[i]
+                    if i in self.extract_order:
+                        self.extract_order.remove(i)
+                    drop.append(os.path.join(self.tmp, i))
+        for d in drop:
+            shutil.rmtree(d, ignore_errors=True)
         self.emit(type="files")
 
     def clear(self):
+        drop = []
         with self.lock:
             for i in [k for k, f in self.files.items() if f["status"] != "running"]:
                 del self.files[i]
+                if i in self.extract_order:
+                    self.extract_order.remove(i)
+                drop.append(os.path.join(self.tmp, i))
+        for d in drop:
+            shutil.rmtree(d, ignore_errors=True)
         self.emit(type="files")
 
     def set_options(self, opts=None, lang=None, ui=None):
@@ -383,16 +427,6 @@ class Backend:
             t = uuid.uuid4().hex
             self.tokens[t] = path
             return t
-
-    def dir_url(self, path):
-        """PMX 的原生预览地址：/model/<文件夹 token>/<文件名>，贴图按 PMX 里的相对路径从同一文件夹读。"""
-        folder = os.path.dirname(os.path.abspath(path))
-        with self.lock:
-            tok = next((t for t, d in self.dirs.items() if d == folder), None)
-            if tok is None:
-                tok = uuid.uuid4().hex
-                self.dirs[tok] = folder
-        return "/model/%s/%s" % (tok, urllib.parse.quote(os.path.basename(path)))
 
     def _outputs(self, paths):
         return [{"path": p, "name": os.path.basename(p), "kind": pipeline.classify(p),
@@ -561,104 +595,378 @@ class Backend:
                      "请拖入整个模型文件夹或压缩包" % "、".join(lone_pmx), "warn")
         return added
 
-    # ---------------------------------------------------------- preview --
-    def preview(self, fid, output=None):
-        """→ {"url": …} 立即可看；或 {"pending": True}（后台快速转换完发 preview 事件）。
+    # ------------------------------------------------- archive members --
+    def _valid_extract(self, f):
+        """检查容器文件的临时解压缓存是否有效；有效时刷新 LRU 并返回 ext dict。需在 self.lock 内调用。"""
+        ext = f.get("extract")
+        if not ext or not os.path.isdir(ext["dir"]):
+            return None
+        try:
+            if os.path.getmtime(f["path"]) != ext["mtime"]:
+                return None
+        except OSError:
+            return None
+        fid = f["id"]
+        if fid in self.extract_order:
+            self.extract_order.remove(fid)
+        self.extract_order.append(fid)
+        return ext
 
-        预览的对象：指定了 output（输出列表里的序号）就是那个输出；否则依次是输出的 VRM、
-        输出的 PMX（「只转 PMX」时）、源文件本身。PMX 直接原生预览（three.js 的 MMDLoader，
-        MMD 的着色、IK、物理）；FBX 等其它格式先快速转一份临时 VRM，按「文件 + 修改时间 + 转换设置」
-        缓存（_preview_key）。同一份正在转时再点只返回 pending；转完时用户已经换了设置（要的不是这份）
-        就只存进缓存、不推给页面。
+    def _extract_sync(self, fid):
+        """确保容器已解压到临时缓存并返回 ext dict（并发请求合并到同一次解压）。在后台线程里调用。"""
+        while True:
+            with self.lock:
+                f = self.files.get(fid)
+                if not f:
+                    return None
+                ext = self._valid_extract(f)
+                if ext:
+                    return ext
+                ev = self.extract_jobs.get(fid)
+                if ev is None:
+                    ev = self.extract_jobs[fid] = threading.Event()
+                    path, kind = f["path"], f["kind"]
+                    break
+            ev.wait()
+        dest = os.path.join(self.tmp, fid, "src")
+        evicted = []
+        try:
+            mtime = os.path.getmtime(path)
+            shutil.rmtree(dest, ignore_errors=True)
+            os.makedirs(dest, exist_ok=True)
+            _, members = pipeline.scan_container(path, kind, dest, log=lambda m, t=None: self.log(m, t, fid))
+            pub = _public_members(members)
+            with self.lock:
+                ff = self.files.get(fid)
+                if ff is None:
+                    evicted.append(dest)
+                    return None
+                ext = {"mtime": mtime, "dir": dest, "members": members}
+                ff["extract"] = ext
+                ff["members"] = pub
+                if fid in self.extract_order:
+                    self.extract_order.remove(fid)
+                self.extract_order.append(fid)
+                while len(self.extract_order) > _EXTRACT_KEEP:
+                    old_id = self.extract_order.pop(0)
+                    if old_id == fid:
+                        self.extract_order.append(old_id)
+                        break
+                    old_f = self.files.get(old_id)
+                    if old_f and old_f.get("extract"):
+                        evicted.append(old_f.pop("extract")["dir"])
+            self.emit(type="members", file=fid, members=pub)
+            return ext
+        except Exception:
+            shutil.rmtree(dest, ignore_errors=True)
+            raise
+        finally:
+            for d in evicted:
+                shutil.rmtree(d, ignore_errors=True)
+            with self.lock:
+                self.extract_jobs.pop(fid, None)
+                ev.set()
+
+    def archive_members(self, fid):
+        """扫描压缩包 / unitypackage 里的模型目录：已缓存直接返回，否则后台解压并推 members 事件。"""
+        with self.lock:
+            f = self.files.get(fid)
+            if not f:
+                return {"error": "no such file"}
+            if f["kind"] not in pipeline.CONTAINERS:
+                return {"members": [], "ready": True}
+            if f.get("members") is not None:
+                return {"members": f["members"], "ready": True}
+            if fid in self.extract_jobs:
+                return {"pending": True}
+
+        def work():
+            try:
+                self._extract_sync(fid)
+            except Exception as e:  # noqa: BLE001
+                self.log(traceback.format_exc(), "err", fid)
+                err = "%s: %s" % (type(e).__name__, e)
+                self.emit(type="members", file=fid, error=err, error_en=logtext.to_en(err))
+
+        threading.Thread(target=work, daemon=True).start()
+        return {"pending": True}
+
+    # ---------------------------------------------------------- preview --
+    @staticmethod
+    def _find_member(members, want):
+        if not members:
+            return None
+        if want:
+            for m in members:
+                if m["rel"] == want or m["name"] == want:
+                    return m
+            return None
+        return _default_member(members)
+
+    def _run_vrm_preview(self, fid, key, opts, out_dir, member_info=None, src=None, keep_limit=None):
+        """后台线程体：生成单个文件或单个容器成员的临时 VRM 并更新缓存 / 推送事件。"""
+        member_rel = member_info["rel"] if member_info else None
+        model_hint = member_info["name"] if member_info else None
+        try:
+            self.emit(type="preview_busy", file=fid)
+            os.makedirs(out_dir, exist_ok=True)
+            with self.lock:
+                f = self.files.get(fid)
+                if f is None:
+                    shutil.rmtree(out_dir, ignore_errors=True)
+                    return
+                edits = self.edits_for(f)
+            forced = False
+            if member_info is not None:
+                res = pipeline.convert_member(member_info, out_dir, opts,
+                                              log=lambda m, t=None: self.log(m, t, fid), edits=edits)
+                if not res and opts["vrm"].get("avatar_only"):
+                    self.log("预览：未找到人物模型，忽略「只转换人物」生成预览", "info", fid)
+                    opts = dict(opts, vrm=dict(opts["vrm"], avatar_only=False))
+                    forced = True
+                    res = pipeline.convert_member(member_info, out_dir, opts,
+                                                  log=lambda m, t=None: self.log(m, t, fid), edits=edits)
+            else:
+                res = pipeline.convert_file(src, opts, log=lambda m, t=None: self.log(m, t, fid),
+                                            out_dir=out_dir, edits=edits)
+                if not res and opts["vrm"].get("avatar_only"):
+                    # 里面没有人物（道具、只有衣服），被「只转换人物」跳过了：预览还是转一份来看
+                    self.log("预览：未找到人物模型，忽略「只转换人物」生成预览", "info", fid)
+                    opts = dict(opts, vrm=dict(opts["vrm"], avatar_only=False))
+                    forced = True
+                    res = pipeline.convert_file(src, opts, log=lambda m, t=None: self.log(m, t, fid),
+                                                out_dir=out_dir, edits=edits)
+            vrm = [p for p in res if p.lower().endswith(".vrm")][-1]
+            url = self._outputs([vrm])[0]["url"]
+            model = model_hint or vrm_edit.model_key(vrm)
+            evict = []
+            with self.lock:
+                self.preview_jobs.discard(key)
+                ff = self.files.get(fid)
+                if ff is None:
+                    evict.append(out_dir)
+                else:
+                    cache = ff.setdefault("previews", {})
+                    cache[key] = (url, vrm, out_dir, forced)
+                    limit = keep_limit or _PREVIEW_KEEP
+                    # 只留最近几份：更早的连同临时文件夹一起删（正在用的总在最后，删不到）
+                    for old in list(cache)[:-limit]:
+                        evict.append(cache.pop(old)[2])
+                    show = (ff.get("preview_want") == key)
+                    if show:
+                        ff["preview"], ff["preview_path"] = url, vrm
+            for d in evict:
+                shutil.rmtree(d, ignore_errors=True)
+            if ff is not None and show:
+                self.emit(type="preview", file=fid,
+                          **_pv_res(url, os.path.basename(vrm), "preview", member=member_rel, model=model))
+        except Exception as e:  # noqa: BLE001
+            with self.lock:
+                self.preview_jobs.discard(key)
+            self.log(traceback.format_exc(), "err", fid)
+            err = "%s: %s" % (type(e).__name__, e)
+            self.emit(type="preview", file=fid, error=err, error_en=logtext.to_en(err))
+
+    def _start_vrm_preview(self, fid, f, src, opts, member_info=None, keep_limit=None):
+        """查临时 VRM 缓存，命中直接返回结果 dict，未命中起后台转换并返回 {"pending": True}。需在 self.lock 内调用。"""
+        member_rel = member_info["rel"] if member_info else None
+        try:
+            key = _preview_key(src, opts, member=member_rel)
+        except OSError:
+            return {"error": "file not found"}
+        f["preview_want"] = key
+        cache = f.setdefault("previews", {})
+        if key in cache and os.path.isfile(cache[key][1]):
+            url, vrm = cache[key][:2]
+            cache[key] = cache.pop(key)          # 刚用过的排到最后，清理时最后删
+            f["preview"], f["preview_path"] = url, vrm
+            model = member_info["name"] if member_info else vrm_edit.model_key(vrm)
+            return _pv_res(url, os.path.basename(vrm), "preview", member=member_rel, model=model)
+        if key in self.preview_jobs:
+            return {"pending": True}
+        self.preview_jobs.add(key)
+        out_dir = os.path.join(self.tmp, fid, hashlib.md5(key.encode("utf-8")).hexdigest()[:10])
+        threading.Thread(
+            target=self._run_vrm_preview,
+            args=(fid, key, opts, out_dir, member_info, src, keep_limit),
+            daemon=True,
+        ).start()
+        return {"pending": True}
+
+    def _resolve_container_member(self, fid, f, ext, member, opts):
+        """容器已解压时解析要预览的成员（正式输出 VRM 优先，否则转单个成员的临时 VRM）。需在 self.lock 内调用。"""
+        members = ext["members"]
+        want = member or f.get("active_member")
+        m = self._find_member(members, want)
+        if m is None and member:
+            return {"error": "file not found"}
+        if m is None:
+            m = _default_member(members)
+        if m is None:
+            return {"error": "file not found"}
+        f["active_member"] = m["rel"]
+        out_vrm = next((o for o in f["outputs"] if o.get("url") and vrm_edit.model_key(o["path"]) == m["name"]), None)
+        if out_vrm:
+            f["preview_want"] = ("output", out_vrm["path"])
+            return _pv_res(out_vrm["url"], out_vrm["name"], "output", member=m["rel"], model=m["name"])
+        keep = max(_PREVIEW_KEEP, min(8, len(members)))
+        return self._start_vrm_preview(fid, f, f["path"], opts, member_info=m, keep_limit=keep)
+
+    def preview(self, fid, output=None, member=None):
+        """→ {"url", "name", "source", "model", …} 立即可看；或 {"pending": True}（后台完成后发 preview 事件）。
+
+        所有格式统一走 VRM 预览：有正式输出 VRM 时直接加载；否则快速转一份临时 VRM 并按设置缓存；
+        压缩包 / unitypackage 仅转换选中的单个成员（member）。
         """
         with self.lock:
             f = self.files.get(fid)
             if not f:
                 return {"error": "no such file"}
             if f["kind"] == "vrm":
-                return {"url": self._outputs([f["path"]])[0]["url"], "name": f["name"]}
+                return _pv_res(self._outputs([f["path"]])[0]["url"], f["name"],
+                               "output", model=vrm_edit.model_key(f["path"]))
+            opts = json.loads(json.dumps(self.opts))
+            opts["target"] = "vrm"
             outs = f["outputs"]
+
+            # 1) 指定了 output 序号
             if output is not None:
                 if not (0 <= int(output) < len(outs)) or not outs[int(output)].get("previewable"):
                     return {"error": "not previewable"}
                 o = outs[int(output)]
+                m_key = vrm_edit.model_key(o["path"])
+                matched = next((m for m in (f.get("members") or []) if m["name"] == m_key), None)
+                mem_rel = matched["rel"] if matched else None
+                if matched:
+                    f["active_member"] = mem_rel
                 if o.get("url"):
-                    return {"url": o["url"], "name": o["name"]}
-                src = o["path"]
-            else:
+                    f["preview_want"] = ("output", o["path"])
+                    return _pv_res(o["url"], o["name"], "output", member=mem_rel, model=m_key)
+                if not os.path.isfile(o["path"]):
+                    return {"error": "file not found"}
+                return self._start_vrm_preview(fid, f, o["path"], opts)
+
+            # 2) 压缩包 / unitypackage
+            if f["kind"] in pipeline.CONTAINERS:
+                ext = self._valid_extract(f)
+                if ext:
+                    return self._resolve_container_member(fid, f, ext, member, opts)
                 vrms = [o for o in outs if o.get("url")]
                 if vrms:
-                    return {"url": vrms[-1]["url"], "name": vrms[-1]["name"]}
-                pmxs = [o for o in outs if o.get("previewable") and os.path.isfile(o["path"])]
-                src = pmxs[-1]["path"] if pmxs else f["path"]
-            if src.lower().endswith(".pmx"):
-                if not os.path.isfile(src):
-                    return {"error": "file not found"}
-                return {"url": self.dir_url(src), "name": os.path.basename(src)}
-            opts = json.loads(json.dumps(self.opts))
-            opts["target"] = "vrm"
-            try:
-                key = _preview_key(src, opts)
-            except OSError:
-                return {"error": "file not found"}
-            f["preview_want"] = key
-            cache = f.setdefault("previews", {})
-            if key in cache and os.path.isfile(cache[key][1]):
-                url, vrm = cache[key][:2]
-                cache[key] = cache.pop(key)          # 刚用过的排到最后，清理时最后删
-                f["preview"], f["preview_path"] = url, vrm
-                return {"url": url, "name": os.path.basename(src)}
-            if key in self.preview_jobs:
+                    want = member or f.get("active_member")
+                    matched_m = self._find_member(f.get("members") or [], want) if want else None
+                    pick = None
+                    if matched_m:
+                        pick = next((o for o in vrms if vrm_edit.model_key(o["path"]) == matched_m["name"]), None)
+                    elif member:
+                        pick = next((o for o in vrms if vrm_edit.model_key(o["path"]) == member), None)
+                    elif not member:
+                        pick = vrms[0]
+                    if pick:
+                        mk = vrm_edit.model_key(pick["path"])
+                        mm = matched_m or next((m for m in (f.get("members") or []) if m["name"] == mk), None)
+                        if mm:
+                            f["active_member"] = mm["rel"]
+                        f["preview_want"] = ("output", pick["path"])
+                        return _pv_res(pick["url"], pick["name"], "output",
+                                       member=mm["rel"] if mm else None, model=mk)
+                # 尚未解压缓存：后台解压后再对单个成员生成临时 VRM
+                want_token = ("extract", fid, member or f.get("active_member"), _opts_sig(opts))
+                f["preview_want"] = want_token
+                if want_token in self.preview_jobs:
+                    return {"pending": True}
+                self.preview_jobs.add(want_token)
+                req_member = member
+
+                def work_container():
+                    keep_key = None
+                    try:
+                        self.emit(type="preview_busy", file=fid, stage="extract")
+                        ext_now = self._extract_sync(fid)
+                        if ext_now is None:
+                            return
+                        with self.lock:
+                            ff = self.files.get(fid)
+                            if ff is None or ff.get("preview_want") != want_token:
+                                return
+                            members = ext_now["members"]
+                            m = self._find_member(members, req_member or ff.get("active_member"))
+                            if m is None and req_member:
+                                raise FileNotFoundError(req_member)
+                            if m is None:
+                                m = _default_member(members)
+                            ff["active_member"] = m["rel"]
+                            out_vrm = next((o for o in ff["outputs"] if o.get("url")
+                                            and vrm_edit.model_key(o["path"]) == m["name"]), None)
+                            if out_vrm:
+                                ff["preview_want"] = ("output", out_vrm["path"])
+                                res_ev = _pv_res(out_vrm["url"], out_vrm["name"], "output",
+                                                 member=m["rel"], model=m["name"])
+                            else:
+                                res_ev = None
+                                key = _preview_key(ff["path"], opts, member=m["rel"])
+                                ff["preview_want"] = key
+                                cache = ff.setdefault("previews", {})
+                                if key in cache and os.path.isfile(cache[key][1]):
+                                    url, vrm = cache[key][:2]
+                                    cache[key] = cache.pop(key)
+                                    ff["preview"], ff["preview_path"] = url, vrm
+                                    res_ev = _pv_res(url, os.path.basename(vrm), "preview",
+                                                     member=m["rel"], model=m["name"])
+                                elif key not in self.preview_jobs:
+                                    self.preview_jobs.add(key)
+                                    keep_key = key
+                                    out_dir = os.path.join(self.tmp, fid,
+                                                           hashlib.md5(key.encode("utf-8")).hexdigest()[:10])
+                                    keep_limit = max(_PREVIEW_KEEP, min(8, len(members)))
+                        if res_ev is not None:
+                            self.emit(type="preview", file=fid, **res_ev)
+                        elif keep_key is not None:
+                            with self.lock:
+                                self.preview_jobs.discard(want_token)
+                            self._run_vrm_preview(fid, keep_key, opts, out_dir,
+                                                  member_info=m, keep_limit=keep_limit)
+                            return
+                    except Exception as e:  # noqa: BLE001
+                        self.log(traceback.format_exc(), "err", fid)
+                        err = "%s: %s" % (type(e).__name__, e)
+                        self.emit(type="preview", file=fid, error=err, error_en=logtext.to_en(err))
+                    finally:
+                        with self.lock:
+                            self.preview_jobs.discard(want_token)
+
+                threading.Thread(target=work_container, daemon=True).start()
                 return {"pending": True}
-            self.preview_jobs.add(key)
-        out_dir = os.path.join(self.tmp, fid, hashlib.md5(key.encode("utf-8")).hexdigest()[:10])
-        name = os.path.basename(src)
 
-        def work():
-            self.emit(type="preview_busy", file=fid)
-            try:
-                os.makedirs(out_dir, exist_ok=True)
-                res = pipeline.convert_file(src, opts, log=lambda m, t=None: self.log(m, t, fid),
-                                            out_dir=out_dir, edits=self.edits_for(f))
-                if not res and opts["vrm"].get("avatar_only"):
-                    # 里面没有人物（道具、只有衣服），被「只转换人物」跳过了：预览还是转一份来看
-                    self.log("预览：未找到人物模型，忽略「只转换人物」生成预览", "info", fid)
-                    opts["vrm"]["avatar_only"] = False
-                    res = pipeline.convert_file(src, opts, log=lambda m, t=None: self.log(m, t, fid),
-                                                out_dir=out_dir, edits=self.edits_for(f))
-                vrm = [p for p in res if p.lower().endswith(".vrm")][-1]
-                url = self._outputs([vrm])[0]["url"]
-                with self.lock:
-                    self.preview_jobs.discard(key)
-                    ff = self.files.get(fid)
-                    if ff is None:
-                        return
-                    cache = ff.setdefault("previews", {})
-                    cache[key] = (url, vrm, out_dir)
-                    # 只留最近几份：更早的连同临时文件夹一起删（正在用的总在最后，删不到）
-                    for old in list(cache)[:-_PREVIEW_KEEP]:
-                        shutil.rmtree(cache.pop(old)[2], ignore_errors=True)
-                    if ff.get("preview_want") != key:         # 转的时候用户又换了设置：这份只留着备用
-                        return
-                    ff["preview"], ff["preview_path"] = url, vrm
-                self.emit(type="preview", file=fid, url=url, name=name)
-            except Exception as e:  # noqa: BLE001
-                with self.lock:
-                    self.preview_jobs.discard(key)
-                self.log(traceback.format_exc(), "err", fid)
-                err = "%s: %s" % (type(e).__name__, e)
-                self.emit(type="preview", file=fid, error=err, error_en=logtext.to_en(err))
-
-        threading.Thread(target=work, daemon=True).start()
-        return {"pending": True}
+            # 3) 单文件格式（PMX / FBX / uemodel / psk / xps）
+            vrms = [o for o in outs if o.get("url")]
+            if vrms:
+                f["preview_want"] = ("output", vrms[-1]["path"])
+                return _pv_res(vrms[-1]["url"], vrms[-1]["name"], "output",
+                               model=vrm_edit.model_key(vrms[-1]["path"]))
+            pmxs = [o for o in outs if o.get("previewable") and os.path.isfile(o["path"])]
+            src = pmxs[-1]["path"] if pmxs else f["path"]
+            return self._start_vrm_preview(fid, f, src, opts)
 
     # ------------------------------------------------------------- tune --
     def _tune_targets(self, f):
-        """这个文件已有的 VRM：输出的 + 预览用的临时文件。"""
-        out = [o["path"] for o in f["outputs"] if o["path"].lower().endswith(".vrm")]
-        if f.get("preview_path"):
-            out.append(f["preview_path"])
-        return [p for p in out if os.path.isfile(p)]
+        """这个文件已有的 VRM：正式输出的 + 当前预览和各成员的临时预览缓存（去重）。"""
+        seen, out = set(), []
+
+        def add(p):
+            if p and p.lower().endswith(".vrm") and os.path.isfile(p):
+                k = os.path.normcase(os.path.abspath(p))
+                if k not in seen:
+                    seen.add(k)
+                    out.append(p)
+
+        for o in f["outputs"]:
+            add(o["path"])
+        add(f.get("preview_path"))
+        for item in reversed(list((f.get("previews") or {}).values())):
+            if len(item) >= 2:
+                add(item[1])
+        return out
 
     def tune_info(self, fid, model=None):
         """model：预览里显示的模型（vrm_edit.model_key），一个包里有几个模型时按它取信息和缩略图。"""
@@ -670,10 +978,17 @@ class Backend:
                 return {"editable": False}
             targets = self._tune_targets(f)
             edits = self.edits_for(f)
+            is_container = f["kind"] in pipeline.CONTAINERS
         if not targets:
-            return {"editable": True, "ready": False, "edits": edits}
+            return {"editable": True, "ready": False, "model": model, "edits": vrm_edit.for_model(edits, model)}
         if model:
-            targets.sort(key=lambda p: vrm_edit.model_key(p) != model)
+            matched = [p for p in targets if vrm_edit.model_key(p) == model]
+            if matched:
+                targets = matched
+            elif is_container:
+                return {"editable": True, "ready": False, "model": model, "edits": vrm_edit.for_model(edits, model)}
+            else:
+                targets.sort(key=lambda p: vrm_edit.model_key(p) != model)
         try:
             info = vrm_edit.describe(targets[0])
         except (OSError, ValueError) as e:
@@ -683,34 +998,67 @@ class Backend:
         own = (edits.get("thumbnails") or {}).get(key)
         auto = own.get("auto") if own else edits.get("thumbnail_auto")
         ok = bool(th and os.path.isfile(th))
-        info.update(editable=True, ready=True, edits=edits, model=key, thumbnail_auto=bool(ok and auto),
+        info.update(editable=True, ready=True, edits=vrm_edit.for_model(edits, key), model=key,
+                    thumbnail_auto=bool(ok and auto),
                     thumbnail=("/file/%s/thumb.png" % self.token_for(th)) if ok else None)
         return info
 
-    def tune_save(self, fid, edits, done_msg=None, only=None, keep_thumbs=True):
+    def tune_save(self, fid, edits, done_msg=None, only=None, keep_thumbs=True, model=None):
         """only：只套到这些模型（model_key）的 VRM 上。keep_thumbs：edits 里没有缩略图时沿用已存的
-        （缩略图单独由 tune_thumb 设置）。"""
+        （缩略图单独由 tune_thumb 设置）。model：多模型容器里保存单个模型的调整（互不串扰）。"""
         with self.lock:
             f = self.files.get(fid)
             if not f or f["kind"] not in pipeline.CONVERTIBLE:
                 return {"error": "no such file"}
             key = self._key(f)
             old = self.edits.get(key) or {}
-            edits = dict(edits or {})
-            if keep_thumbs:
-                for k in ("thumbnail", "thumbnail_auto", "thumbnails"):
-                    if k not in edits and old.get(k):
-                        edits[k] = old[k]
-            if vrm_edit.is_empty(edits):
+            all_targets = self._tune_targets(f)
+            multi = bool(model) and (
+                len(f.get("members") or ()) > 1
+                or len({vrm_edit.model_key(p) for p in all_targets}) > 1
+                or isinstance(old.get("models"), dict)
+            )
+            if multi:
+                saved = copy.deepcopy(old)
+                per = {k: v for k, v in (edits or {}).items() if k in vrm_edit._MODEL_FIELDS}
+                models = dict(saved.get("models") or {})
+                has_top = any(saved.get(k) for k in vrm_edit._MODEL_FIELDS)
+                if vrm_edit.is_empty(per):
+                    if has_top:
+                        models[model] = {}
+                    else:
+                        models.pop(model, None)
+                else:
+                    models[model] = per
+                if models:
+                    saved["models"] = models
+                else:
+                    saved.pop("models", None)
+                if not keep_thumbs:
+                    for k in ("thumbnail", "thumbnail_auto", "thumbnails"):
+                        if k in (edits or {}):
+                            saved[k] = edits[k]
+                        else:
+                            saved.pop(k, None)
+                edits_store = saved
+                if only is None:
+                    only = [model]
+            else:
+                edits_store = dict(edits or {})
+                if keep_thumbs:
+                    for k in ("thumbnail", "thumbnail_auto", "thumbnails"):
+                        if k not in edits_store and old.get(k):
+                            edits_store[k] = old[k]
+            if vrm_edit.is_empty(edits_store):
                 self.edits.pop(key, None)
             else:
-                self.edits[key] = edits
+                self.edits[key] = edits_store
             self._save_edits()
-            targets = [p for p in self._tune_targets(f) if only is None or vrm_edit.model_key(p) in only]
+            targets = [p for p in all_targets if only is None or vrm_edit.model_key(p) in only]
         applied = []
         for p in targets:
             try:
-                vrm_edit.apply(p, edits)
+                vrm_edit.apply(p, edits_store)
                 applied.append(p)
             except Exception as e:  # noqa: BLE001
                 self.log("调整写入 %s 失败：%s" % (os.path.basename(p), e), "err", fid)
@@ -827,9 +1175,9 @@ class Backend:
     def snapshot(self, name, data, model_url=None):
         folder = None
         with self.lock:
-            if model_url:
-                tok = model_url.split("/")[2] if model_url.startswith("/file/") else None
-                p = self.tokens.get(tok)
+            if model_url and model_url.startswith("/file/"):
+                parts = model_url.split("/")
+                p = self.tokens.get(parts[2]) if len(parts) > 2 else None
                 if p and not p.startswith(self.tmp):
                     folder = os.path.dirname(p)
         folder = folder or os.path.join(os.path.expanduser("~"), "Pictures")
@@ -860,64 +1208,7 @@ class Handler(SimpleHTTPRequestHandler):
     def guess_type(self, path):
         if path.endswith((".js", ".mjs")):
             return "text/javascript"
-        if path.endswith(".wasm"):              # ammo.js 用 instantiateStreaming，类型不对会退回慢路径
-            return "application/wasm"
         return super().guess_type(path)
-
-    def _send_bytes(self, data, ctype):
-        self.send_response(200)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
-
-    def _model_file(self, tok, rel):
-        """/model/<token>/<rel>：只给登记过的模型文件夹里的文件；图片按内容给类型，DDS 等现转 PNG。"""
-        folder = self.backend.dirs.get(tok)
-        if not folder:
-            return self.send_error(404)
-        rel = urllib.parse.unquote(rel).replace("\\", "/")
-        p = os.path.normpath(os.path.join(folder, *[x for x in rel.split("/") if x not in ("", ".")]))
-        try:
-            inside = os.path.commonpath([folder, p]) == folder
-        except ValueError:
-            inside = False
-        if not inside or not os.path.isfile(p):
-            # 贴图不在 PMX 记的位置：和转换时一样按文件名在模型文件夹里找（vrmio.TextureFinder）
-            with self.backend.lock:
-                finder = self.backend.finders.get(tok)
-                if finder is None:
-                    finder = self.backend.finders[tok] = vrmio.TextureFinder(folder)
-            p = finder.find(rel.rsplit("/", 1)[-1])[0] if rel.lower().endswith(vrmio.IMAGE_EXTS) else None
-            try:
-                inside = bool(p) and os.path.commonpath([folder, os.path.abspath(p)]) == folder
-            except ValueError:
-                inside = False
-            if not inside:
-                return self.send_error(404)
-        with open(p, "rb") as f:
-            data = f.read()
-        low = p.lower()
-        if low.endswith(".pmx"):
-            return self._send_bytes(data, "application/octet-stream")
-        if low.endswith(".tga"):                # MMDLoader 自己用 TGALoader 解
-            return self._send_bytes(data, "image/x-tga")
-        head = data[:8]
-        if head.startswith(b"\x89PNG"):
-            return self._send_bytes(data, "image/png")
-        if head.startswith(b"\xff\xd8\xff"):
-            return self._send_bytes(data, "image/jpeg")
-        if head.startswith(b"BM"):              # .bmp / .spa / .sph（球面贴图其实是 BMP）
-            return self._send_bytes(data, "image/bmp")
-        if head.startswith((b"GIF8", b"RIFF")):
-            return self._send_bytes(data, "image/gif" if head.startswith(b"GIF8") else "image/webp")
-        try:                                    # DDS 等浏览器不认的：现转 PNG
-            png = vrmio.decode_image(data)
-        except Exception:  # noqa: BLE001
-            png = None
-        if png:
-            return self._send_bytes(png, "image/png" if png[:4] == b"\x89PNG" else "image/jpeg")
-        return self._send_bytes(data, "application/octet-stream")
 
     def translate_path(self, path):
         p = urllib.parse.unquote(urllib.parse.urlsplit(path).path)
@@ -944,9 +1235,6 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json({"events": b.wait_events(after)})
         if u.path == "/api/ping":
             return self._json({})
-        if u.path.startswith("/model/"):
-            parts = u.path.split("/", 3)
-            return self._model_file(parts[2], parts[3] if len(parts) > 3 else "")
         if u.path.startswith("/file/"):
             tok = u.path.split("/")[2]
             p = b.tokens.get(tok)
@@ -1001,13 +1289,15 @@ class Handler(SimpleHTTPRequestHandler):
             b.stop()
             return self._json({})
         if route == "/api/preview":
-            return self._json(b.preview(body.get("id"), body.get("output")))
+            return self._json(b.preview(body.get("id"), body.get("output"), body.get("member")))
+        if route == "/api/archive/members":
+            return self._json(b.archive_members(body.get("id")))
         if route == "/api/open":
             return self._json({"ok": b.reveal(body.get("path"))})
         if route == "/api/tune":
             return self._json(b.tune_info(body.get("id"), body.get("model")))
         if route == "/api/tune/save":
-            return self._json(b.tune_save(body.get("id"), body.get("edits")))
+            return self._json(b.tune_save(body.get("id"), body.get("edits"), model=body.get("model")))
         if route == "/api/tune/thumb":
             return self._json(b.tune_thumb(body.get("id"), body.get("data"), bool(body.get("auto")), body.get("model")))
         if route == "/api/snapshot":

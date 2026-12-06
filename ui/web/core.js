@@ -7,6 +7,10 @@ export const $ = (id) => document.getElementById(id);
 export const S = {
   files: [], opts: {}, lang: 'zh_CN', busy: false, seq: 0, native: false, features: {}, appOut: '',
   current: null,        // file id shown in the preview
+  // metadata for the model currently shown in the preview
+  pv: { fid: null, member: null, source: null, model: null, optsSig: null, stale: false },
+  pendingKeepView: false, pendingOptsSig: null,
+  expanded: {},         // fid → boolean (override default expand state of multi-model archive list)
   logErrors: 0, progress: null, result: null,
   autoOpened: false,    // first file of a run already opened in the preview
   autoTune: false,      // open the tune panel by itself once the model on screen can be tuned

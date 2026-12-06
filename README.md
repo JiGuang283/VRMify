@@ -276,7 +276,7 @@ share. Run the unit tests before opening a pull request.
 ## License
 
 - VRMify is licensed under [GPL-3.0](LICENSE). Based on [SaraKale/Model-To-PMX](https://github.com/SaraKale/Model-To-PMX).
-- The preview uses [three.js](https://threejs.org/) and [three-vrm](https://github.com/pixiv/three-vrm) (MIT) and
-  ammo.js (zlib); see `ui/viewer/vendor/`.
+- The preview uses [three.js](https://threejs.org/) and [three-vrm](https://github.com/pixiv/three-vrm) (MIT);
+  see `ui/viewer/vendor/`.
 - **Make sure you're allowed to use a model before converting it.** Many MMD models forbid redistribution or
   modification, and the converted VRM is bound by the same terms.

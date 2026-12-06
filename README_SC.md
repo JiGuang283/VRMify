@@ -257,6 +257,5 @@ python tools/build_release.py                 # → dist/VRMify-v<版本>-win64.
 ## 许可
 
 - VRMify 使用 [GPL-3.0](LICENSE) 许可。基于 [SaraKale/Model-To-PMX](https://github.com/SaraKale/Model-To-PMX)。
-- 预览使用 [three.js](https://threejs.org/)、[three-vrm](https://github.com/pixiv/three-vrm)（MIT）和
-  ammo.js（zlib），见 `ui/viewer/vendor/`。
+- 预览使用 [three.js](https://threejs.org/) 和 [three-vrm](https://github.com/pixiv/three-vrm)（MIT），见 `ui/viewer/vendor/`。
 - **转换前请确认你有权使用这个模型。** 很多 MMD 模型禁止再分发或修改，转换后的 VRM 同样受这些条款约束。

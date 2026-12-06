@@ -2,8 +2,8 @@
 import { BONE_COLORS, Viewer } from '/viewer/viewer-core.js';
 import { $, S, api, errText, esc, t, toast } from './core.js';
 import { renderFiles } from './files.js';
-import { flushOpts } from './options.js';
-import { T, leaveTune, loadTune, springParams } from './tune.js';
+import { flushOpts, previewOptsSig } from './options.js';
+import { T, leaveTune, loadTune, modelOf, springParams } from './tune.js';
 
 export const viewer = new Viewer($('pv'));
 export let modelUrl = null;
@@ -11,40 +11,126 @@ export let modelUrl = null;
 viewer.onLoad = (info) => {
   fillPreviewPanels(info);
   fillLegend();
-  // reload after saving tune edits keeps the camera
-  if (S.keepView) { viewer.camera.position.copy(S.keepView.pos); viewer.controls.target.copy(S.keepView.tgt); viewer.controls.update(); S.keepView = null; }
-  else viewer.frame(document.querySelector('[data-frame].on').dataset.frame);
+  // reload after saving tune edits or refreshing preview keeps the camera normalized by model height
+  if (S.keepView) {
+    const h = viewer.height || 1;
+    viewer.camera.position.copy(S.keepView.pos).multiplyScalar(h);
+    viewer.controls.target.copy(S.keepView.tgt).multiplyScalar(h);
+    viewer.controls.update();
+    S.keepView = null;
+  } else viewer.frame(document.querySelector('[data-frame].on').dataset.frame);
   if (T.fid === S.current && T.info && T.info.ready && T.dirty) viewer.setSpringParams(springParams());
 };
 
 export function showBusy(text) { $('pvBusy').hidden = !text; $('pvBusyText').textContent = text || ''; }
 
-export async function previewFile(id, output) {
-  if (!leaveTune(id)) return;
-  S.current = id; renderFiles();
-  // the tune panel opens with the preview once there is something to tune (a converted / preview VRM),
-  // unless another panel (light / expressions / info) is open
-  S.autoTune = !openPanel();
-  loadTune();
-  await flushOpts();
-  const r = await api('/api/preview', output === undefined ? { id } : { id, output });
-  if (r.url) loadModel(r.url, r.name);
-  else if (r.pending) showBusy(t('pvMaking'));
-  else if (r.error) toast(errText(r.error, r.error_en));
+export function syncPreviewBar() {
+  const pv = S.pv, active = !!pv.fid && pv.fid === S.current;
+  const isTemp = active && pv.source === 'preview';
+  $('pvBadge').hidden = !isTemp;
+  const ref = $('pvRefresh');
+  ref.hidden = !(isTemp && pv.stale);
+  ref.title = t('pvRefreshTip');
 }
 
-export async function loadModel(url, name, keepView) {
+export function syncPreviewStale() {
+  if (S.pv.fid !== S.current || S.pv.source !== 'preview') return;
+  const stale = !!S.pv.optsSig && S.pv.optsSig !== previewOptsSig();
+  if (S.pv.stale !== stale) {
+    S.pv.stale = stale;
+    syncPreviewBar();
+  }
+}
+
+function modelForRequest(id, o) {
+  const f = S.files.find((x) => x.id === id);
+  if (o.member && f && f.members) {
+    const m = f.members.find((x) => x.rel === o.member || x.name === o.member);
+    if (m) return m.name;
+  }
+  if (o.output !== undefined && f && f.outputs[o.output]) return modelOf(f.outputs[o.output].name);
+  return id === S.current ? S.pv.model : null;
+}
+
+export async function previewFile(id, opts) {
+  const o = typeof opts === 'number' ? { output: opts } : (opts || {});
+  if (!leaveTune(id, modelForRequest(id, o))) return;
+  const sameFile = (id === S.current);
+  S.current = id;
+  if (!sameFile) {
+    S.pv = { fid: id, member: o.member ?? null, source: null, model: null, optsSig: null, stale: false };
+    syncPreviewBar();
+  } else if (o.member !== undefined) {
+    S.pv.member = o.member;
+  }
+  renderFiles();
+  // the tune panel opens with the preview once there is a VRM to tune, unless another panel is open
+  if (!openPanel()) S.autoTune = true;
+  if (!sameFile) loadTune();
+  await flushOpts();
+  const reqSig = previewOptsSig();
+  const body = { id };
+  if (o.output !== undefined) body.output = o.output;
+  if (o.member !== undefined && o.member !== null) body.member = o.member;
+  const r = await api('/api/preview', body);
+  if (id !== S.current) return;
+  if (r.url) {
+    S.pendingKeepView = false;
+    S.pendingOptsSig = null;
+    await loadModel(r.url, r.name, !!o.keepView, { ...r, optsSig: reqSig });
+  } else if (r.pending) {
+    S.pendingKeepView = !!o.keepView;
+    S.pendingOptsSig = reqSig;
+    const f = S.files.find((x) => x.id === id);
+    showBusy(t(f && f.container && !f.members ? 'pvExtracting' : 'pvMaking'));
+  } else if (r.error) {
+    S.pendingKeepView = false;
+    S.pendingOptsSig = null;
+    showBusy(null);
+    toast(errText(r.error, r.error_en));
+  }
+}
+
+let loadSeq = 0;
+export async function loadModel(url, name, keepView, meta) {
+  const seq = ++loadSeq;
   showBusy(t('pvLoading'));
-  S.keepView = keepView && viewer.loaded ? { pos: viewer.camera.position.clone(), tgt: viewer.controls.target.clone() } : null;
+  if (keepView && viewer.loaded) {
+    const h = viewer.height || 1;
+    S.keepView = { pos: viewer.camera.position.clone().divideScalar(h), tgt: viewer.controls.target.clone().divideScalar(h) };
+  } else S.keepView = null;
   try {
-    await viewer.loadUrl(url, name);
+    const info = await viewer.loadUrl(url, name);
+    if (!info || seq !== loadSeq) return;
     modelUrl = url;
+    if (meta) {
+      const source = meta.source || 'output';
+      const optsSig = source === 'preview' ? (meta.optsSig || previewOptsSig()) : null;
+      S.pv = {
+        fid: S.current,
+        member: 'member' in meta ? meta.member : null,
+        source,
+        model: meta.model || modelOf(url) || modelOf(name),
+        optsSig,
+        stale: source === 'preview' && !!optsSig && optsSig !== previewOptsSig(),
+      };
+      const f = S.files.find((x) => x.id === S.current);
+      if (f && S.pv.member) f.active_member = S.pv.member;
+    } else {
+      S.pv.stale = S.pv.source === 'preview' && !!S.pv.optsSig && S.pv.optsSig !== previewOptsSig();
+    }
     $('pvEmpty').hidden = true;
     $('pvHint').hidden = false;
     $('pvTitle').textContent = name;
+    $('pvTitle').title = name;
+    syncPreviewBar();
+    renderFiles();
     if (!T.dirty) loadTune();         // the Tune panel shows the model on screen (an archive can hold several)
-  } catch (e) { toast(t('pvFailed', { err: e.message })); }
-  showBusy(null);
+  } catch (e) {
+    if (seq !== loadSeq) return;
+    toast(t('pvFailed', { err: e.message }));
+  }
+  if (seq === loadSeq) showBusy(null);
 }
 
 // ---- side column: one panel at a time; the preview narrows instead of being covered
@@ -73,15 +159,11 @@ for (const [p, btn] of Object.entries(PANELS)) {
 // ---- info + expression panels
 export function fillPreviewPanels(info) {
   if (!info) return;
-  const rows = info.spec === 'PMX'
-    ? [[t('iFormat'), 'PMX'], [t('iHeight'), info.height.toFixed(1) + t('iMmdUnit')], [t('iTris'), info.triangles.toLocaleString()],
-      [t('iMats'), info.materials], [t('iTex'), info.textures], [t('iMorphs'), info.expressions.length],
-      [t('iPhysics'), info.rigidBodies ? t('iRigid', { r: info.rigidBodies, j: info.constraints }) + (info.physics ? '' : t('iOff')) : '—']]
-    : [['VRM', info.spec], [t('iHeight'), info.height.toFixed(2) + ' m'], [t('iHumanoid'), info.humanBones],
-      [t('iTris'), info.triangles.toLocaleString()], [t('iMats'), info.materials], [t('iTex'), info.textures],
-      [t('iExpr'), info.expressions.length], ['SpringBone', info.springs ? t('iChains', { n: info.springs, j: info.joints }) : '—'],
-      [t('iColliders'), info.colliders]];
-  if (info.bones) rows.splice(info.spec === 'PMX' ? 1 : 2, 0, [t('iBones'), t('iBonesV', { n: info.bones.total, u: info.bones.unused })]);
+  const rows = [['VRM', info.spec], [t('iHeight'), info.height.toFixed(2) + ' m'], [t('iHumanoid'), info.humanBones],
+    [t('iTris'), info.triangles.toLocaleString()], [t('iMats'), info.materials], [t('iTex'), info.textures],
+    [t('iExpr'), info.expressions.length], ['SpringBone', info.springs ? t('iChains', { n: info.springs, j: info.joints }) : '—'],
+    [t('iColliders'), info.colliders]];
+  if (info.bones) rows.splice(2, 0, [t('iBones'), t('iBonesV', { n: info.bones.total, u: info.bones.unused })]);
   $('infoList').innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('');
   const box = $('exprList'); box.innerHTML = '';
   for (const e of info.expressions) {
@@ -106,6 +188,10 @@ const segClick = (id, attr, fn) => $(id).addEventListener('click', (e) => {
   fn(b.getAttribute(attr));
 });
 segClick('frameSeg', 'data-frame', (k) => viewer.frame(k));
+$('pvRefresh').onclick = () => {
+  if (!S.current) return;
+  previewFile(S.current, { member: S.pv.member || S.pv.model || undefined, keepView: true });
+};
 // R / Home: back to the selected framing (not while typing in a field)
 document.addEventListener('keydown', (e) => {
   if (e.ctrlKey || e.metaKey || e.altKey || e.target.closest('input, textarea, select, [contenteditable]')) return;
@@ -117,7 +203,7 @@ $('pvSpring').addEventListener('change', () => viewer.setSpring($('pvSpring').ch
 
 // ---- skeleton overlay: bones coloured by role, legend with counts, name + parent of the bone under the pointer
 const BONE_KINDS = ['humanoid', 'weighted', 'spring', 'control', 'unused'];
-const kindLabel = (k) => t({ humanoid: viewer.kind === 'pmx' ? 'bHumanoidPmx' : 'bHumanoid', weighted: 'bWeighted',
+const kindLabel = (k) => t({ humanoid: 'bHumanoid', weighted: 'bWeighted',
   spring: 'bSpring', control: 'bControl', unused: 'bUnused' }[k]);
 function fillLegend() {
   const on = $('pvBones').checked && viewer.loaded;

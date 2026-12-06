@@ -1,7 +1,7 @@
-// File list: add / remove, per-file status and outputs, drag & drop.
+// File list: add / remove, per-file status, multi-model archive directory and outputs, drag & drop.
 import { $, S, api, esc, pick, t, toast } from './core.js';
-import { loadModel, previewFile } from './preview.js';
-import { T, leaveTune, loadTune } from './tune.js';
+import { modelUrl, previewFile } from './preview.js';
+import { modelOf } from './tune.js';
 
 const fmtSize = (n) => n > 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
 
@@ -16,22 +16,71 @@ export function renderFiles() {
       <span class="name" title="${esc(f.path)} · ${fmtSize(f.size)}">${esc(f.name)}</span>
       ${f.tuned ? `<span class="chip tuned" title="${esc(t('tuned'))}">✎</span>` : ''}<span class="chip ${f.status}">${t('st_' + f.status)}</span>
       ${btn('preview', '👁', 'preview')}${btn('reveal', '📂', 'reveal')}${btn('remove', '✕', 'remove')}</div>`;
-    if (f.outputs.length) {
+
+    const multi = Array.isArray(f.members) && f.members.length >= 2;
+    let extraOuts = f.outputs;
+    if (multi) {
+      const outByName = new Map(f.outputs.map((o) => [modelOf(o.name), o]));
+      const memberNames = new Set(f.members.map((m) => m.name));
+      extraOuts = f.outputs.filter((o) => !memberNames.has(modelOf(o.name)));
+      const baseCounts = {};
+      for (const m of f.members) {
+        const b = m.rel.split('/').pop();
+        baseCounts[b] = (baseCounts[b] || 0) + 1;
+      }
+      const open = f.id in S.expanded ? S.expanded[f.id] : (f.members.length <= 6);
+      const wrap = document.createElement('div'); wrap.className = 'members';
+      wrap.innerHTML = `<div class="members-head" data-act="toggle-members"><span>${open ? '▾' : '▸'}</span><span>${esc(t('archiveModels', { n: f.members.length }))}</span></div>`;
+      if (open) {
+        const list = document.createElement('div'); list.className = 'members-list';
+        for (const m of f.members) {
+          const out = outByName.get(m.name);
+          const base = m.rel.split('/').pop();
+          const label = baseCounts[base] > 1 ? m.rel : base;
+          const active = f.id === S.current && (S.pv.member === m.rel || (!S.pv.member && S.pv.model === m.name));
+          const skipped = f.status === 'done' && !out;
+          const row = document.createElement('div');
+          row.className = 'member' + (active ? ' active' : '') + (skipped ? ' skipped' : '');
+          row.dataset.member = m.rel;
+          row.title = out ? out.path : `${m.rel} · ${fmtSize(m.size)}`;
+          row.innerHTML = (out ? '<span class="m-dot"></span>' : '') +
+            `<span class="m-name">${esc(label)}</span>` +
+            `<span class="m-meta">${skipped ? esc(t('memberSkipped')) : fmtSize(m.size)}</span>`;
+          list.append(row);
+        }
+        wrap.append(list);
+      }
+      li.append(wrap);
+    }
+    if (extraOuts.length) {
       const d = document.createElement('div'); d.className = 'outs';
-      d.innerHTML = t('outputs') + '：' + f.outputs.map((o, k) => `<a data-out="${k}" title="${esc(o.path)}">${esc(o.name)}</a>`).join('');
+      d.innerHTML = t('outputs') + '：' + extraOuts.map((o) => {
+        const k = f.outputs.indexOf(o);
+        const active = f.id === S.current && (o.url ? o.url === modelUrl : S.pv.model === modelOf(o.name));
+        return `<a data-out="${k}" class="${active ? 'active' : ''}" title="${esc(o.path)}">${esc(o.name)}</a>`;
+      }).join('');
       li.append(d);
     }
     if (f.error) { const d = document.createElement('div'); d.className = 'err'; d.textContent = pick(f.error, f.error_en); li.append(d); }
     if (f.status === 'skipped') { const d = document.createElement('div'); d.className = 'note'; d.textContent = t('skippedNote'); li.append(d); }
     li.addEventListener('click', (e) => {
-      const act = e.target.dataset.act, out = e.target.dataset.out;
-      if (act === 'remove') api('/api/remove', { ids: [f.id] });
-      else if (act === 'reveal') api('/api/open', { path: f.outputs.length ? f.outputs[f.outputs.length - 1].path : f.path });
-      else if (out !== undefined) {
-        const o = f.outputs[+out];
-        if (!leaveTune(f.id)) return;
-        if (o.url) { S.current = f.id; renderFiles(); loadModel(o.url, o.name); if (!T.dirty) loadTune(); }
-        else if (o.previewable) previewFile(f.id, +out);
+      const actEl = e.target.closest('[data-act]');
+      const act = actEl ? actEl.dataset.act : undefined;
+      const memEl = e.target.closest('[data-member]');
+      const outEl = e.target.closest('[data-out]');
+      if (act === 'toggle-members') {
+        const cur = f.id in S.expanded ? S.expanded[f.id] : (f.members.length <= 6);
+        S.expanded[f.id] = !cur; renderFiles();
+      } else if (act === 'remove') api('/api/remove', { ids: [f.id] });
+      else if (act === 'reveal') {
+        const activeOut = f.id === S.current && S.pv.model && f.outputs.find((o) => modelOf(o.name) === S.pv.model);
+        const p = activeOut ? activeOut.path : (f.outputs.length ? f.outputs[f.outputs.length - 1].path : f.path);
+        api('/api/open', { path: p });
+      } else if (memEl) {
+        previewFile(f.id, { member: memEl.dataset.member });
+      } else if (outEl) {
+        const k = +outEl.dataset.out, o = f.outputs[k];
+        if (o.previewable || o.url) previewFile(f.id, { output: k });
         else api('/api/open', { path: o.path });
       } else previewFile(f.id);
     });

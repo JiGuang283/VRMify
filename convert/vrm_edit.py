@@ -450,9 +450,25 @@ def _add_thumb(g, bin_data, png, is1):
     return bytes(bin_data), thumb
 
 
+_MODEL_FIELDS = ("title", "expressions", "intensity", "lookAt", "spring")
+
+
 def model_key(path):
-    """缩略图按模型存的键：VRM 文件名去掉扩展名。"""
+    """缩略图 / 按模型调整的键：VRM 文件名去掉扩展名。"""
     return os.path.splitext(os.path.basename(path))[0]
+
+
+def for_model(edits, model):
+    """取出某个模型（model_key）要套用的调整：有按模型存的用它的，否则沿用顶层（兼容旧版和单模型文件）。"""
+    edits = edits or {}
+    models = edits.get("models")
+    if model and isinstance(models, dict) and model in models:
+        out = dict(models[model] or {})
+        for k in ("thumbnails", "thumbnail", "thumbnail_auto"):
+            if k in edits:
+                out[k] = edits[k]
+        return out
+    return {k: v for k, v in edits.items() if k != "models"}
 
 
 def thumb_for(edits, path):
@@ -464,6 +480,9 @@ def thumb_for(edits, path):
 def is_empty(edits):
     if not edits:
         return True
+    models = edits.get("models")
+    if isinstance(models, dict) and any(not is_empty(m) for m in models.values()):
+        return False
     sp = edits.get("spring") or {}
     neutral_spring = (_num(sp.get("stiffness"), 1.0) == 1.0 and _num(sp.get("drag"), 1.0) == 1.0
                       and _num(sp.get("gravity"), 0.0) == 0.0
@@ -482,7 +501,7 @@ def apply(path, edits, out_path=None):
     ext = g.get("extensions", {})
     if "VRMC_vrm" not in ext and "VRM" not in ext:
         raise ValueError("不是 VRM 文件")
-    edits = edits or {}
+    edits = for_model(edits, model_key(path))
     empty = is_empty(edits)
     b = _base(g, create=not empty)
     if b is None:                       # 从没调过、这次也没有调整

@@ -10,10 +10,10 @@
 步骤（数据目录用临时文件夹，不碰本机的 settings.json / edits.json）：
   1. 用 tests/synth.py 合成 PMX，再做出 zip、FBX、unitypackage 三种输入；
   2. `VRMify.exe --no-open --port N` 启动，等 /api/ping；
-  3. 版本号要和 ui/version.py 一致；页面、预览组件、three.js / three-vrm / ammo.js 都能取到；
+  3. 版本号要和 ui/version.py 一致；页面、预览组件、three.js / three-vrm 都能取到；
   4. 加入四个文件 → 转换 → 等转换结束：每个都成功、各出一个 VRM，日志里没有错误；
   5. 每个 VRM 过 tools/qa/check_vrm（装了 jsonschema 时含官方 Schema）；
-  6. 预览（PMX 原生预览、VRM 文件）和调整面板的接口能用。
+  6. 预览（临时 VRM、正式 VRM）和调整面板的接口能用。
 有任何一项失败退出码为 1，exe 的输出打印在最后。GitHub Actions 的 release.yml 打包后会跑它。
 """
 import argparse
@@ -36,8 +36,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 APP = "VRMify"
 STATIC = ["/", "/app.js", "/core.js", "/files.js", "/options.js", "/run.js", "/preview.js", "/tune.js", "/layout.js", "/i18n.js", "/viewer/viewer-core.js", "/viewer/vendor/three/three.module.min.js",
-          "/viewer/vendor/three-vrm/three-vrm.module.min.js", "/viewer/vendor/three/addons/libs/ammo.wasm.js",
-          "/viewer/vendor/three/addons/loaders/MMDLoader.js"]
+          "/viewer/vendor/three-vrm/three-vrm.module.min.js"]
 
 
 class Failed(Exception):
@@ -157,12 +156,23 @@ def run(exe, inputs, tmp, report, timeout):
             raise Failed("加入了 %d 个文件，应为 %d（%s）" % (len(ids), len(inputs), kinds))
         report("加入 %s" % " / ".join(kinds))
 
-        # 没转换之前，PMX 的预览是原生预览：/model/… 直接给 PMX 文件
+        # 没转换之前，PMX 预览会先快速转一份临时 VRM：/file/… 返回 glTF
         pmx_id = next(i for i in ids if files[i]["kind"] == "pmx")
+        pv_seq = c.json("/api/state")["seq"]
         pv = c.json("/api/preview", {"id": pmx_id})
+        if pv.get("pending"):
+            pv_end = time.time() + timeout
+            while time.time() < pv_end:
+                for ev in c.json("/api/events?after=%d" % pv_seq, timeout=30)["events"]:
+                    pv_seq = max(pv_seq, ev["seq"])
+                    if ev.get("type") == "preview" and ev.get("file") == pmx_id:
+                        pv = ev
+                        break
+                if pv.get("url") or pv.get("error"):
+                    break
         code, body = c.get(pv.get("url") or "/missing")
-        if code != 200 or not body.startswith(b"PMX "):
-            raise Failed("PMX 原生预览取不到：%s" % pv)
+        if code != 200 or not body.startswith(b"glTF"):
+            raise Failed("临时 VRM 预览取不到：%s" % pv)
 
         seq = c.json("/api/state")["seq"]
         if not c.json("/api/convert", {"ids": []}).get("started"):
@@ -212,7 +222,7 @@ def run(exe, inputs, tmp, report, timeout):
         tune = c.json("/api/tune", {"id": pmx_id})
         if tune.get("error") or not tune.get("expressions"):
             raise Failed("调整面板的接口异常：%s" % str(tune)[:300])
-        report("预览（PMX / VRM）和调整面板接口正常")
+        report("预览（临时 / 正式 VRM）和调整面板接口正常")
         if proc.poll() is not None:
             raise Failed("exe 中途退出了（退出码 %s）" % proc.returncode)
     finally:

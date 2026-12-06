@@ -6,10 +6,10 @@
 //   layout.js   drag handles for the column widths
 import { $, S, api, errText, esc, pick, t, toast } from './core.js';
 import { renderFiles } from './files.js';
-import { applyOptsToForm, renderOutFolder, syncDependents } from './options.js';
+import { applyOptsToForm, renderOutFolder, setOnOptsChange, syncDependents } from './options.js';
 import { appendLog, relocalizeLog, renderStatus } from './run.js';
 import { applyLayout } from './layout.js';
-import { fillPreviewPanels, loadModel, previewFile, showBusy, viewer } from './preview.js';
+import { fillPreviewPanels, loadModel, previewFile, showBusy, syncPreviewBar, syncPreviewStale, viewer } from './preview.js';
 import { T, loadTune, renderTune } from './tune.js';
 import { queueThumb, setOnThumb } from './thumbs.js';
 
@@ -22,9 +22,11 @@ function applyLang() {
   $('fileList').dataset.empty = t('empty');
   renderModeNote();
   renderStatus(); renderOutFolder(); syncDependents(); relocalizeLog();
+  syncPreviewBar();
   fillPreviewPanels(viewer.info);
   if (!$('tunePanel').hidden) renderTune();
 }
+setOnOptsChange(syncPreviewStale);
 // why the app runs in the browser instead of its own window (ui/app.py), with what still works there
 function renderModeNote() {
   const n = S.modeNote, box = $('modeNote');
@@ -43,6 +45,10 @@ async function loadState() {
   const st = await api('/api/state');
   Object.assign(S, { files: st.files, opts: st.opts, lang: st.lang, busy: st.busy, seq: st.seq, native: st.native,
     features: st.features || {}, appOut: st.app_out || '', ui: st.ui || {}, modeNote: st.mode_note || null });
+  if (S.current && !S.files.some((f) => f.id === S.current)) {
+    S.current = null;
+    S.pv = { fid: null, member: null, source: null, model: null, optsSig: null, stale: false };
+  }
   applyLayout();
   $('ver').textContent = st.version ? 'v' + st.version : '';
   applyOptsToForm();
@@ -62,19 +68,30 @@ function handleEvent(ev) {
     if (ev.file.status === 'done' && was !== 'done' && ev.file.outputs.some((o) => o.url || o.previewable)) {
       const first = !S.autoOpened && !(T.dirty && T.fid === S.current && ev.file.id !== S.current);
       if (first) S.autoOpened = true;
-      if (first || ev.file.id === S.current) previewFile(ev.file.id);
+      if (first || ev.file.id === S.current) {
+        const same = ev.file.id === S.current;
+        previewFile(ev.file.id, same ? { member: S.pv.member ?? undefined, keepView: true } : undefined);
+      }
     }
   } else if (ev.type === 'files') loadState();
-  else if (ev.type === 'busy') {
+  else if (ev.type === 'members') {
+    const f = S.files.find((x) => x.id === ev.file);
+    if (f && ev.members) { f.members = ev.members; renderFiles(); }
+    else if (ev.error && ev.file === S.current) { showBusy(null); toast(t('pvFailed', { err: errText(ev.error, ev.error_en) })); }
+  } else if (ev.type === 'busy') {
     S.busy = ev.busy;
     if (ev.busy) S.autoOpened = false;
     else { S.progress = null; S.result = { done: ev.done, failed: ev.failed, skipped: ev.skipped || 0 }; }
     renderStatus();
   } else if (ev.type === 'progress') { S.progress = ev; renderStatus(); }
-  else if (ev.type === 'preview_busy') { if (ev.file === S.current) showBusy(t('pvMaking')); }
-  else if (ev.type === 'preview') {
+  else if (ev.type === 'preview_busy') {
+    if (ev.file === S.current) showBusy(t(ev.stage === 'extract' ? 'pvExtracting' : 'pvMaking'));
+  } else if (ev.type === 'preview') {
     if (ev.file !== S.current) return;
-    if (ev.error) { showBusy(null); toast(t('pvFailed', { err: errText(ev.error, ev.error_en) })); } else { loadModel(ev.url, ev.name); loadTune(); }
+    const keep = S.pendingKeepView, optsSig = S.pendingOptsSig;
+    S.pendingKeepView = false; S.pendingOptsSig = null;
+    if (ev.error) { showBusy(null); toast(t('pvFailed', { err: errText(ev.error, ev.error_en) })); }
+    else loadModel(ev.url, ev.name, keep, { ...ev, optsSig });
   }
 }
 

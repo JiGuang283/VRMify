@@ -450,81 +450,6 @@ class WindowFallbackTest(unittest.TestCase):
         self.assertIsInstance(app._webview2_ok(), bool)
 
 
-class ModelRouteTest(unittest.TestCase):
-    """/model/<token>/<相对路径>：PMX 原生预览读模型和贴图的接口。"""
-
-    @classmethod
-    def setUpClass(cls):
-        cls.backend, cls.srv, cls.url = server.serve(0)
-        cls.tmp = tempfile.mkdtemp(prefix="m2v_route_")
-        cls.folder = os.path.join(cls.tmp, "模型")
-        os.makedirs(os.path.join(cls.folder, "tex"))
-        with open(os.path.join(cls.folder, "a.pmx"), "wb") as f:
-            f.write(b"PMX " + bytes([0, 0, 0, 64]))
-        with open(os.path.join(cls.folder, "tex", "s.spa"), "wb") as f:
-            f.write(b"BM" + bytes(60))
-        with open(os.path.join(cls.tmp, "secret.txt"), "w") as f:
-            f.write("outside")
-        try:
-            from PIL import Image
-            Image.new("RGB", (4, 4), (255, 0, 0)).save(os.path.join(cls.folder, "tex", "c.dds"))
-            cls.dds = True
-        except Exception:  # noqa: BLE001
-            cls.dds = False
-        cls.base = cls.url.rstrip("/") + cls.backend.dir_url(os.path.join(cls.folder, "a.pmx")).rsplit("/", 1)[0]
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.srv.shutdown()
-        cls.srv.server_close()
-        cls.backend.close()
-
-    def get(self, path):
-        import urllib.error
-        import urllib.request
-        try:
-            with urllib.request.urlopen(self.base + "/" + path) as r:
-                return r.status, r.headers.get("Content-Type"), r.read()
-        except urllib.error.HTTPError as e:
-            e.close()
-            return e.code, None, b""
-
-    def test_files(self):
-        st, ct, data = self.get("a.pmx")
-        self.assertEqual((st, data[:4]), (200, b"PMX "))
-        st, ct, _ = self.get("tex/s.spa")
-        self.assertEqual((st, ct), (200, "image/bmp"))           # 球面贴图其实是 BMP
-        st, ct, _ = self.get("tex%5Cs.spa")                       # PMX 里写的是反斜杠路径
-        self.assertEqual(st, 200)
-        if self.dds:
-            st, ct, data = self.get("tex/c.dds")
-            self.assertEqual((st, ct, data[:4]), (200, "image/png", bytes([0x89]) + b"PNG"))
-
-    def test_moved_texture(self):
-        """PMX 记的位置没有、文件夹里别处有同名贴图：和转换时一样按文件名找到。"""
-        deep = os.path.join(self.folder, "sub", "deep")
-        os.makedirs(deep, exist_ok=True)
-        with open(os.path.join(deep, "moved.png"), "wb") as f:
-            f.write(bytes([0x89]) + b"PNG\r\n\x1a\n")
-        self.assertEqual(self.get("moved.png")[:2], (200, "image/png"))
-        self.assertEqual(self.get("textures/moved.png")[0], 200)
-        self.assertEqual(self.get("nothere.png")[0], 404)
-
-    def test_outside_refused(self):
-        self.assertEqual(self.get("../secret.txt")[0], 404)
-        self.assertEqual(self.get("%2E%2E/secret.txt")[0], 404)
-        self.assertEqual(self.get("missing.png")[0], 404)
-        import urllib.error
-        import urllib.request
-        with self.assertRaises(urllib.error.HTTPError) as cm:
-            urllib.request.urlopen(self.url + "model/nosuchtoken/a.pmx")
-        cm.exception.close()
-
-
-if __name__ == "__main__":
-    unittest.main()
-
-
 class UploadTest(unittest.TestCase):
     """浏览器模式：拖入 / 选择的文件传到临时文件夹再加入列表。"""
 
@@ -586,4 +511,255 @@ class UploadTest(unittest.TestCase):
         logs = [e["msg"] for s, e in self.backend.events if s > after and e["type"] == "log"]
         self.assertTrue(any("单独.pmx" in m and "贴图" in m for m in logs), logs)
         self.assertTrue(all(logtext.to_en(m) for m in logs))
+
+
+class ArchivePreviewTest(unittest.TestCase):
+    """统一 VRM 预览、多模型压缩包目录、单模型按需预览、解压缓存 LRU 与按模型调整隔离。"""
+
+    def setUp(self):
+        import shutil
+        self._shutil = shutil
+        self.tmp = tempfile.mkdtemp(prefix="m2v_arch_")
+        self.patches = [
+            mock.patch.object(server, "SETTINGS", os.path.join(self.tmp, "settings.json")),
+            mock.patch.object(server, "EDITS", os.path.join(self.tmp, "edits.json")),
+            mock.patch.object(server, "EDITS_DIR", os.path.join(self.tmp, "edits")),
+        ]
+        for p in self.patches:
+            p.start()
+        self.b = server.Backend()
+
+    def tearDown(self):
+        self.b.close()
+        for p in self.patches:
+            p.stop()
+        self._shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def wait_idle(self):
+        import time
+        for _ in range(500):
+            with self.b.lock:
+                if not self.b.preview_jobs and not self.b.extract_jobs:
+                    return
+            time.sleep(0.01)
+        self.fail("background preview / extract job did not finish")
+
+    def _make_zip(self, name, entries):
+        import zipfile
+        path = os.path.join(self.tmp, name)
+        with zipfile.ZipFile(path, "w") as zf:
+            for rel, data in entries.items():
+                zf.writestr(rel, data)
+        return path
+
+    def test_loose_pmx_vrm_preview_and_formal_switch(self):
+        """散装 PMX：未转换生成临时 VRM 并缓存；转换后直接返回正式输出 VRM；只转 PMX 输出同样转临时 VRM 预览。"""
+        pmx = os.path.join(self.tmp, "hero.pmx")
+        with open(pmx, "wb") as f:
+            f.write(b"PMX ")
+        self.b.add_paths([pmx])
+        fid = next(iter(self.b.files))
+        calls = []
+
+        def fake_conv(src, opts, log=None, out_dir=None, edits=None):
+            calls.append(src)
+            stem = os.path.splitext(os.path.basename(src))[0]
+            out = os.path.join(out_dir, stem + ".vrm")
+            with open(out, "wb") as fh:
+                fh.write(b"glTF")
+            return [out]
+
+        with mock.patch.object(server.pipeline, "convert_file", fake_conv):
+            self.assertEqual(self.b.preview(fid), {"pending": True})
+            self.wait_idle()
+            pv = [e for _, e in self.b.events if e["type"] == "preview"][-1]
+            self.assertEqual((pv["source"], pv["name"], pv["model"]), ("preview", "hero.vrm", "hero"))
+            self.assertTrue(pv["url"].startswith("/file/"))
+            # 同设置再次点预览直接命中缓存
+            r_hit = self.b.preview(fid)
+            self.assertEqual((r_hit["source"], r_hit["name"]), ("preview", "hero.vrm"))
+            self.assertEqual(len(calls), 1)
+            # 只转 PMX 的输出：点输出仍按临时 VRM 预览
+            out_pmx = os.path.join(self.tmp, "exported.pmx")
+            with open(out_pmx, "wb") as fh:
+                fh.write(b"PMX ")
+            self.b.files[fid].update(status="done", outputs=self.b._outputs([out_pmx]))
+            self.assertEqual(self.b.preview(fid, output=0), {"pending": True})
+            self.wait_idle()
+            self.assertEqual(calls[-1], out_pmx)
+
+        # 正式 VRM 输出：直接返回正式文件，不触发临时转换
+        formal = os.path.join(self.tmp, "hero.vrm")
+        with open(formal, "wb") as f:
+            f.write(b"glTF")
+        self.b.files[fid].update(status="done", outputs=self.b._outputs([formal]))
+        r_out = self.b.preview(fid)
+        self.assertEqual((r_out["source"], r_out["name"], r_out["model"]), ("output", "hero.vrm", "hero"))
+
+    def test_archive_directory_and_single_member_preview(self):
+        """多模型压缩包：解压一次列出目录；每次只转当前选中的单个模型，切回已预览成员秒命中缓存。"""
+        z = self._make_zip("pack.zip", {
+            "models/a.pmx": b"PMX " + b"A" * 2048,
+            "models/b.pmx": b"PMX " + b"B" * 4096,
+        })
+        self.b.add_paths([z])
+        fid = next(iter(self.b.files))
+
+        scan_calls = []
+        real_scan = server.pipeline.scan_container
+
+        def spy_scan(*a, **kw):
+            scan_calls.append(a[0])
+            return real_scan(*a, **kw)
+
+        conv_members = []
+
+        def fake_member(member, out_dir, opts=None, log=None, edits=None):
+            conv_members.append(member["rel"])
+            out = os.path.join(out_dir, member["name"] + ".vrm")
+            with open(out, "wb") as fh:
+                fh.write(b"glTF")
+            return [out]
+
+        with mock.patch.object(server.pipeline, "scan_container", spy_scan), \
+                mock.patch.object(server.pipeline, "convert_member", fake_member):
+            # 首次预览：解压列出目录，仅转换默认成员（最大的 models/b.pmx）
+            self.assertEqual(self.b.preview(fid), {"pending": True})
+            self.wait_idle()
+            self.assertEqual(len(scan_calls), 1)
+            self.assertEqual(conv_members, ["models/b.pmx"])
+            mems = self.b.archive_members(fid)
+            self.assertTrue(mems["ready"])
+            self.assertEqual([m["rel"] for m in mems["members"]], ["models/a.pmx", "models/b.pmx"])
+            pv_b = [e for _, e in self.b.events if e["type"] == "preview"][-1]
+            self.assertEqual((pv_b["source"], pv_b["member"], pv_b["model"], pv_b["name"]),
+                             ("preview", "models/b.pmx", "b", "b.vrm"))
+            # 此时 a 尚未预览，tune_info(a) 不应误借 b 的 VRM
+            self.assertFalse(self.b.tune_info(fid, model="a")["ready"])
+            # 切到 a.pmx：命中解压缓存，只转 models/a.pmx 这单个模型
+            self.assertEqual(self.b.preview(fid, member="models/a.pmx"), {"pending": True})
+            self.wait_idle()
+            self.assertEqual(len(scan_calls), 1)
+            self.assertEqual(conv_members, ["models/b.pmx", "models/a.pmx"])
+            # 切回 b.pmx：直接命中 VRM 预览缓存，不重复解压也不重复转换
+            rb = self.b.preview(fid, member="models/b.pmx")
+            self.assertEqual((rb["source"], rb["member"], rb["model"]), ("preview", "models/b.pmx", "b"))
+            self.assertEqual(len(scan_calls), 1)
+            self.assertEqual(len(conv_members), 2)
+            # _tune_targets 同时包含两个已预览成员的临时 VRM
+            self.assertEqual(sorted(os.path.basename(p) for p in self.b._tune_targets(self.b.files[fid])),
+                             ["a.vrm", "b.vrm"])
+
+    def test_extract_lru_eviction_and_remove_cleanup(self):
+        """解压缓存超过 _EXTRACT_KEEP 时按 LRU 清理最旧的临时目录但保留 members 元数据；remove 时清理全部临时文件。"""
+        fids = []
+        for i in range(server._EXTRACT_KEEP + 1):
+            z = self._make_zip("z%d.zip" % i, {"m%d.pmx" % i: b"PMX " + b"x" * 16})
+            fids.extend(self.b.add_paths([z]))
+        dirs = []
+        for fid in fids:
+            self.b.archive_members(fid)
+            self.wait_idle()
+            dirs.append(self.b.files[fid]["extract"]["dir"])
+        # 最早解压的第 0 个目录被回收，但 members 清单仍在；其余保留
+        self.assertFalse(os.path.isdir(dirs[0]))
+        self.assertNotIn("extract", self.b.files[fids[0]])
+        self.assertEqual(len(self.b.files[fids[0]]["members"]), 1)
+        for d in dirs[1:]:
+            self.assertTrue(os.path.isdir(d))
+
+        def fake_member(member, out_dir, opts=None, log=None, edits=None):
+            out = os.path.join(out_dir, member["name"] + ".vrm")
+            with open(out, "wb") as fh:
+                fh.write(b"glTF")
+            return [out]
+
+        # 点第 0 个预览会按需重新解压并生成临时 VRM
+        with mock.patch.object(server.pipeline, "convert_member", fake_member):
+            self.assertEqual(self.b.preview(fids[0]), {"pending": True})
+            self.wait_idle()
+        self.assertTrue(os.path.isdir(self.b.files[fids[0]]["extract"]["dir"]))
+        # remove 后彻底删掉该文件的临时目录
+        tmp_dir = os.path.join(self.b.tmp, fids[0])
+        self.assertTrue(os.path.isdir(tmp_dir))
+        self.b.remove([fids[0]])
+        self.assertFalse(os.path.exists(tmp_dir))
+
+    def test_per_model_tune_isolation(self):
+        """多模型压缩包：对模型 a 与 b 分别保存调整，互不串扰且各自只写进自己的 VRM。"""
+        from convert import pmx2vrm
+        from formats import vrmio
+        from tests import synth
+        pmx = synth.build(os.path.join(self.tmp, "src"))
+        z = self._make_zip("multi.zip", {"a.pmx": b"PMX ", "b.pmx": b"PMX "})
+        self.b.add_paths([z])
+        fid = next(iter(self.b.files))
+        vrms = [os.path.join(self.tmp, n + ".vrm") for n in ("a", "b")]
+        for v in vrms:
+            pmx2vrm.convert(pmx, v)
+        self.b.files[fid].update(status="done", outputs=self.b._outputs(vrms))
+
+        def title_of(v):
+            return vrmio.read_glb(v)[0]["extensions"]["VRMC_vrm"]["meta"].get("name")
+
+        self.assertEqual(self.b.tune_save(fid, {"title": "模型甲"}, model="a")["applied"], 1)
+        self.assertEqual(title_of(vrms[0]), "模型甲")
+        self.assertNotEqual(title_of(vrms[1]), "模型甲")
+        self.assertEqual(self.b.tune_save(fid, {"title": "模型乙"}, model="b")["applied"], 1)
+        self.assertEqual(title_of(vrms[0]), "模型甲")
+        self.assertEqual(title_of(vrms[1]), "模型乙")
+        self.assertEqual(self.b.tune_info(fid, model="a")["edits"].get("title"), "模型甲")
+        self.assertEqual(self.b.tune_info(fid, model="b")["edits"].get("title"), "模型乙")
+        # 清空模型甲不影响模型乙
+        self.b.tune_save(fid, {}, model="a")
+        self.assertNotEqual(title_of(vrms[0]), "模型甲")
+        self.assertEqual(title_of(vrms[1]), "模型乙")
+
+    def test_http_archive_members_and_vrm_preview(self):
+        """HTTP 接口：/api/archive/members 与 /api/preview（指定 member）生成单模型临时 VRM 并通过 /file/ 读取。"""
+        import time
+        import urllib.request
+        from tests import synth
+        src = os.path.dirname(synth.build(os.path.join(self.tmp, "synth_src"), "a"))
+        with open(os.path.join(src, "a.pmx"), "rb") as fh:
+            pmx_bytes = fh.read()
+        z = self._make_zip("http_pack.zip", {
+            "sub/a.pmx": pmx_bytes,
+            "sub/b.pmx": pmx_bytes,
+        })
+        backend, srv, url = server.serve(0)
+        try:
+            def post(path, body):
+                req = urllib.request.Request(url + path, data=json.dumps(body).encode("utf-8"),
+                                             headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req) as r:
+                    return json.loads(r.read())
+
+            fid = post("api/add", {"paths": [z]})["added"][0]
+            self.assertEqual(post("api/archive/members", {"id": fid}), {"pending": True})
+            for _ in range(300):
+                res = post("api/archive/members", {"id": fid})
+                if res.get("ready"):
+                    break
+                time.sleep(0.01)
+            self.assertEqual([m["rel"] for m in res["members"]], ["sub/a.pmx", "sub/b.pmx"])
+            self.assertEqual(post("api/preview", {"id": fid, "member": "sub/b.pmx"}), {"pending": True})
+            for _ in range(500):
+                with backend.lock:
+                    if not backend.preview_jobs and not backend.extract_jobs:
+                        break
+                time.sleep(0.01)
+            pv = post("api/preview", {"id": fid, "member": "sub/b.pmx"})
+            self.assertEqual((pv["source"], pv["member"], pv["model"]), ("preview", "sub/b.pmx", "b"))
+            with urllib.request.urlopen(url.rstrip("/") + pv["url"]) as r:
+                self.assertEqual((r.status, r.read()[:4]), (200, b"glTF"))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            backend.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
+
 

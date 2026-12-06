@@ -16,14 +16,15 @@ const V0_TO_V1 = { a: 'aa', i: 'ih', u: 'ou', e: 'ee', o: 'oh', joy: 'happy', so
 // which model of the file a VRM / preview URL or file name is (vrm_edit.model_key): thumbnails are kept per model
 export const modelOf = (s) => (s ? decodeURIComponent(s.split('?')[0].split('/').pop()).replace(/\.[^.]+$/, '') : null);
 
-// switching to another file: save the unsaved tune edits of the one on screen (in the background; that file's
-// VRM isn't on screen any more). Edits are per file, so other outputs of the same file keep them unsaved.
-export function leaveTune(id) {
-  if (!T.dirty || !T.fid || T.fid === id) return true;
-  const fid = T.fid, edits = clone(T.edits), f = S.files.find((x) => x.id === fid);
+// switching to another file or model: save unsaved tune edits in the background so edits aren't lost
+export function leaveTune(id, nextModel) {
+  const sameModel = T.fid === id && (!nextModel || !T.info || !T.info.model || T.info.model === nextModel);
+  if (!T.dirty || !T.fid || sameModel) return true;
+  const fid = T.fid, model = T.info ? T.info.model : null, edits = clone(T.edits);
+  const f = S.files.find((x) => x.id === fid);
   T.dirty = false;
-  api('/api/tune/save', { id: fid, edits }).then((r) =>
-    toast(r.error ? errText(r.error, r.error_en) : t('tuneAutoSaved', { name: f ? f.name : '' })));
+  api('/api/tune/save', { id: fid, edits, model }).then((r) =>
+    toast(r.error ? errText(r.error, r.error_en) : t('tuneAutoSaved', { name: model || (f ? f.name : '') })));
   return true;
 }
 
@@ -31,7 +32,8 @@ export async function loadTune() {
   if ($('tunePanel').hidden && !S.autoTune) return;
   const fid = S.current;
   if (!fid) { T.fid = null; T.info = null; renderTune(); return; }
-  const r = await api('/api/tune', { id: fid, model: modelOf(modelUrl) });
+  const model = (S.pv.fid === fid && S.pv.model) || modelOf(modelUrl);
+  const r = await api('/api/tune', { id: fid, model });
   if (fid !== S.current) return;
   T.fid = fid; T.info = r; T.edits = clone(r.edits); delete T.edits.thumbnail; delete T.edits.thumbnail_auto; delete T.edits.thumbnails;
   T.dirty = false;
@@ -100,10 +102,7 @@ export function renderTune() {
   if (!T.info || T.fid !== S.current) return msg(t('tuneNoFile'));
   if (T.info.error) return msg(errText(T.info.error, T.info.error_en));
   if (T.info.editable === false) return msg(t('tuneNotEditable'));
-  if (!T.info.ready) {
-    const f = S.files.find((x) => x.id === T.fid);
-    return msg(t(f && f.kind === 'pmx' ? 'tuneNotReadyPmx' : 'tuneNotReady'));
-  }
+  if (!T.info.ready) return msg(t('tuneNotReady'));
   $('tuneFoot').hidden = false;
   $('tuneState').textContent = T.dirty ? t('tuneDirty') : t('tuneClean');
   $('tuneSave').disabled = !T.dirty;
@@ -127,7 +126,8 @@ function renderMeta(sec) {
   tr.addEventListener('click', async (e) => {
     const a = e.target.dataset.a;
     if (!a || !viewer.loaded) return;
-    const r = await api('/api/tune/thumb', { id: T.fid, data: a === 'shot' ? viewer.snapshotSquare(1024) : '', model: modelOf(modelUrl) });
+    const model = (T.info && T.info.model) || S.pv.model || modelOf(modelUrl);
+    const r = await api('/api/tune/thumb', { id: T.fid, data: a === 'shot' ? viewer.snapshotSquare(1024) : '', model });
     if (r.error) return toast(errText(r.error, r.error_en));
     T.info.thumbnail = r.thumbnail || null;
     T.info.thumbnail_auto = false;                                 // set by hand now: never replaced automatically
@@ -269,7 +269,7 @@ function renderPhysics(sec) {
 }
 
 export async function saveTune(edits) {
-  const r = await api('/api/tune/save', { id: T.fid, edits });
+  const r = await api('/api/tune/save', { id: T.fid, edits, model: T.info ? T.info.model : null });
   if (r.error) return toast(errText(r.error, r.error_en));
   toast(r.applied ? t('tuneSaved', { n: r.applied }) : t('tuneSavedNone'));
   T.dirty = false;

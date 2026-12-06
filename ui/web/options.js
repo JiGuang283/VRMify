@@ -80,7 +80,19 @@ export function renderOutFolder() {
   $('outFolder').classList.toggle('dim', mode === 'beside');
 }
 
-let saveTimer = null;
+const PREVIEW_IGNORE = new Set(['target', 'jobs', 'output']);
+const normVal = (v) => (Array.isArray(v) ? v.map(normVal)
+  : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, normVal(v[k])])) : v);
+// fingerprint of the options that affect VRM conversion (matches server.py _PREVIEW_IGNORE)
+export function previewOptsSig() {
+  const o = {};
+  for (const k of Object.keys(S.opts || {}).sort()) if (!PREVIEW_IGNORE.has(k)) o[k] = normVal(S.opts[k]);
+  if (o.vrm && 'tex_max' in o.vrm) o.vrm.tex_max = +o.vrm.tex_max || 0;
+  return JSON.stringify(o);
+}
+
+let saveTimer = null, onOptsChange = null;
+export function setOnOptsChange(fn) { onOptsChange = fn; }
 function saveOpts() { clearTimeout(saveTimer); saveTimer = setTimeout(flushOpts, 250); }
 // sends a pending change now (starting a conversion right after changing a setting must use the new value)
 export async function flushOpts() {
@@ -88,18 +100,23 @@ export async function flushOpts() {
   clearTimeout(saveTimer); saveTimer = null;
   await api('/api/options', { opts: S.opts });
 }
-const changed = () => { applyOptsToForm(); saveOpts(); };
+const changed = (affectsPreview = true) => {
+  applyOptsToForm(); saveOpts();
+  if (affectsPreview && onOptsChange) onOptsChange();
+};
 
 document.querySelectorAll('[data-opt]').forEach((el) => {
+  const affects = !el.dataset.opt.startsWith('output.') && el.dataset.opt !== 'jobs' && el.dataset.opt !== 'target';
   if (el.classList.contains('seg')) {
     el.addEventListener('click', (e) => {
       const b = e.target.closest('button'); if (!b) return;
-      setOpt(el.dataset.opt, b.dataset.v); changed();
+      const v = el.dataset.opt === 'vrm.tex_max' ? +b.dataset.v : b.dataset.v;
+      setOpt(el.dataset.opt, v); changed(affects);
     });
   } else {
     el.addEventListener('input', () => {
       setOpt(el.dataset.opt, el.type === 'checkbox' ? el.checked : el.type === 'text' ? el.value.trim() : +el.value);
-      changed();
+      changed(affects);
     });
   }
 });
@@ -108,38 +125,39 @@ $('jobsSeg').addEventListener('click', (e) => {
   const manual = v === 'manual';
   if (manual === !!(+getOpt('jobs'))) return;
   setOpt('jobs', manual ? Math.max(1, +$('jobsNum').value || S.features.auto_jobs || 1) : 0);
-  changed();
+  changed(false);
   if (manual) $('jobsNum').focus();
 });
 $('jobsNum').addEventListener('change', (e) => {
   const n = Math.round(+e.target.value);
   if (n >= 1) setOpt('jobs', Math.min(64, n));
-  changed();
+  changed(false);
   e.target.value = +getOpt('jobs') || S.features.auto_jobs || '';     // an invalid entry shows the stored number again
 });
 $('targetSeg').addEventListener('click', (e) => {
   const v = e.target.closest('button')?.dataset.v; if (!v) return;
   setOpt('target', v === 'pmx' ? 'pmx' : 'vrm');
   if (v !== 'pmx') setOpt('vrm.spec', v === 'vrm0' ? '0.x' : '1.0');
-  changed();
+  changed(v !== 'pmx');
 });
 $('sizeSeg').addEventListener('click', (e) => {
   const v = e.target.closest('button')?.dataset.v; if (!v || !SIZES[v]) return;
-  setOpt('vrm.tex_max', String(SIZES[v][0])); setOpt('vrm.tex_jpeg', SIZES[v][1]);
-  changed();
+  setOpt('vrm.tex_max', SIZES[v][0]); setOpt('vrm.tex_jpeg', SIZES[v][1]);
+  changed(true);
 });
 // license terms back to the conservative defaults (author / contact fields stay)
 const META_DEFAULTS = { avatar_permission: 'everyone', commercial_usage: 'personalNonProfit', credit_notation: 'required',
   allow_redistribution: false, modification: 'prohibited' };
-$('metaReset').onclick = () => { for (const [k, v] of Object.entries(META_DEFAULTS)) setOpt('meta.' + k, v); changed(); };
+$('metaReset').onclick = () => { for (const [k, v] of Object.entries(META_DEFAULTS)) setOpt('meta.' + k, v); changed(true); };
 
 $('ueRefPick').onclick = async () => {
   const r = await api('/api/pick_ue_ref', {});
   if (!r.path) return;
   setOpt('uemodel.align_ref', r.path); renderUeRef(); saveOpts();
+  if (onOptsChange) onOptsChange();
   if (r.warn) toast(t('ueWeakRef', { cm: r.warn }));
 };
-$('ueRefClear').onclick = () => { setOpt('uemodel.align_ref', ''); renderUeRef(); saveOpts(); };
+$('ueRefClear').onclick = () => { setOpt('uemodel.align_ref', ''); renderUeRef(); saveOpts(); if (onOptsChange) onOptsChange(); };
 $('chooseOut').onclick = async () => {
   const r = await api('/api/pick_output', {});
   if (r.folder) { setOpt('output.folder', r.folder); renderOutFolder(); saveOpts(); }
