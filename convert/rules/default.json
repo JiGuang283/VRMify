@@ -333,27 +333,30 @@
   "physics": {
     "classify": {
       "bust": "(?:胸|bust|mune|breast|oppai|boob)",
-      "tail_cape": "(?:tail|尾|しっぽ|shippo|cape|披风|披肩|pf_|マント|mantle|cloak|wing|翼|羽)",
+      "soft_tissue": "(?:ふくらはぎ|太もも|尻肉|臀肉)",
+      "tail_cape": "(?:tail|尾|しっぽ|shippo|cape|披风|披肩|pfd?_|マント|mantle|cloak|wing|翼|羽)",
       "ribbon": "(?:ribbon|ribon|リボン|带|帶|bow|蝴蝶结|结|結|tie|belt|strap|背掛|背挂|飘|piao|怀表|lace|流苏|tassel|铃|bell|衣襟|衣領|衣领|bag|包|瓶|牌)",
       "skirt": "(?:skirt|裙|スカート|dress|suso|裾|coat|外套|衣摆|下摆)",
       "sleeve": "(?:sleeve|袖|sode|cuff|(?<![a-z])wd_)"
     },
     "policies": {
-      "hair":      { "omega": 0.15, "drag": 0.60, "gravity": 0.00, "seg_min": 0.12, "hit_min": 0.010, "hit_max": 0.05, "min_len": 0.05, "stiff_min": 2.0, "stiff_max": 10.0, "omega_max": null, "collide": true  },
-      "skirt":     { "omega": 2.00, "drag": 0.60, "gravity": 0.10, "seg_min": 0.05, "hit_min": 0.045, "hit_max": 0.05, "min_len": 0.05, "stiff_min": 2.0, "stiff_max": 10.0, "omega_max": null, "collide": true  },
-      "arm":       { "omega": 0.50, "drag": 0.60, "gravity": 0.00, "seg_min": 0.12, "hit_min": 0.010, "hit_max": 0.05, "min_len": 0.12, "stiff_min": 2.0, "stiff_max": 10.0, "omega_max": null, "collide": false },
-      "leg":       { "omega": 0.15, "drag": 0.60, "gravity": 0.00, "seg_min": 0.12, "hit_min": 0.010, "hit_max": 0.05, "min_len": 0.12, "stiff_min": 2.0, "stiff_max": 10.0, "omega_max": null, "collide": true  },
-      "bust":      { "omega": 0.30, "drag": 0.80, "gravity": 0.00, "seg_min": 0.08, "hit_min": 0.010, "hit_max": 0.05, "min_len": 0.04, "stiff_min": 2.0, "stiff_max": 10.0, "omega_max": 1.05, "collide": false },
-      "ribbon":    { "omega": 0.30, "drag": 0.62, "gravity": 0.02, "seg_min": 0.06, "hit_min": 0.010, "hit_max": 0.05, "min_len": 0.05, "stiff_min": 0.6, "stiff_max": 10.0, "omega_max": 1.15, "collide": true  },
-      "tail_cape": { "omega": 0.28, "drag": 0.65, "gravity": 0.00, "seg_min": 0.10, "hit_min": 0.015, "hit_max": 0.05, "min_len": 0.06, "stiff_min": 0.8, "stiff_max": 10.0, "omega_max": 1.15, "collide": true  }
+      "hair":      { "omega": 0.15, "drag": 0.64, "gravity": 0.00, "seg_min": 0.12, "hit_min": 0.010, "hit_max": 0.05, "min_len": 0.050, "stiff_min": 1.45, "stiff_max": 10.0, "omega_max": 1.10, "collide": true  },
+      "bust":      { "omega": 0.30, "drag": 0.80, "gravity": 0.00, "seg_min": 0.08, "hit_min": 0.010, "hit_max": 0.05, "min_len": 0.040, "stiff_min": 2.0,  "stiff_max": 10.0, "omega_max": 1.05, "collide": false },
+      "skirt":     { "omega": 1.20, "drag": 0.68, "gravity": 0.10, "seg_min": 0.05, "hit_min": 0.040, "hit_max": 0.05, "min_len": 0.050, "stiff_min": 1.5,  "stiff_max": 10.0, "omega_max": 1.35, "collide": true  },
+      "ribbon":    { "omega": 0.22, "drag": 0.64, "gravity": 0.02, "seg_min": 0.06, "hit_min": 0.010, "hit_max": 0.05, "min_len": 0.050, "stiff_min": 0.6,  "stiff_max": 10.0, "omega_max": 1.10, "collide": true  },
+      "tail_cape": { "omega": 0.28, "drag": 0.65, "gravity": 0.00, "seg_min": 0.10, "hit_min": 0.015, "hit_max": 0.05, "min_len": 0.060, "stiff_min": 0.8,  "stiff_max": 10.0, "omega_max": 1.15, "collide": true  },
+      "arm":       { "omega": 0.35, "drag": 0.72, "gravity": 0.00, "seg_min": 0.08, "hit_min": 0.010, "hit_max": 0.05, "min_len": 0.055, "stiff_min": 0.8,  "stiff_max": 10.0, "omega_max": 1.10, "collide": false },
+      "leg":       { "omega": 2.80, "drag": 0.96, "gravity": 0.00, "seg_min": 0.08, "hit_min": 0.010, "hit_max": 0.05, "min_len": 0.060, "stiff_min": 3.0,  "stiff_max": 15.0, "omega_max": 2.90, "collide": false }
     },
     "guards": {
-      "verlet_omega_factor": 0.90,
-      "hit_len_ratio": 0.50,
+      "verlet_div_factor": 0.70,
+      "hit_len_ratio": 0.72,
+      "short_skirt_len": 0.10,
       "gravity_rest_budget": 0.015,
-      "bust_max_len": 0.12,
+      "bust_max_len": 0.18,
       "bust_max_bones": 3,
-      "narrow_joint_deg": 12.0,
+      "narrow_joint_deg": 10.0,
+      "narrow_joint_max_bones": 2,
       "narrow_joint_drag": 0.80,
       "long_chain_joints": 10,
       "long_chain_drag": 0.72,

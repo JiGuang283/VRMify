@@ -46,6 +46,21 @@ _POLICY_NUM_RANGES = {
     "omega_max": (0.05, 20.0, True),
 }
 
+_GUARD_NUM_RANGES = {
+    "verlet_div_factor": (0.1, 0.99, True, False),       # (lo, hi, allow_none, must_int)
+    "hit_len_ratio": (0.1, 2.0, True, False),
+    "short_skirt_len": (0.0, 0.5, True, False),
+    "gravity_rest_budget": (0.0, 0.5, True, False),
+    "bust_max_len": (0.01, 1.0, False, False),
+    "bust_max_bones": (1, 20, False, True),
+    "narrow_joint_deg": (0.0, 90.0, True, False),
+    "narrow_joint_max_bones": (1, 20, False, True),
+    "narrow_joint_drag": (0.0, 0.999, False, False),
+    "long_chain_joints": (2, 100, True, True),
+    "long_chain_drag": (0.0, 0.999, False, False),
+}
+_GUARD_KEYS = frozenset(_GUARD_NUM_RANGES) | {"shrink_leg_col_kinds", "prune_unreachable_colliders"}
+
 EXAMPLE_FILENAME = "example.json.disabled"
 EXAMPLE_CONTENT = """{
   "version": 1,
@@ -259,6 +274,28 @@ def validate_overlay(data):
                                     continue
                                 if not isinstance(fv, (int, float)) or isinstance(fv, bool) or not (lo <= float(fv) <= hi):
                                     errors.append("physics.policies.%s.%s 应在 %g～%g 之间" % (pname, fk, lo, hi))
+            guards = phys.get("guards")
+            if guards is not None:
+                if not isinstance(guards, dict):
+                    errors.append("physics.guards 应为对象")
+                else:
+                    bad_g = sorted(set(guards) - _GUARD_KEYS)
+                    if bad_g:
+                        errors.append("physics.guards 包含未知字段：%s" % ", ".join(bad_g))
+                    for gk, gv in guards.items():
+                        if gk in _GUARD_NUM_RANGES:
+                            lo, hi, allow_none, must_int = _GUARD_NUM_RANGES[gk]
+                            if gv is None and allow_none:
+                                continue
+                            bad_t = (not isinstance(gv, int) or isinstance(gv, bool)) if must_int else (
+                                not isinstance(gv, (int, float)) or isinstance(gv, bool))
+                            if bad_t or not (lo <= float(gv) <= hi):
+                                errors.append("physics.guards.%s 应在 %g～%g 之间" % (gk, lo, hi))
+                        elif gk == "prune_unreachable_colliders":
+                            if not isinstance(gv, bool):
+                                errors.append("physics.guards.prune_unreachable_colliders 应为布尔值")
+                        elif gk == "shrink_leg_col_kinds" and gv is not None:
+                            _validate_list_or_patch(gv, "physics.guards.shrink_leg_col_kinds", errors)
             ap = phys.get("autophys")
             if ap is not None:
                 if not isinstance(ap, dict):

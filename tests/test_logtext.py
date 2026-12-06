@@ -110,6 +110,8 @@ class LogTextTest(unittest.TestCase):
                 "Rules: skipped invalid file bad.json (语法错误)",
             "规则：已应用 2 个自定义规则（01.json、02.json）":
                 "Rules: applied 2 custom rule files (01.json, 02.json)",
+            "SpringBone：61 条链（裙摆 31、飘带 7、头发 18、胸 2、手臂 1、腿部 2）· 碰撞体 313 · 碰撞组 39":
+                "SpringBone: 61 chains (31 skirt, 7 ribbon, 18 hair, 2 bust, 1 arm, 2 leg) · 313 colliders · 39 collider groups",
         }
         for zh, en in cases.items():
             self.assertEqual(logtext.to_en(zh), en)

@@ -315,5 +315,200 @@ class BugFixRegressionTest(unittest.TestCase):
         self.assertTrue(any("取消 1 处链与碰撞体的碰撞" in m for m in logs), logs)
 
 
+class SevenClassAndGuardsTest(unittest.TestCase):
+    def test_seven_class_nfkc_priority_and_gates(self):
+        # 0 hips(y=10), 1 chest(y=13), 2 head(y=16), 3 leftUpperArm(y=14), 4 leftLowerLeg(y=5)
+        bones = [
+            _bone("hips", -1, (0, 10, 0)),
+            _bone("chest", 0, (0, 13, 0)),
+            _bone("head", 1, (0, 16, 0)),
+            _bone("leftUpperArm", 1, (2, 14, 0)),
+            _bone("leftLowerLeg", 0, (1, 5, 0)),
+            _bone("Ctr_L_Pigtail_01", 2, (0, 16, -1), tail=(0, -2, 0)),     # 5: head 下马尾 → hair
+            _bone("Head_bell_01", 2, (0, 16, 1), tail=(0, -1, 0)),          # 6: head 下头铃 → hair
+            _bone("左袖子_0_6", 1, (1, 13, 0), tail=(0, -3, 0)),             # 7: chest 下袖子 → arm
+            _bone("HairBowD_0", 1, (0, 13, -1), tail=(0, -1, 0)),           # 8: wd_ 需左边界 → ribbon 而非 arm
+            _bone("左胸", 1, (0.5, 13, 0.5), tail=(0, 0, 1.3)),              # 9: 1骨 13cm <= 18cm → bust
+            _bone("左胸ﾘﾎﾞﾝ", 1, (0.5, 13, 0.6), tail=(0, -1, 0)),           # 10: 半角 NFKC 命中 ribbon → ribbon
+            _bone("左胸上2", 1, (-0.5, 13, 0.5), tail=(0, -0.5, 0)),         # 11..14: 4骨 > bust_max_bones → 拒 bust
+            _bone("chest_sub1", 11, (-0.5, 12.5, 0.5)),
+            _bone("chest_sub2", 12, (-0.5, 12.0, 0.5)),
+            _bone("chest_sub3", 13, (-0.5, 11.5, 0.5), tail=(0, -0.5, 0)),
+            _bone("LeftDressBowA_0_1", 0, (0, 9.5, -1), tail=(0, -3, 0)),   # 15: ribbon 优先于 skirt
+            _bone("pfd_0_1", 0, (0, 9.5, -1.2), tail=(0, -4, 0)),           # 16: tail_cape
+            _bone("Dress_0_0", 0, (0, 9.5, 1), tail=(0, -4, 0)),            # 17: skirt
+            _bone("左鞋带1", 4, (1, 3, 0.5), tail=(0, -0.9, 0)),             # 18: leg
+            _bone("左ふくらはぎ", 4, (1, 4, -0.3), tail=(0, -0.8, 0)),        # 19: 腿部软组织 → skip
+        ]
+        parents = [b["parent"] for b in bones]
+        bpos = [b["pos"] for b in bones]
+        human_b = {"hips": 0, "chest": 1, "head": 2, "leftUpperArm": 3, "leftLowerLeg": 4}
+        vrm_of = {v: k for k, v in human_b.items()}
+        dyn = {b: b for b in range(5, len(bones))}
+        chains, skipped, _ = sb._discover_chains(
+            len(bones), dyn, parents, {}, bpos, human_b, vrm_of, True,
+            bones=bones, scale=0.1, cfg=sb.SpringConfig(),
+        )
+        self.assertEqual(skipped, 0)
+        by = {c.bones[0]: c.kind for c in chains}
+        self.assertEqual(by[5], "hair")
+        self.assertEqual(by[6], "hair")
+        self.assertEqual(by[7], "arm")
+        self.assertEqual(by[8], "ribbon")
+        self.assertEqual(by[9], "bust")
+        self.assertEqual(by[10], "ribbon")
+        self.assertEqual(by[11], "hair")
+        self.assertEqual(by[15], "ribbon")
+        self.assertEqual(by[16], "tail_cape")
+        self.assertEqual(by[17], "skirt")
+        self.assertEqual(by[18], "leg")
+        self.assertNotIn(19, by)
+
+    def test_guard1_verlet_cap_guard2_hit_ratio_and_short_skirt_softening(self):
+        # 1) 5x 滑块倍率下，Guard 1 仍将有效 omega 封死在 verlet_div_factor * (4 - 2*drag)
+        pol = sb.DEFAULT_POLICIES["hair"]
+        guards = sb.SpringGuards(verlet_div_factor=0.70, hit_len_ratio=0.72)
+        rbs = [_rb(1, (0, 0, 0), mode=1, size=(0.05, 0, 0))]
+        jt = sb._segment_joint([1], 0.04, pol, stiffness_mul=5.0, dyn={1: 0}, rbs=rbs, scale=1.0, guards=guards)
+        max_stiff = guards.verlet_div_factor * (4.0 - 2.0 * pol.drag) * 0.04 * 60.0
+        self.assertLessEqual(jt["stiffness"], max_stiff + 1e-3)
+        # Guard 2：4 cm 节的碰撞半径被限制在 0.04 * 0.72 = 0.0288（不大于节长）
+        self.assertAlmostEqual(jt["hitRadius"], round(0.04 * 0.72, 5), places=5)
+
+        # 2) 短裙饰（总长 7.7 cm < short_skirt_len=0.10）自动降刚度提阻尼缩球
+        bones = [
+            _bone("hips", -1, (0.0, 1.0, 0.0)),
+            _bone("Dress_05_1", 0, (0.1, 0.95, 0.0)),
+            _bone("Dress_05_2", 1, (0.1, 0.899, 0.0), tail=(0.0, -0.026, 0.0)),
+        ]
+        rbs2 = [_rb(1, bones[1]["pos"], mode=1, size=(0.045, 0, 0)),
+                _rb(2, bones[2]["pos"], mode=1, size=(0.045, 0, 0))]
+        model = {"bones": bones, "rigid_bodies": rbs2, "joints": []}
+        npos = [b["pos"] for b in bones]
+        ext = sb.build_springs(
+            model, [-1, 0, 1], {}, {"hips": 0}, None, npos, 1.0, lambda p: p,
+            lambda b: b, lambda n: npos[n],
+            lambda nm, p, pos: (npos.append(pos), len(npos) - 1)[1],
+            cfg=sb.SpringConfig(),
+        )
+        js = ext["springs"][0]["joints"]
+        self.assertEqual(len(js) - 1, 2)
+        self.assertGreaterEqual(js[0]["dragForce"], 0.75)
+        self.assertLessEqual(js[1]["hitRadius"], round(0.026 * 0.50, 5) + 1e-5)
+
+    def test_guard3_analytical_gravity_rest_budget(self):
+        # 水平伸出的 10 节长飘带（每节 0.08 m, stiff=1.0）：g=0.02 理论下坠 >> 1.5 cm → 应被压到 0
+        pts = [(0.08 * i, 1.0, 0.0) for i in range(11)]
+        joints = [{"stiffness": 1.0} for _ in range(10)]
+        self.assertEqual(sb._cap_chain_gravity(pts, joints, 0.02, 0.015), 0.0)
+        # 竖直向下短裙：sin(theta)=0 → 完整保留原策略重力 0.10
+        pts_v = [(0.0, 1.0 - 0.1 * i, 0.0) for i in range(4)]
+        joints_v = [{"stiffness": 4.0} for _ in range(3)]
+        self.assertAlmostEqual(sb._cap_chain_gravity(pts_v, joints_v, 0.10, 0.015), 0.10, places=5)
+
+    def test_guard4_narrow_joint_drag_and_guard5_long_chain_drag(self):
+        # 0 hips, 1..2 窄限位 2 骨短链（span=6deg, spring_rot=0）, 3..6 窄限位 4 骨长链（不误伤）
+        bones = [_bone("hips", -1, (0, 2.0, 0)),
+                 _bone("pin1", 0, (0.2, 1.9, 0)), _bone("pin2", 1, (0.2, 1.8, 0), tail=(0, -0.08, 0)),
+                 _bone("long1", 0, (-0.2, 1.9, 0)), _bone("long2", 3, (-0.2, 1.8, 0)),
+                 _bone("long3", 4, (-0.2, 1.7, 0)), _bone("long4", 5, (-0.2, 1.6, 0), tail=(0, -0.1, 0))]
+        rbs = [_rb(0, (0, 2.0, 0), mode=0)] + [_rb(i, bones[i]["pos"], mode=1, size=(0.02, 0, 0)) for i in range(1, 7)]
+        rad3 = math.radians(3.0)
+        def _nj(a, b):
+            return {"name": "j", "name_en": "", "type": 0, "rb_a": a, "rb_b": b,
+                    "rot_min": (-rad3, -rad3, -rad3), "rot_max": (rad3, rad3, rad3), "spring_rot": (0.0, 0.0, 0.0)}
+        joints = [_nj(0, 1), _nj(1, 2), _nj(0, 3), _nj(3, 4), _nj(4, 5), _nj(5, 6)]
+        npos = [b["pos"] for b in bones]
+        ext = sb.build_springs(
+            {"bones": bones, "rigid_bodies": rbs, "joints": joints},
+            [b["parent"] for b in bones], {}, {"hips": 0}, None, npos, 1.0, lambda p: p,
+            lambda b: b, lambda n: npos[n],
+            lambda nm, p, pos: (npos.append(pos), len(npos) - 1)[1],
+            cfg=sb.SpringConfig(),
+        )
+        by = {sp["name"]: sp for sp in ext["springs"]}
+        self.assertGreaterEqual(by["pin1"]["joints"][0]["dragForce"], 0.80)
+        self.assertLess(by["long1"]["joints"][0]["dragForce"], 0.80)
+
+        # 12 节超长链：后半段阻尼提高至 long_chain_drag=0.72，前半段保持策略默认
+        bones_l = [_bone("hips", -1, (0, 2.0, 0))]
+        for i in range(12):
+            bones_l.append(_bone("sk_%d" % i, i, (0, 1.9 - 0.07 * i, 0), tail=(0, -0.07, 0)))
+        rbs_l = [_rb(i, bones_l[i]["pos"], mode=1, size=(0.02, 0, 0)) for i in range(1, 13)]
+        npos_l = [b["pos"] for b in bones_l]
+        ext_l = sb.build_springs(
+            {"bones": bones_l, "rigid_bodies": rbs_l, "joints": []},
+            [b["parent"] for b in bones_l], {}, {"hips": 0}, None, npos_l, 1.0, lambda p: p,
+            lambda b: b, lambda n: npos_l[n],
+            lambda nm, p, pos: (npos_l.append(pos), len(npos_l) - 1)[1],
+            cfg=sb.SpringConfig(),
+        )
+        js_l = ext_l["springs"][0]["joints"]
+        self.assertEqual(len(js_l) - 1, 12)
+        self.assertLess(js_l[0]["dragForce"], 0.72)
+        self.assertGreaterEqual(js_l[6]["dragForce"], 0.72)
+
+    def test_guard5_ribbon_shrink_leg_col_prune_unreachable_and_parent_kept(self):
+        # 0 hips(y=1.0), 1 head(y=1.6), 2 leftUpperLeg(y=0.9), 3 leg_helper(par=2)
+        # 4: 短刘海(y=1.6->1.5, 够不到 hips_y=1.0) → 应裁剪挂在 leg_helper 下的腿部碰撞体
+        # 5->6: 过膝长发(y=1.6->0.7, 垂过 hips_y) → 应保留腿部碰撞体
+        # 7: 垂胯丝带 ribbon(y=0.95->0.75, 静止重叠大腿胶囊) → shrink_leg_col 缩小大腿碰撞体而非丢弃
+        # 8->9(主链, mask 关掉 group 0) + 10(挂在 9 下的分叉子链, mask 开 group 0) → 子链不带回父链未保留的碰撞体
+        bones = [
+            _bone("hips", -1, (0.0, 1.0, 0.0)),
+            _bone("head", 0, (0.0, 1.6, 0.0)),
+            _bone("leftUpperLeg", 0, (0.1, 0.9, 0.0)),
+            _bone("leg_helper", 2, (0.1, 0.7, 0.0)),
+            _bone("bang_short", 1, (0.0, 1.6, 0.12), tail=(0.0, -0.08, 0.0)),
+            _bone("long_hair_0", 1, (0.0, 1.6, -0.15)),
+            _bone("long_hair_1", 5, (0.0, 1.1, -0.15), tail=(0.0, -0.45, 0.0)),
+            _bone("LeftDressBow_0", 0, (0.1, 0.95, 0.10), tail=(0.0, -0.20, 0.0)),
+            _bone("main_h0", 1, (-0.15, 1.6, -0.15)),
+            _bone("main_h1", 8, (-0.15, 1.4, -0.15)),
+            _bone("main_h2", 9, (-0.15, 1.2, -0.15)),
+            _bone("main_h3", 10, (-0.15, 1.0, -0.15), tail=(0.0, -0.15, 0.0)),
+            _bone("branch_h", 9, (-0.15, 1.35, -0.22), tail=(0.0, -0.10, 0.0)),
+        ]
+        # col0: 挂在 leg_helper(3) 下的大腿胶囊(group=0), r=0.14 刚好与 LeftDressBow_0(z=0.10) 轻微重叠(r1≈0.095>=0.056)
+        rbs = [
+            _rb(3, (0.1, 0.75, 0.0), mode=0, shape=2, size=(0.14, 0.4, 0.0), group=0),
+            _rb(1, (0.0, 1.6, 0.0), mode=0, shape=0, size=(0.08, 0.0, 0.0), group=0),
+            _rb(4, bones[4]["pos"], mode=1, size=(0.02, 0, 0), group=1),
+            _rb(5, bones[5]["pos"], mode=1, size=(0.02, 0, 0), group=1),
+            _rb(6, bones[6]["pos"], mode=1, size=(0.02, 0, 0), group=1),
+            _rb(7, bones[7]["pos"], mode=1, size=(0.02, 0, 0), group=1),
+            _rb(8, bones[8]["pos"], mode=1, size=(0.02, 0, 0), group=1, mask=0xFFFE),   # 主链根关 group 0
+            _rb(9, bones[9]["pos"], mode=1, size=(0.02, 0, 0), group=1, mask=0xFFFF),
+            _rb(10, bones[10]["pos"], mode=1, size=(0.02, 0, 0), group=1, mask=0xFFFF),
+            _rb(11, bones[11]["pos"], mode=1, size=(0.02, 0, 0), group=1, mask=0xFFFF),
+            _rb(12, bones[12]["pos"], mode=1, size=(0.02, 0, 0), group=1, mask=0xFFFF), # 分叉子链开 group 0
+        ]
+        npos = [b["pos"] for b in bones]
+        ext = sb.build_springs(
+            {"bones": bones, "rigid_bodies": rbs, "joints": []},
+            [b["parent"] for b in bones], {}, {"hips": 0, "head": 1, "leftUpperLeg": 2},
+            None, npos, 1.0, lambda p: p, lambda b: b, lambda n: npos[n],
+            lambda nm, p, pos: (npos.append(pos), len(npos) - 1)[1],
+            cfg=sb.SpringConfig(leg_proxy=False),
+        )
+        cgs = ext.get("colliderGroups", [])
+        cols = ext.get("colliders", [])
+        def col_nodes(sp_name):
+            sp = next(s for s in ext["springs"] if s["name"] == sp_name)
+            return [cols[ci]["node"] for g in sp.get("colliderGroups", ()) for ci in cgs[g]["colliders"]]
+
+        # 短刘海不碰腿(node 3)，但保留头(node 1)
+        self.assertNotIn(3, col_nodes("bang_short"))
+        self.assertIn(1, col_nodes("bang_short"))
+        # 过膝长发保留腿(node 3)
+        self.assertIn(3, col_nodes("long_hair_0"))
+        # 垂胯丝带 ribbon 保留缩小后的大腿碰撞体(node 3)，且生成了缩小副本
+        self.assertIn(3, col_nodes("LeftDressBow_0"))
+        self.assertTrue(any(c["node"] == 3 and c["shape"]["capsule"]["radius"] < 0.14 for c in cols))
+        # 父链 main_h0 关掉了 group 0 → 分叉子链 branch_h 同步不带回 group 0 碰撞体
+        self.assertEqual(col_nodes("main_h0"), [])
+        self.assertEqual(col_nodes("branch_h"), [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -214,6 +214,15 @@ TEMPLATES = {
         "{1} body colliders were added from the bone names and the skeleton",
     "SpringBone：%d 条链（裙摆类 %d、头发等 %d）· 碰撞体 %d · 碰撞组 %d":
         "SpringBone: {0} chains ({1} skirt-like, {2} hair and others) · {3} colliders · {4} collider groups",
+    "SpringBone：%d 条链（%s）· 碰撞体 %d · 碰撞组 %d":
+        "SpringBone: {0} chains ({1}) · {2} colliders · {3} collider groups",
+    "裙摆 %d": "{0} skirt",
+    "飘带 %d": "{0} ribbon",
+    "尾/披风 %d": "{0} tail/cape",
+    "头发 %d": "{0} hair",
+    "胸 %d": "{0} bust",
+    "手臂 %d": "{0} arm",
+    "腿部 %d": "{0} leg",
     "SpringBone：MMD 物理骨 %d 根 → SpringBone 关节 %d 个（头发等每节至少 %.0f cm、裙摆至少 %.0f cm，中间的骨骼刚性跟随）":
         "SpringBone: {0} MMD physics bones → {1} SpringBone joints (at least {2} cm per segment for hair, "
         "{3} cm for skirts; the bones in between follow rigidly)",

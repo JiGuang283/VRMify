@@ -11,9 +11,11 @@
   2. 副作用收口：
      _emit_springs 仅在确实有可输出链时统一改写节点父子关系、创建虚拟尾节点并汇总日志。
 """
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, field, replace
 import math
+import re
+import unicodedata
 
 from .mathutil import _I3, _m3mul, _m3vec
 
@@ -23,6 +25,28 @@ _TORSO = {"hips", "spine", "chest", "upperChest"}
 _HEAD = {"head", "neck", "jaw", "leftEye", "rightEye"}
 _ARM_PARTS = ("Shoulder", "Arm", "Hand", "Thumb", "Index", "Middle", "Ring", "Little")
 _LEG_PARTS = ("Leg", "Foot", "Toes")
+_KIND_ORDER = ("skirt", "ribbon", "tail_cape", "hair", "bust", "arm", "leg")
+_KIND_LABEL = {
+    "skirt": "裙摆 %d",
+    "ribbon": "飘带 %d",
+    "tail_cape": "尾/披风 %d",
+    "hair": "头发 %d",
+    "bust": "胸 %d",
+    "arm": "手臂 %d",
+    "leg": "腿部 %d",
+}
+
+DEFAULT_CLASSIFY = {
+    "bust": re.compile(r"(?:胸|bust|mune|breast|oppai|boob)", re.I),
+    "soft_tissue": re.compile(r"(?:ふくらはぎ|太もも|尻肉|臀肉)", re.I),
+    "tail_cape": re.compile(r"(?:tail|尾|しっぽ|shippo|cape|披风|披肩|pfd?_|マント|mantle|cloak|wing|翼|羽)", re.I),
+    "ribbon": re.compile(
+        r"(?:ribbon|ribon|リボン|带|帶|bow|蝴蝶结|结|結|tie|belt|strap|背掛|背挂|飘|piao|怀表|lace|流苏|tassel|铃|bell|衣襟|衣領|衣领|bag|包|瓶|牌)",
+        re.I,
+    ),
+    "skirt": re.compile(r"(?:skirt|裙|スカート|dress|suso|裾|coat|外套|衣摆|下摆)", re.I),
+    "sleeve": re.compile(r"(?:sleeve|袖|sode|cuff|(?<![a-z])wd_)", re.I),
+}
 
 
 # --------------------------------------------------------------- 策略与配置 --
@@ -30,14 +54,8 @@ _LEG_PARTS = ("Leg", "Foot", "Toes")
 class SpringPolicy:
     """单类物理链的标定参数。
 
-    * 硬度按「每帧回正角度」换算：stiffness 的单位是每秒移动的米数，不随节长缩放，
-      同样的值在短节上力量大得多。stiffness = omega × 节长 × 60，再夹在
-      [stiff_min, stiff_max] 内。
-    * stiff_min=2.0：原生模型硬度基本在 0.5～4、和节长无关；只按角度换算的话
-      3 cm 的胸部物理骨硬度只有 0.25，走路时整个翻过去。
-    * stiff_max=10.0：翅膀、长飘带的最后一节很长，按角度换算会到 50 以上，
-      每帧拉过头再被惯性甩回造成高频抖动。
-    * dragForce 都是 0.6。
+    * 硬度按「每帧回正角度」换算：stiffness = omega × 节长 × 60，再夹在 [stiff_min, stiff_max] 内，
+      并由 omega_max 限制短节受 stiff_min 拉高后的最大回正角速度。
     """
     omega: float                              # 每帧回正角速度（rad/帧）
     drag: float                               # 阻尼（dragForce）
@@ -46,37 +64,69 @@ class SpringPolicy:
     hit_min: float                            # 关节碰撞半径下限（m）
     min_len: float                            # 链总长下限（m）：过短只高频颤动，不做 SpringBone
     hit_max: float = 0.05                     # 关节碰撞半径上限（m）
-    stiff_min: float = 2.0
+    stiff_min: float = 0.8
     stiff_max: float = 10.0
     omega_max: float = None
     collide: bool = True                      # 是否参与碰撞体检测
 
 
-# 四类互斥链的默认标定表：
-#   hair  — 头发及躯干上不垂至胯下的链：原生发束 3～7 节（每节 7～15 cm）、ω≈0.1～0.25、无重力（防拉垂发型）
-#   skirt — 挂在 hips 上或挂在躯干上垂至胯下的链：保留 5 cm 密集节防大腿穿模、ω=2.0 撑住长裙、重力 0.1 令裙片回落
-#   arm   — 挂在手臂上的链（袖子、手肘吊坠）：手臂摆速最快，ω=0.5 降颤动至 1/3～1/4；短于 12 cm 跳过；
-#           默认不碰撞（T-pose 下跟着手臂转，放下后静止方向指向身体，碰撞会卡在另一侧来回翻）
-#   leg   — 挂在腿/脚上的配饰（鞋带、腿环、脚踝蝴蝶结）：按 12 cm 门槛跳过短配饰，保留碰撞但避开同侧腿
+@dataclass(frozen=True)
+class SpringGuards:
+    """五条底层物理不变量护栏（与策略表配合，防止数值爆炸、短节共振与长斜链静下坠）。"""
+    verlet_div_factor: float = 0.70           # 乘完 stiffness_mul 后相对 Verlet 发散线 (4 - 2*drag) 的安全上限
+    hit_len_ratio: float = 0.72               # 单节碰撞半径 <= seg_len * hit_len_ratio（防球比骨长引发弹跳）
+    short_skirt_len: float = 0.10             # 短裙饰阈值（m）：< 此长度的短裙边降刚度缩球，避免大腿擦碰高频抖动
+    gravity_rest_budget: float = 0.015        # 单链理论静止重力下坠预算（m）；None 关闭
+    bust_max_len: float = 0.18                # 胸骨几何判定链长上限（m）
+    bust_max_bones: int = 3                   # 胸骨几何判定原始物理骨数上限
+    narrow_joint_deg: float = 10.0            # PMX 窄限位短饰品角度上限（度）；None 关闭
+    narrow_joint_max_bones: int = 2           # 仅对 <= 此骨数的短半刚性饰品提高阻尼，不误伤长发/裙摆
+    narrow_joint_drag: float = 0.80           # 窄限位短饰品阻尼下限
+    long_chain_joints: int = 10               # 超长链有效节数门槛；None 关闭
+    long_chain_drag: float = 0.72             # 超长链中下段阻尼下限
+    shrink_leg_col_kinds: tuple = ("skirt", "ribbon", "tail_cape")
+    prune_unreachable_colliders: bool = True  # 按几何可达性保守裁剪跨区不可达碰撞体
+
+
+# 七类链的默认标定表：
+#   hair      — 头发及未垂过胯部的上半身小摆件：低 stiff_min=0.8 恢复长发与短碎发柔顺度
+#   bust      — 胸部（及腿部软组织）物理骨：高阻尼不碰撞，避免走路翻折
+#   skirt     — 真正围腿裙摆：保留 5 cm 节距与 4 cm 碰撞球防大腿穿模，ω=1.35 + drag=0.65 稳定撑裙
+#   ribbon    — 丝带/腰带/背带/蝴蝶结/飘带/腰包/怀表：独立软策略，不再吃裙摆高硬度焊死
+#   tail_cape — 尾巴/披风/翅膀：零重力防斜伸长链静止下坠
+#   arm       — 手臂袖子/花边/吊坠：5.5 cm 下限救活袖口花边，高阻尼不碰撞
+#   leg       — 腿/脚上鞋带/蝴蝶结/腿饰：6 cm 下限救活鞋带，保留碰撞但避开同侧腿
 DEFAULT_POLICIES = {
-    "hair": SpringPolicy(omega=0.15, drag=0.6, gravity=0.0, seg_min=0.12, hit_min=0.01, min_len=0.05),
-    "skirt": SpringPolicy(omega=2.0, drag=0.6, gravity=0.1, seg_min=0.05, hit_min=0.045, min_len=0.05),
-    "arm": SpringPolicy(omega=0.5, drag=0.6, gravity=0.0, seg_min=0.12, hit_min=0.01, min_len=0.12, collide=False),
-    "leg": SpringPolicy(omega=0.15, drag=0.6, gravity=0.0, seg_min=0.12, hit_min=0.01, min_len=0.12),
+    "hair": SpringPolicy(omega=0.15, drag=0.64, gravity=0.00, seg_min=0.12, hit_min=0.010, min_len=0.050,
+                         stiff_min=1.45, omega_max=1.10, collide=True),
+    "bust": SpringPolicy(omega=0.30, drag=0.80, gravity=0.00, seg_min=0.08, hit_min=0.010, min_len=0.040,
+                         stiff_min=2.0, omega_max=1.05, collide=False),
+    "skirt": SpringPolicy(omega=1.20, drag=0.68, gravity=0.10, seg_min=0.05, hit_min=0.040, min_len=0.050,
+                          stiff_min=1.5, omega_max=1.35, collide=True),
+    "ribbon": SpringPolicy(omega=0.22, drag=0.64, gravity=0.02, seg_min=0.06, hit_min=0.010, min_len=0.050,
+                           stiff_min=0.6, omega_max=1.10, collide=True),
+    "tail_cape": SpringPolicy(omega=0.28, drag=0.65, gravity=0.00, seg_min=0.10, hit_min=0.015, min_len=0.060,
+                              stiff_min=0.8, omega_max=1.15, collide=True),
+    "arm": SpringPolicy(omega=0.35, drag=0.72, gravity=0.00, seg_min=0.08, hit_min=0.010, min_len=0.055,
+                        stiff_min=0.8, omega_max=1.10, collide=False),
+    "leg": SpringPolicy(omega=2.80, drag=0.96, gravity=0.00, seg_min=0.08, hit_min=0.010, min_len=0.060,
+                        stiff_min=3.0, stiff_max=15.0, omega_max=2.90, collide=False),
 }
 
 
 @dataclass(frozen=True)
 class SpringConfig:
-    """SpringBone 构建配置：全局/关系开关 + 按类别索引的策略表。"""
+    """SpringBone 构建配置：全局/关系开关 + 七类策略表 + 分类正则 + 五条护栏。"""
     include_lower: bool = True                # 是否转换裙摆类（skirt）
     stiffness_mul: float = 1.0                # 硬度整体倍率（界面滑块 / CLI --spring-stiffness）
     hair_arm_collide: bool = True             # 头部链是否碰手臂（和 VRoid 一致，放下手臂不穿发）
-    shrink_leg_col: bool = True               # 贴腿短裙静止重叠时缩小大腿碰撞体而非直接丢弃
+    shrink_leg_col: bool = True               # 贴腿裙摆/飘带静止重叠时缩小大腿碰撞体而非直接丢弃
     leg_proxy: bool = True                    # 裙摆 × 腿部胶囊按裙片法线平移代理，避免腿把相邻链劈开
     leg_proxy_max: float = 1.0                # 代理平移上限（倍腿半径）
     leg_proxy_grid: float = 0.005             # 代理平移去重网格（m）
     policies: dict = field(default_factory=lambda: dict(DEFAULT_POLICIES))
+    classify: dict = field(default_factory=lambda: dict(DEFAULT_CLASSIFY))
+    guards: SpringGuards = field(default_factory=SpringGuards)
 
     @classmethod
     def from_rules(
@@ -118,12 +168,47 @@ class SpringConfig:
                 collide=bool(p.get("collide", base.collide)),
             )
         if gravity is not None:
-            for k in ("hair", "arm", "leg"):
+            for k in ("hair", "arm", "leg", "ribbon", "tail_cape"):
                 if k in policies:
                     policies[k] = replace(policies[k], gravity=float(gravity))
         if gravity_lower is not None and "skirt" in policies:
             policies["skirt"] = replace(policies["skirt"], gravity=float(gravity_lower))
-        return cls(include_lower=include_lower, stiffness_mul=stiffness_mul, policies=policies)
+
+        classify = dict(DEFAULT_CLASSIFY)
+        if rules is not None and rules.phys_classify:
+            classify.update(rules.phys_classify)
+
+        base_g = SpringGuards()
+        raw_g = (rules.phys_guards if rules is not None else None) or {}
+        def _opt_float(k):
+            v = raw_g.get(k, getattr(base_g, k))
+            return None if v is None else float(v)
+        def _opt_int(k):
+            v = raw_g.get(k, getattr(base_g, k))
+            return None if v is None else int(v)
+        sk_kinds = raw_g.get("shrink_leg_col_kinds", base_g.shrink_leg_col_kinds)
+        guards = SpringGuards(
+            verlet_div_factor=_opt_float("verlet_div_factor"),
+            hit_len_ratio=_opt_float("hit_len_ratio"),
+            short_skirt_len=_opt_float("short_skirt_len"),
+            gravity_rest_budget=_opt_float("gravity_rest_budget"),
+            bust_max_len=float(raw_g.get("bust_max_len", base_g.bust_max_len)),
+            bust_max_bones=int(raw_g.get("bust_max_bones", base_g.bust_max_bones)),
+            narrow_joint_deg=_opt_float("narrow_joint_deg"),
+            narrow_joint_max_bones=int(raw_g.get("narrow_joint_max_bones", base_g.narrow_joint_max_bones)),
+            narrow_joint_drag=float(raw_g.get("narrow_joint_drag", base_g.narrow_joint_drag)),
+            long_chain_joints=_opt_int("long_chain_joints"),
+            long_chain_drag=float(raw_g.get("long_chain_drag", base_g.long_chain_drag)),
+            shrink_leg_col_kinds=tuple(sk_kinds) if sk_kinds is not None else (),
+            prune_unreachable_colliders=bool(raw_g.get("prune_unreachable_colliders", base_g.prune_unreachable_colliders)),
+        )
+        return cls(
+            include_lower=include_lower,
+            stiffness_mul=stiffness_mul,
+            policies=policies,
+            classify=classify,
+            guards=guards,
+        )
 
     @classmethod
     def from_legacy(
@@ -136,29 +221,30 @@ class SpringConfig:
         seg_min=0.12,
         seg_min_lower=0.05,
         omega=0.15,
-        omega_lower=2.0,
-        drag=0.6,
-        drag_lower=0.6,
-        hit_min_lower=0.045,
+        omega_lower=1.20,
+        drag=0.64,
+        drag_lower=0.68,
+        hit_min_lower=0.04,
         hair_arm_collide=True,
-        stiff_min=2.0,
+        stiff_min=1.45,
         limb_collide=False,
         gravity_limb=None,
-        omega_max=None,
+        omega_max=1.10,
         min_chain_len=0.05,
-        drag_limb=None,
-        omega_max_lower=None,
-        limb_min_len=0.12,
+        drag_limb=0.72,
+        omega_max_lower=1.35,
+        limb_min_len=0.055,
         stiff_max=10.0,
         shrink_leg_col=True,
-        omega_limb=0.5,
+        omega_limb=0.35,
         leg_proxy=True,
         leg_proxy_max=1.0,
         leg_proxy_grid=0.005,
     ):
         """兼容旧的 26 个扁平标量参数（供 pmx2vrm.py / spring_opts 参数扫描复用）。"""
         limb_min = max(min_chain_len, limb_min_len)
-        policies = {
+        policies = dict(DEFAULT_POLICIES)
+        policies.update({
             "hair": SpringPolicy(
                 omega=omega, drag=drag, gravity=gravity,
                 seg_min=seg_min, hit_min=0.01, min_len=min_chain_len,
@@ -168,24 +254,32 @@ class SpringConfig:
             "skirt": SpringPolicy(
                 omega=omega_lower, drag=drag_lower, gravity=gravity_lower,
                 seg_min=seg_min_lower, hit_min=hit_min_lower, min_len=min_chain_len,
-                stiff_min=stiff_min, stiff_max=stiff_max, omega_max=omega_max_lower,
+                stiff_min=1.5 if stiff_min == 1.45 else stiff_min,
+                stiff_max=stiff_max, omega_max=omega_max_lower,
                 collide=True,
             ),
             "arm": SpringPolicy(
                 omega=omega if omega_limb is None else omega_limb,
                 drag=drag if drag_limb is None else drag_limb,
                 gravity=gravity if gravity_limb is None else gravity_limb,
-                seg_min=seg_min, hit_min=0.01, min_len=limb_min,
-                stiff_min=stiff_min, stiff_max=stiff_max, omega_max=omega_max,
+                seg_min=0.08 if seg_min == 0.12 else seg_min,
+                hit_min=0.01, min_len=limb_min,
+                stiff_min=0.8 if stiff_min == 1.45 else stiff_min,
+                stiff_max=stiff_max, omega_max=omega_max,
                 collide=limb_collide,
             ),
             "leg": SpringPolicy(
-                omega=omega, drag=drag, gravity=gravity,
-                seg_min=seg_min, hit_min=0.01, min_len=limb_min,
-                stiff_min=stiff_min, stiff_max=stiff_max, omega_max=omega_max,
-                collide=True,
+                omega=2.80 if omega == 0.15 else omega,
+                drag=0.96 if drag == 0.64 else drag,
+                gravity=gravity,
+                seg_min=0.08 if seg_min == 0.12 else seg_min,
+                hit_min=0.01, min_len=max(min_chain_len, 0.06) if limb_min_len == 0.055 else limb_min,
+                stiff_min=3.0 if stiff_min == 1.45 else stiff_min,
+                stiff_max=15.0 if stiff_max == 10.0 else stiff_max,
+                omega_max=2.90 if omega_max == 1.10 else omega_max,
+                collide=False,
             ),
-        }
+        })
         return cls(
             include_lower=include_lower,
             stiffness_mul=stiffness_mul,
@@ -202,7 +296,7 @@ class SpringConfig:
 class _Chain:
     """拆链后的原始物理骨链（尚未抽稀和挂载碰撞体）。"""
     bones: list
-    kind: str                                 # "hair" | "skirt" | "arm" | "leg"
+    kind: str                                 # "hair"|"bust"|"skirt"|"ribbon"|"tail_cape"|"arm"|"leg"
     anchor: str                               # 最近的 humanoid 祖先骨位名，没有为空串
     limb: tuple                               # (side, "arm"|"leg") 或 None
     flat_group: int                           # 若链内包含平铺连链骨，记其平铺父骨号，否则 None
@@ -232,9 +326,11 @@ class _Stats:
     joints_vrm: int = 0
     virtual: int = 0
     dropped: int = 0
+    pruned: int = 0
     shrunk: int = 0
     proxy: int = 0
     lower: int = 0
+    by_kind: Counter = field(default_factory=Counter)
 
 
 # --------------------------------------------------------------- 几何小工具 --
@@ -316,6 +412,7 @@ class _Collider:
     world_b: tuple                            # 胶囊终点；球体为 None
     radius: float                             # VRM 单位半径
     role: str                                 # 所在骨的 humanoid 骨位名（没有为空串）
+    anchor: str = ""                          # 所在骨或其最近 humanoid 祖先骨位名
 
     @property
     def is_capsule(self):
@@ -334,7 +431,19 @@ class _ColliderBank:
         self.groups = []
 
     @classmethod
-    def from_rigid_bodies(cls, rbs, nb, alias, glob, scale, xf, bone_node, node_pos, vrm_of):
+    def from_rigid_bodies(cls, rbs, nb, alias, glob, scale, xf, bone_node, node_pos, vrm_of, parents=None):
+        def nearest_role(b):
+            cur = b
+            seen = set()
+            while 0 <= cur < nb and cur not in seen:
+                if cur in vrm_of:
+                    return vrm_of[cur]
+                if parents is None:
+                    break
+                seen.add(cur)
+                cur = parents[cur]
+            return ""
+
         items = []
         for rb in rbs:
             b = rb["bone"]
@@ -357,8 +466,10 @@ class _ColliderBank:
                 shape = {"capsule": {"offset": [p0[k] - base[k] for k in range(3)],
                                      "radius": rad,
                                      "tail": [p1[k] - base[k] for k in range(3)]}}
+            role = vrm_of.get(b, "")
             items.append(_Collider(node=node, shape=shape, group=rb["group"], mask=rb["mask"],
-                                   world_a=p0, world_b=p1, radius=rad, role=vrm_of.get(b, "")))
+                                   world_a=p0, world_b=p1, radius=rad,
+                                   role=role, anchor=role or nearest_role(b)))
         return cls(items)
 
     def mask_ids(self, rb):
@@ -385,7 +496,7 @@ class _ColliderBank:
                 v["radius"] = rq
             self.items.append(_Collider(
                 node=src.node, shape=shape, group=src.group, mask=src.mask,
-                world_a=src.world_a, world_b=src.world_b, radius=rq, role=src.role,
+                world_a=src.world_a, world_b=src.world_b, radius=rq, role=src.role, anchor=src.anchor,
             ))
             self._shrunk_cache[key] = len(self.items) - 1
         return self._shrunk_cache[key]
@@ -405,7 +516,7 @@ class _ColliderBank:
             self.items.append(_Collider(
                 node=src.node, shape=shape, group=src.group, mask=src.mask,
                 world_a=tuple(src.world_a[k] + tq[k] for k in range(3)),
-                world_b=wb, radius=src.radius, role=src.role,
+                world_b=wb, radius=src.radius, role=src.role, anchor=src.anchor,
             ))
             self._moved_cache[key] = len(self.items) - 1
         return self._moved_cache[key]
@@ -565,23 +676,69 @@ def _link_flat_bones(dyn, parents, children, bpos, rbs, joints):
     return link
 
 
-def _classify_chain(chain_bones, anc, limb, bpos, hips_y, is_flat=False):
-    """归类单条物理链 → "skirt" | "arm" | "leg" | "hair"。
+def _chain_name_text(bones, chain_bones):
+    """取链根骨的中英文名并做 NFKC 归一化（统一全/半角片假名，如 ﾘﾎﾞﾝ → リボン）。"""
+    if not bones or not chain_bones:
+        return ""
+    b0 = bones[chain_bones[0]]
+    return unicodedata.normalize("NFKC", (b0.get("name") or "") + " " + (b0.get("name_en") or ""))
 
-    * 裙摆类（skirt）= 挂在 hips 上，或挂在躯干上、垂到胯部以下的链（侧面裙片、腰后飘带），
-      或平铺关节连链（is_flat）挂在非 humanoid 根骨（如 全ての親 / センター）下且垂到胯部以下。
-    * 挂在腿/脚上的是腿部配饰（leg：鞋带、腿环、脚踝蝴蝶结），不按裙摆高硬度处理。
-    * 挂在手臂上的是手臂配饰（arm：袖子、手肘吊坠）。
+
+def _classify_chain(chain_bones, anc, limb, bpos, hips_y, is_flat=False,
+                    bones=None, chain_len_m=None, classify=None, guards=None):
+    """7 类混合分类器：先 NFKC 归一化骨名，再按拓扑 + 语义 + 几何严格优先级归类。
+
+    1. 头部/颈部（anc in _HEAD）→ "hair"（保护头部马尾/耳羽/发带/头铃）
+    2. 四肢（limb is not None）→ 腿部短软组织骨归 "bust"，其余归 "arm" / "leg"
+    3. 躯干且命中 sleeve → "arm"（挂在 chest/shoulder 的袖子）
+    4. 躯干且命中 bust（排除 ribbon）+ 几何门控（长度 <= bust_max_len 且骨数 <= bust_max_bones）→ "bust"
+    5. 命中 tail_cape → "tail_cape"
+    6. 命中 ribbon → "ribbon"（复合名如 DressBow / DressBelt / 裙帶 优先于 skirt）
+    7. 挂 hips 或垂过 hips_y → "skirt"
+    8. 兜底 → "hair"
     """
+    cls_re = DEFAULT_CLASSIFY if classify is None else classify
+    g = SpringGuards() if guards is None else guards
+    txt = _chain_name_text(bones, chain_bones) if bones is not None else ""
+
+    def _hit(key):
+        pat = cls_re.get(key)
+        return bool(txt and pat is not None and pat.search(txt))
+
+    if anc in _HEAD:
+        return "hair"
+    if limb is not None:
+        if limb[1] == "leg" and _hit("soft_tissue") and not _hit("ribbon"):
+            return "skip"
+        return limb[1]
+    if anc in _TORSO and _hit("sleeve"):
+        return "arm"
+    if anc in _TORSO and _hit("bust") and not _hit("ribbon"):
+        if len(chain_bones) <= g.bust_max_bones and (chain_len_m is None or chain_len_m <= g.bust_max_len):
+            return "bust"
+    if _hit("tail_cape"):
+        return "tail_cape"
+    if _hit("ribbon"):
+        return "ribbon"
     if anc == "hips" or ((anc in _TORSO or (not anc and is_flat)) and hips_y is not None
                          and min(bpos[b][1] for b in chain_bones) < hips_y):
         return "skirt"
-    if limb:
-        return limb[1]
     return "hair"
 
 
-def _discover_chains(nb, dyn, parents, link, bpos, human_b, vrm_of, include_lower):
+def _est_chain_len_m(chain_bones, bones, bpos, parents, children, dyn, human_set, alias, up_fn, link, glob, scale):
+    """不依赖场景树节点估算单条链长度（米），供分类器几何门控使用。"""
+    last = chain_bones[-1]
+    real = [c for c in children[last] if c not in dyn and c not in human_set and c not in alias]
+    tpos_pmx = bpos[real[0]] if real else _tail_pos(last, bones, bpos, parents, up_fn, link, glob)
+    raw = math.dist(bpos[last], tpos_pmx) + sum(
+        math.dist(bpos[a], bpos[b]) for a, b in zip(chain_bones, chain_bones[1:]))
+    return raw * scale
+
+
+def _discover_chains(nb, dyn, parents, link, bpos, human_b, vrm_of, include_lower,
+                     bones=None, children=None, glob=None, scale=1.0,
+                     human_set=None, alias=None, cfg=None):
     """按物理父子 / 关节连链拆出所有链并分类，返回 (chains, skipped_lower, up_fn)。"""
     def up(b):
         p = parents[b]
@@ -592,6 +749,17 @@ def _discover_chains(nb, dyn, parents, link, bpos, human_b, vrm_of, include_lowe
         u = up(c)
         if u >= 0:
             dkids[u].append(c)
+
+    if children is None and bones is not None:
+        children = [[] for _ in range(nb)]
+        for i, p in enumerate(parents):
+            if 0 <= p < nb:
+                children[p].append(i)
+    hset = set(human_b.values()) if human_set is None else human_set
+    aset = set() if alias is None else alias
+    classify = cfg.classify if cfg is not None else DEFAULT_CLASSIFY
+    guards = cfg.guards if cfg is not None else SpringGuards()
+    policies = cfg.policies if cfg is not None else DEFAULT_POLICIES
 
     def anchor(b):
         p = parents[b]
@@ -634,7 +802,14 @@ def _discover_chains(nb, dyn, parents, link, bpos, human_b, vrm_of, include_lowe
         anc = anchor(r)
         limb = _limb_of(anc)
         flat_group = parents[r] if any(b in link for b in chain_bones) else None
-        kind = _classify_chain(chain_bones, anc, limb, bpos, hips_y, is_flat=flat_group is not None)
+        clen = (_est_chain_len_m(chain_bones, bones, bpos, parents, children, dyn, hset, aset, up, link, glob, scale)
+                if bones is not None else None)
+        kind = _classify_chain(chain_bones, anc, limb, bpos, hips_y, is_flat=flat_group is not None,
+                               bones=bones, chain_len_m=clen, classify=classify, guards=guards)
+        if kind == "skip":
+            continue
+        if kind not in policies:
+            kind = "hair"
         if kind == "skirt" and not include_lower:
             skipped_lower += 1
             continue
@@ -693,28 +868,99 @@ def _decimate_chain(chain_bones, pos, tpos, seg_min):
     return kept, segs
 
 
-def _segment_joint(seg_bones, length, policy, stiffness_mul, dyn, rbs, scale):
-    """按类别策略计算单节 SpringBone 关节参数（不含 node）。"""
+def _build_joint_limits(rbs, joints):
+    """解析 PMX Joint 的旋转限位与弹簧刚度：child_bone → [(parent_bone, max_span_deg, spring_rot_mag)]。"""
+    out = {}
+    nrb = len(rbs)
+    for jt in joints or ():
+        ra, rb_ = jt.get("rb_a", -1), jt.get("rb_b", -1)
+        if not (0 <= ra < nrb and 0 <= rb_ < nrb):
+            continue
+        ba, bb = rbs[ra]["bone"], rbs[rb_]["bone"]
+        rmin = jt.get("rot_min") or (0.0, 0.0, 0.0)
+        rmax = jt.get("rot_max") or (0.0, 0.0, 0.0)
+        srot = jt.get("spring_rot") or (0.0, 0.0, 0.0)
+        span_deg = math.degrees(max(abs(rmax[k] - rmin[k]) for k in range(3)))
+        srot_mag = max(abs(x) for x in srot)
+        out.setdefault(bb, []).append((ba, span_deg, srot_mag))
+    return out
+
+
+def _is_narrow_joint_chain(chain_bones, parents, up_fn, joint_limits, guards):
+    """Guard 4：判断是否为短且全纵向关节极窄限位（0 < span <= narrow_joint_deg 且无旋转弹簧）的半刚性饰品。"""
+    if not joint_limits or guards.narrow_joint_deg is None or len(chain_bones) > guards.narrow_joint_max_bones:
+        return False
+    spans = []
+    for i, b in enumerate(chain_bones):
+        pb = up_fn(b) if i > 0 else parents[b]
+        for ba, sp_deg, sr_mag in joint_limits.get(b, ()):
+            if ba == pb:
+                spans.append((sp_deg, sr_mag))
+    if not spans:
+        return False
+    return all(0.01 < sp <= guards.narrow_joint_deg and sr < 1e-4 for sp, sr in spans)
+
+
+def _cap_chain_gravity(pts, joints, g_policy, budget):
+    """Guard 3：按 three-vrm 静平衡解析静下坠预算反算单链安全重力上限，避免斜伸长链静止塌陷。"""
+    if g_policy <= 0.0 or budget is None:
+        return g_policy
+    coeff = 0.0
+    acc_ang = 0.0
+    for i, jt in enumerate(joints):
+        p0, p1 = pts[i], pts[i + 1]
+        L = math.dist(p0, p1)
+        if L < 1e-6:
+            continue
+        st = max(jt["stiffness"], 1e-4)
+        cos_down = -(p1[1] - p0[1]) / L
+        sin_t = 1.0 if cos_down < 0.0 else math.sqrt(max(0.0, 1.0 - cos_down * cos_down))
+        acc_ang += sin_t / st
+        coeff += L * acc_ang
+    if coeff <= 1e-9 or g_policy * coeff <= budget:
+        return g_policy
+    g_eff = budget / coeff
+    return 0.0 if g_eff < 0.005 else round(g_eff, 4)
+
+
+def _segment_joint(seg_bones, length, policy, stiffness_mul, dyn, rbs, scale,
+                   guards=None, drag_override=None, hit_ratio_override=None):
+    """按类别策略与 Guard 1/2 计算单节 SpringBone 关节参数（不含 node）。"""
+    g = SpringGuards() if guards is None else guards
+    drag = policy.drag if drag_override is None else drag_override
     s = max(policy.omega * length * 60.0, policy.stiff_min)
     if policy.omega_max is not None:
         s = min(s, policy.omega_max * length * 60.0)
-    stiff = round(min(s, policy.stiff_max) * stiffness_mul, 4)
+    s = min(s, policy.stiff_max) * stiffness_mul
+    # Guard 1：乘完 stiffness_mul 之后强制低于最终安全角速度上限（高阻尼强过阻尼类别保留其策略 omega_max）
+    if g.verlet_div_factor is not None and length > 1e-6:
+        om_cap = g.verlet_div_factor * max(0.05, 4.0 - 2.0 * drag)
+        if policy.omega_max is not None:
+            om_cap = max(om_cap, policy.omega_max)
+        s = min(s, om_cap * length * 60.0)
+    stiff = round(max(0.0, s), 4)
     rad = max(_rigid_shape(rbs[dyn[b]], None)[1] for b in seg_bones) * scale
     rad = min(policy.hit_max, max(policy.hit_min, rad))
+    # Guard 2：单节碰撞球半径受单节长度上限约束，杜绝短节球比骨长引发表面弹跳共振
+    ratio = g.hit_len_ratio if hit_ratio_override is None else hit_ratio_override
+    if ratio is not None and length > 1e-6:
+        rad = min(rad, max(0.002, length * ratio))
     return {
         "hitRadius": round(rad, 5),
         "stiffness": stiff,
         "gravityPower": policy.gravity,
         "gravityDir": [0.0, -1.0, 0.0],
-        "dragForce": policy.drag,
+        "dragForce": round(drag, 4),
     }
 
 
 def _plan_chain(chain, cfg, bones, rbs, dyn, parents, children, human_set, alias,
                 bpos, glob, scale, xf, bone_node, node_pos, up_fn, link,
-                bank, cloth_normals, hips_pos, stats):
-    """单条物理链的纯计算规划（抽稀、硬度、碰撞筛选、腿部代理与半径收缩）。返回 _ChainPlan 或 None。"""
+                bank, cloth_normals, hips_pos, stats, joint_limits=None, hips_y_vrm=None,
+                kept_base_by_bone=None):
+    """单条物理链的纯计算规划（抽稀、硬度、五条护栏、碰撞筛选、腿部代理与半径收缩）。返回 _ChainPlan 或 None。"""
     policy = cfg.policies[chain.kind]
+    guards = cfg.guards
     chain_bones = chain.bones
     if any(bone_node(b) is None for b in chain_bones):
         return None
@@ -731,8 +977,8 @@ def _plan_chain(chain, cfg, bones, rbs, dyn, parents, children, human_set, alias
         virtual_name = (bones[last]["name"] or "bone") + "_tail"
 
     pos = {b: xf(bpos[b]) for b in chain_bones}
-    # 过短的链（3 cm 的胸部物理骨、四肢短配饰）只会高频颤动，不做 SpringBone；
-    # 但从裙摆主链末端分叉出来的裙边短节（如 1→2 分叉的裙底末圈）放宽至 1.2 cm，避免裙边一格软一格硬
+    # 过短的链只会高频颤动，不做 SpringBone；
+    # 但从裙摆主链末端分叉出来的裙边短节放宽至 1.2 cm，避免裙边一格软一格硬
     length = math.dist(pos[last], tpos) + sum(
         math.dist(pos[a], pos[b]) for a, b in zip(chain_bones, chain_bones[1:]))
     min_len = min(policy.min_len, 0.012) if (chain.kind == "skirt" and up_fn(chain_bones[0]) >= 0) else policy.min_len
@@ -740,22 +986,57 @@ def _plan_chain(chain, cfg, bones, rbs, dyn, parents, children, human_set, alias
         stats.tiny += 1
         return None
 
+    # 极短裙边/腰侧短裙饰（< short_skirt_len，如 7.7 cm 2 节裙饰）降刚度提阻尼缩球，不套用大长裙高硬度
+    hit_ratio_ov = None
+    if chain.kind == "skirt" and guards.short_skirt_len and length < guards.short_skirt_len:
+        policy = replace(policy, omega=min(policy.omega, 0.60), drag=max(policy.drag, 0.75),
+                         omega_max=min(policy.omega_max, 0.90) if policy.omega_max is not None else 0.90)
+        hit_ratio_ov = min(guards.hit_len_ratio, 0.50) if guards.hit_len_ratio is not None else 0.50
+
     kept, segs = _decimate_chain(chain_bones, pos, tpos, policy.seg_min)
     stats.joints_mmd += len(chain_bones)
     stats.joints_vrm += len(kept)
 
+    narrow_drag = _is_narrow_joint_chain(chain_bones, parents, up_fn, joint_limits, guards)
+    long_chain = guards.long_chain_joints is not None and len(kept) >= guards.long_chain_joints
+    half_idx = len(kept) // 2
+
     pts = [pos[b] for b in kept] + [tpos]
     joints = []
     for i, b in enumerate(kept):
-        jt = _segment_joint(segs[i], math.dist(pts[i], pts[i + 1]), policy, cfg.stiffness_mul, dyn, rbs, scale)
+        drag_i = policy.drag
+        if narrow_drag:
+            drag_i = max(drag_i, guards.narrow_joint_drag)
+        if long_chain and i >= half_idx:
+            drag_i = max(drag_i, guards.long_chain_drag)
+        jt = _segment_joint(segs[i], math.dist(pts[i], pts[i + 1]), policy, cfg.stiffness_mul,
+                            dyn, rbs, scale, guards=guards, drag_override=drag_i,
+                            hit_ratio_override=hit_ratio_ov)
         jt["node"] = bone_node(b)
         joints.append(jt)
+
+    # Guard 3：解析静下坠预算限幅单链重力
+    g_eff = _cap_chain_gravity(pts, joints, policy.gravity, guards.gravity_rest_budget)
+    if g_eff != policy.gravity:
+        for jt in joints:
+            jt["gravityPower"] = g_eff
+
     tail_joint = dict(joints[-1])
     tail_joint["node"] = tail_node
     joints.append(tail_joint)
 
-    # 碰撞体筛选：按 PMX 掩码，再处理同侧四肢 / 头部-手臂 / 裙摆腿部代理 / 静止重叠退让
+    # 碰撞体筛选：按 PMX 掩码，再处理父子分叉碰撞一致性 / 同侧四肢 / 头部-手臂 / 跨区不可达裁剪 / 腿部代理 / 静止重叠退让
     on_head = chain.anchor in _HEAD
+    is_lower_anchor = chain.anchor == "hips" or (chain.limb is not None and chain.limb[1] == "leg")
+    root_y = pts[0][1]
+    min_y_reach = root_y - length - 0.05
+    max_y_reach = root_y + length + 0.05
+
+    parent_dyn = up_fn(chain_bones[0])
+    parent_kept = (kept_base_by_bone.get(parent_dyn)
+                   if (kept_base_by_bone is not None and parent_dyn >= 0) else None)
+    my_kept = set()
+
     normal = None
     if chain.kind == "skirt" and cloth_normals:
         mid = pts[len(pts) // 2]
@@ -763,14 +1044,31 @@ def _plan_chain(chain, cfg, bones, rbs, dyn, parents, children, human_set, alias
 
     ids = []
     candidates = bank.mask_ids(rbs[dyn[chain_bones[0]]]) if policy.collide else []
-    for ci in candidates:
+    for base_ci in candidates:
+        if parent_kept is not None and base_ci not in parent_kept:
+            # 父动态链未避让该碰撞体（掩码未开或静止重叠已舍弃），分叉子链同步跳过，避免被父链推进内部猛弹撕裂
+            stats.pruned += 1
+            continue
+        ci = base_ci
         col = bank.items[ci]
-        if chain.limb and _limb_of(col.role) == chain.limb:
+        col_role = col.anchor or col.role
+        if chain.limb and _limb_of(col_role) == chain.limb:
             continue
-        if on_head and not cfg.hair_arm_collide and (_limb_of(col.role) or ("", ""))[1] == "arm":
+        if on_head and not cfg.hair_arm_collide and (_limb_of(col_role) or ("", ""))[1] == "arm":
             continue
+        # Guard 5c：保守几何跨区不可达裁剪（短发不碰腿，下装不碰头颈；过膝长发完整保留腿部碰撞体）
+        if guards.prune_unreachable_colliders and col_role:
+            if on_head and hips_y_vrm is not None and min_y_reach > hips_y_vrm:
+                if any(k in col_role for k in _LEG_PARTS):
+                    stats.pruned += 1
+                    continue
+            elif is_lower_anchor and col_role in ("head", "neck"):
+                col_ymin = (min(col.world_a[1], col.world_b[1]) if col.world_b is not None else col.world_a[1]) - col.radius
+                if max_y_reach < col_ymin - 0.05:
+                    stats.pruned += 1
+                    continue
         proxied = False
-        if normal and ("UpperLeg" in col.role or "LowerLeg" in col.role) and col.is_capsule:
+        if normal and ("UpperLeg" in col_role or "LowerLeg" in col_role) and col.is_capsule:
             t = _ClothNormals.leg_proxy_shift(col, pts[1:], normal, cfg.leg_proxy_max)
             if t:
                 ci = bank.moved(ci, t, cfg.leg_proxy_grid)
@@ -780,22 +1078,27 @@ def _plan_chain(chain, cfg, bones, rbs, dyn, parents, children, human_set, alias
         minc = min(bank.clearance(pt, ci) for pt in pts[1:])
         if minc > 0.0:
             ids.append(ci)
+            my_kept.add(base_ci)
             if proxied:
                 stats.proxy += 1
             continue
-        # 贴腿的短裙：PMX 的大腿刚体常比腿粗，静止时裙片就在里面。给这条链另配一个缩小到刚好
-        # 让开静止裙片的同位置碰撞体，而不是整个舍弃（实测穗穗走路穿腿率从 4.2% 降到 1.7%）
+        # Guard 5b：贴腿的短裙 / 垂胯飘带 / 尾披风静止重叠时，缩小大腿碰撞体而非直接舍弃
         r0 = col.radius
         r1 = r0 + minc - 0.005
-        if cfg.shrink_leg_col and chain.kind == "skirt" and "UpperLeg" in col.role and r1 >= max(0.02, r0 * 0.4):
+        if (cfg.shrink_leg_col and chain.kind in guards.shrink_leg_col_kinds
+                and "UpperLeg" in col_role and r1 >= max(0.02, r0 * 0.4)):
             ids.append(bank.shrunk(ci, r1))
+            my_kept.add(base_ci)
             if proxied:
                 stats.proxy += 1
         else:
             stats.dropped += 1
 
-    # 只缩静止时确实贴着碰撞体的那几节（按最近碰撞体一次收缩，与碰撞体遍历顺序无关；
-    # 否则贴着胯部的那几节在开始模拟时会被推开，长裙从根部被撬开）
+    if kept_base_by_bone is not None:
+        for b in chain_bones:
+            kept_base_by_bone[b] = my_kept
+
+    # 只缩静止时确实贴着碰撞体的那几节（按最近碰撞体一次收缩，与碰撞体遍历顺序无关）
     if ids:
         for i, jt in enumerate(joints[:-1]):
             min_c = min(bank.clearance(pts[i + 1], ci) for ci in ids)
@@ -805,6 +1108,7 @@ def _plan_chain(chain, cfg, bones, rbs, dyn, parents, children, human_set, alias
     joints[-1]["hitRadius"] = joints[-2]["hitRadius"]
     if chain.kind == "skirt":
         stats.lower += 1
+    stats.by_kind[chain.kind] += 1
 
     return _ChainPlan(
         name=bones[chain_bones[0]]["name"] or "",
@@ -839,8 +1143,9 @@ def _log_summary(log, cfg, stats, n_springs, n_cols, n_groups, cross):
     p_hair = cfg.policies["hair"]
     p_skirt = cfg.policies["skirt"]
     p_arm = cfg.policies["arm"]
-    log("SpringBone：%d 条链（裙摆类 %d、头发等 %d）· 碰撞体 %d · 碰撞组 %d"
-        % (n_springs, stats.lower, n_springs - stats.lower, n_cols, n_groups))
+    parts = [_KIND_LABEL[k] % stats.by_kind[k] for k in _KIND_ORDER if stats.by_kind.get(k)]
+    log("SpringBone：%d 条链（%s）· 碰撞体 %d · 碰撞组 %d"
+        % (n_springs, "、".join(parts), n_cols, n_groups))
     if stats.skipped_lower:
         log("SpringBone：按设置跳过 %d 条下半身物理链（裙摆等）" % stats.skipped_lower)
     if stats.linked:
@@ -943,19 +1248,27 @@ def build_springs(model, parents, alias, human_b, glob, bpos, scale, xf,
 
     link = _link_flat_bones(dyn, parents, children, bpos, rbs, joints) if set_parent is not None else {}
     chains, skipped_lower, up_fn = _discover_chains(
-        nb, dyn, parents, link, bpos, human_b, vrm_of, cfg.include_lower)
+        nb, dyn, parents, link, bpos, human_b, vrm_of, cfg.include_lower,
+        bones=bones, children=children, glob=glob, scale=scale,
+        human_set=human_set, alias=alias, cfg=cfg)
 
-    bank = _ColliderBank.from_rigid_bodies(rbs, nb, alias, glob, scale, xf, bone_node, node_pos, vrm_of)
+    bank = _ColliderBank.from_rigid_bodies(
+        rbs, nb, alias, glob, scale, xf, bone_node, node_pos, vrm_of, parents=parents)
     cloth_normals = _ClothNormals.from_cloth(cloth if cfg.leg_proxy else None, chains)
     hips_pos = xf(bpos[human_b["hips"]]) if "hips" in human_b else (0.0, 0.0, 0.0)
+    hips_y_vrm = hips_pos[1] if "hips" in human_b else None
+    joint_limits = _build_joint_limits(rbs, joints)
 
     stats = _Stats(skipped_lower=skipped_lower)
+    kept_base_by_bone = {}
     plans = []
     for chain in chains:
         plan = _plan_chain(
             chain, cfg, bones, rbs, dyn, parents, children, human_set, alias,
             bpos, glob, scale, xf, bone_node, node_pos, up_fn, link,
             bank, cloth_normals, hips_pos, stats,
+            joint_limits=joint_limits, hips_y_vrm=hips_y_vrm,
+            kept_base_by_bone=kept_base_by_bone,
         )
         if plan is not None:
             plans.append(plan)
@@ -974,12 +1287,12 @@ def build_springs(model, parents, alias, human_b, glob, bpos, scale, xf,
 def _build_springs(model, parents, alias, human_b, glob, bpos, scale, xf,
                    bone_node, node_pos, add_node, include_lower=True,
                    stiffness_mul=1.0, gravity=0.0, gravity_lower=0.1,
-                   seg_min=0.12, seg_min_lower=0.05, omega=0.15, omega_lower=2.0,
-                   drag=0.6, drag_lower=0.6, hit_min_lower=0.045,
-                   hair_arm_collide=True, stiff_min=2.0, limb_collide=False,
-                   gravity_limb=None, omega_max=None, min_chain_len=0.05,
-                   drag_limb=None, omega_max_lower=None, limb_min_len=0.12,
-                   stiff_max=10.0, shrink_leg_col=True, omega_limb=0.5,
+                   seg_min=0.12, seg_min_lower=0.05, omega=0.15, omega_lower=1.20,
+                   drag=0.64, drag_lower=0.68, hit_min_lower=0.04,
+                   hair_arm_collide=True, stiff_min=1.45, limb_collide=False,
+                   gravity_limb=None, omega_max=1.10, min_chain_len=0.05,
+                   drag_limb=0.72, omega_max_lower=1.35, limb_min_len=0.055,
+                   stiff_max=10.0, shrink_leg_col=True, omega_limb=0.35,
                    set_parent=None, cloth=None, leg_proxy=True, leg_proxy_max=1.0, leg_proxy_grid=0.005,
                    log=None):
     """向后兼容包装：把旧的扁平关键字参数转成 SpringConfig 后调用 build_springs。"""

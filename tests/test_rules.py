@@ -73,6 +73,13 @@ class MergeAndValidationTest(unittest.TestCase):
         self.assertIn("custom_hi", merged["expressions"]["extras"]["hide_highlight_exact_mats"])
         self.assertEqual(merged["physics"]["policies"]["hair"]["drag"], 0.75)
         self.assertEqual(merged["physics"]["policies"]["hair"]["omega"], base["physics"]["policies"]["hair"]["omega"])
+        # physics.guards 覆写能穿透到 SpringConfig.from_rules
+        gpatch = {"version": 1, "physics": {"guards": {"hit_len_ratio": 0.65, "prune_unreachable_colliders": False}}}
+        self.assertEqual(rules.validate_overlay(gpatch), [])
+        rs_g = rules.RuleSet(rules.merge_data(base, gpatch))
+        cfg_g = springbone.SpringConfig.from_rules(rs_g)
+        self.assertAlmostEqual(cfg_g.guards.hit_len_ratio, 0.65)
+        self.assertFalse(cfg_g.guards.prune_unreachable_colliders)
 
     def test_validation_catches_errors_and_skips_bad_files(self):
         bad_cases = [
@@ -84,6 +91,10 @@ class MergeAndValidationTest(unittest.TestCase):
             {"expressions": {"extras": {"hide_highlight_mat_re": "(bad"}}},
             {"materials": {"prune_dead_alpha0": "yes"}},
             {"physics": {"policies": {"hair": {"drag": 1.2}}}},
+            {"physics": {"guards": {"unknown_guard": 1}}},
+            {"physics": {"guards": {"verlet_div_factor": 1.5}}},
+            {"physics": {"guards": {"bust_max_bones": 1.5}}},
+            {"physics": {"guards": {"prune_unreachable_colliders": "yes"}}},
         ]
         for case in bad_cases:
             self.assertTrue(rules.validate_overlay(case), case)
