@@ -32,6 +32,7 @@ import copy
 import os
 import re
 import shutil
+import struct
 import tempfile
 import time
 import traceback
@@ -146,6 +147,27 @@ def _decodings(raw, first):
     return out
 
 
+def _unicode_path_extra(extra):
+    """解析 Info-ZIP Unicode Path Extra Field（0x7075）→ (name_crc32, utf8_name) 或 None。"""
+    pos, n = 0, len(extra or b"")
+    while pos + 4 <= n:
+        tp, ln = struct.unpack_from("<HH", extra, pos)
+        end = pos + 4 + ln
+        if end > n:
+            break
+        if tp == 0x7075 and ln >= 5:
+            ver, crc = struct.unpack_from("<BL", extra, pos + 4)
+            if ver == 1:
+                try:
+                    name = extra[pos + 9:end].decode("utf-8").split("\x00", 1)[0]
+                except UnicodeDecodeError:
+                    name = ""
+                if name:
+                    return crc, name
+        pos = end
+    return None
+
+
 def zip_members(zf):
     """→ [(ZipInfo, [候选文件名, …])]，第一个是默认用的。
 
@@ -153,19 +175,47 @@ def zip_members(zf):
     而且同一个包里可能两种混着（作者的日文原文件 + 后加的中文文件）。先给整包选一种主编码
     （严格解得通、且「像正常中日文」得分最高的），每个文件再按常用字多少挑解法（见 _decodings），
     解压后还会用 PMX 里记录的贴图路径纠正（见 extract_zip）。
+    若条目自带 Info-ZIP Unicode Path 扩展字段（0x7075，7-Zip / Bandizip / WinRAR 常见；Python 3.12+
+    的 zipfile 会直接把 i.filename 替换为 UTF-8 串而保持 flag_bits=0），直接保留其 Unicode 文件名。
     """
     infos = zf.infolist()
-    legacy = [i.filename.encode("cp437") for i in infos if not i.flag_bits & 0x800]
-    best, best_score = "gbk", None
-    for enc in ("utf-8", "gbk", "cp932"):
-        try:
-            text = "".join(r.decode(enc) for r in legacy)
-        except UnicodeDecodeError:
+    resolved = {}
+    raw_bytes = {}
+    for i in infos:
+        key = id(i)
+        if i.flag_bits & 0x800:
+            resolved[key] = i.filename
             continue
-        sc = _score(text) + (len(text) if enc == "utf-8" else 0)   # 严格 UTF-8 解得通基本就是它
-        if best_score is None or sc > best_score:
-            best, best_score = enc, sc
-    return [(i, [i.filename] if i.flag_bits & 0x800 else _decodings(i.filename.encode("cp437"), best))
+        up = _unicode_path_extra(i.extra)
+        if up is not None and i.filename == up[1]:
+            # Python 3.12+ 已通过 0x7075 将 i.filename 解为 UTF-8（含落在 cp437 内的拉丁字符如 café）
+            resolved[key] = i.filename
+            continue
+        try:
+            raw = i.filename.encode("cp437")
+        except UnicodeEncodeError:
+            # 标准库已将文件名解为非 cp437 Unicode，直接保留
+            resolved[key] = i.filename
+            continue
+        if up is not None and (zlib.crc32(raw) & 0xFFFFFFFF) == up[0]:
+            # Python 3.11 及更早版本未解码 0x7075：CRC32 匹配时直接采用无损 UTF-8 名
+            resolved[key] = up[1]
+            continue
+        raw_bytes[key] = raw
+
+    best, best_score = "gbk", None
+    if raw_bytes:
+        legacy = list(raw_bytes.values())
+        for enc in ("utf-8", "gbk", "cp932"):
+            try:
+                text = "".join(r.decode(enc) for r in legacy)
+            except UnicodeDecodeError:
+                continue
+            sc = _score(text) + (len(text) if enc == "utf-8" else 0)   # 严格 UTF-8 解得通基本就是它
+            if best_score is None or sc > best_score:
+                best, best_score = enc, sc
+
+    return [(i, [resolved[id(i)]] if id(i) in resolved else _decodings(raw_bytes[id(i)], best))
             for i in infos]
 
 

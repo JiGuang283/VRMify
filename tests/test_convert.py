@@ -2382,6 +2382,46 @@ class PipelineTest(Base):
         m = vrmio.read_glb(outs[0])[0]["extensions"]["VRMC_vrm"]["meta"]
         self.assertEqual((m["name"], m["authors"]), ("zip 模型", ["someone"]))
 
+    def test_zip_unicode_path_extra_0x7075(self):
+        """未设 UTF-8 标志但带 Info-ZIP 0x7075 扩展字段的 ZIP（中文与拉丁重音字符）在 Python 3.11/3.12+ 均不崩溃且精确还原文件名。"""
+        import struct
+        import zlib
+        z = os.path.join(self.tmp, "u7075.zip")
+        entries = [
+            ("模型/莱亚_祈星.txt", "模型/莱亚_祈星.txt".encode("gbk"), b"hello"),
+            ("café/测试.txt", "cafe/测试.txt".encode("gbk"), b"world"),
+            ("普通/legacy_旧包.txt", "普通/legacy_旧包.txt".encode("gbk"), b"old"),
+        ]
+        local_parts, cd_parts = [], []
+        offset = 0
+        for idx, (u_name, raw_name, payload) in enumerate(entries):
+            crc = zlib.crc32(payload) & 0xFFFFFFFF
+            extra = b""
+            if idx < 2:
+                u_bytes = u_name.encode("utf-8")
+                body = struct.pack("<BL", 1, zlib.crc32(raw_name) & 0xFFFFFFFF) + u_bytes
+                extra = struct.pack("<HH", 0x7075, len(body)) + body
+            lfh = struct.pack("<IHHHHHIIIHH", 0x04034B50, 20, 0, 0, 0, 0,
+                              crc, len(payload), len(payload), len(raw_name), len(extra)) + raw_name + extra
+            local_parts.append(lfh + payload)
+            cdh = struct.pack("<IHHHHHHIIIHHHHHII", 0x02014B50, 20, 20, 0, 0, 0, 0,
+                              crc, len(payload), len(payload), len(raw_name), len(extra), 0, 0, 0, 0, offset) + raw_name + extra
+            cd_parts.append(cdh)
+            offset += len(lfh) + len(payload)
+        cd = b"".join(cd_parts)
+        eocd = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, len(entries), len(entries), len(cd), offset, 0)
+        with open(z, "wb") as f:
+            f.write(b"".join(local_parts) + cd + eocd)
+
+        with zipfile.ZipFile(z) as zf:
+            names = [cands[0] for _, cands in pipeline.zip_members(zf)]
+        self.assertEqual(names, ["模型/莱亚_祈星.txt", "café/测试.txt", "普通/legacy_旧包.txt"])
+
+        dest = os.path.join(self.tmp, "u7075_out")
+        self.assertEqual(pipeline.extract_zip(z, dest), 3)
+        for rel in ("模型/莱亚_祈星.txt", "café/测试.txt", "普通/legacy_旧包.txt"):
+            self.assertTrue(os.path.isfile(os.path.join(dest, *rel.split("/"))), rel)
+
 
 class EngineFixesTest(Base):
     """v1.1 Phase 1：5 项转换器核心引擎硬伤回归单测。"""
