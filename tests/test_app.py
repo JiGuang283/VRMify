@@ -840,6 +840,87 @@ class ArchivePreviewTest(unittest.TestCase):
             srv.server_close()
             backend.close()
 
+    def test_http_encrypted_archive_password_flow(self):
+        """加密压缩包端到端：无密码触发 need_password → 错密报 wrong 并清理 → 正确密码仅存内存、可预览且可转换。"""
+        import time
+        import urllib.request
+        from tests import synth
+        from tests.test_convert import PipelineTest
+
+        src = os.path.dirname(synth.build(os.path.join(self.tmp, "enc_src"), "a"))
+        with open(os.path.join(src, "a.pmx"), "rb") as fh:
+            pmx_bytes = fh.read()
+        z1 = os.path.join(self.tmp, "locked1.zip")
+        z2 = os.path.join(self.tmp, "locked2.zip")
+        PipelineTest._make_encrypted_zip(z1, {"m/a.pmx": pmx_bytes}, "pw123")
+        PipelineTest._make_encrypted_zip(z2, {"m/b.pmx": pmx_bytes}, "pw123")
+
+        backend, srv, url = server.serve(0)
+        try:
+            def post(path, body):
+                req = urllib.request.Request(url + path, data=json.dumps(body).encode("utf-8"),
+                                             headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req) as r:
+                    return json.loads(r.read())
+
+            def wait_idle():
+                for _ in range(500):
+                    with backend.lock:
+                        if not backend.preview_jobs and not backend.extract_jobs and not backend.busy:
+                            return
+                    time.sleep(0.01)
+
+            f1, f2 = post("api/add", {"paths": [z1, z2]})["added"]
+
+            # 1) 无密码预览 → 标记 need_password="need"
+            post("api/preview", {"id": f1})
+            wait_idle()
+            st = {x["id"]: x for x in backend.state()["files"]}
+            self.assertEqual(st[f1].get("need_password"), "need")
+
+            # 2) 输入错误密码 → 标记 need_password="wrong" 且内存中错误密码被清掉
+            post("api/archive/password", {"id": f1, "password": "bad"})
+            post("api/preview", {"id": f1})
+            wait_idle()
+            st = {x["id"]: x for x in backend.state()["files"]}
+            self.assertEqual(st[f1].get("need_password"), "wrong")
+            self.assertNotIn(f1, backend.passwords)
+
+            # 让 f2 也进入 need_password 状态，验证 apply_all=True 同时解锁两个
+            post("api/archive/members", {"id": f2})
+            wait_idle()
+            r = post("api/archive/password", {"id": f1, "password": "pw123", "all": True})
+            self.assertEqual(set(r["ids"]), {f1, f2})
+
+            # 密码绝不落盘到 settings.json / edits.json，也不出现在 state() 里
+            self.assertNotIn("pw123", json.dumps(backend.state()))
+            for cfg in (server.SETTINGS, server.EDITS):
+                if os.path.isfile(cfg):
+                    with open(cfg, encoding="utf-8") as fh:
+                        self.assertNotIn("pw123", fh.read())
+
+            # 3) 正确密码后预览与转换均成功
+            post("api/preview", {"id": f1})
+            wait_idle()
+            pv = post("api/preview", {"id": f1})
+            self.assertEqual(pv["source"], "preview")
+
+            out_dir = os.path.join(self.tmp, "enc_out")
+            backend.set_options({"output": {"mode": "folder", "folder": out_dir, "subfolder": False}})
+            self.assertTrue(post("api/convert", {"ids": [f1, f2]})["started"])
+            wait_idle()
+            st = {x["id"]: x for x in backend.state()["files"]}
+            self.assertEqual((st[f1]["status"], st[f2]["status"]), ("done", "done"))
+            self.assertIsNone(st[f1].get("need_password"))
+
+            # 4) 移除文件同时清理内存中的密码
+            post("api/remove", {"ids": [f1]})
+            self.assertNotIn(f1, backend.passwords)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            backend.close()
+
 
 if __name__ == "__main__":
     unittest.main()

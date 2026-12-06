@@ -16,9 +16,11 @@ TEMPLATES = {
     "输出目录：%s": "Output folder: {0}",
     "解压出 %d 个文件，其中模型 %d 个：%s": "Extracted {0} files, {1} of them models: {2}",
     "解压内层压缩包 %s": "Extracting the inner archive {0}",
-    "压缩包有密码，本程序不能解压带密码的压缩包：请先用解压软件输入密码解压，再把解压出来的文件夹拖进来":
-        "The archive is password-protected, which VRMify can't open: extract it with your archive tool "
-        "(entering the password), then drop the extracted folder in",
+    "压缩包有密码，请输入解压密码后重试（也可先手动解压再拖入文件夹）":
+        "This archive is password-protected; enter the password to continue (or extract it first and drop the folder)",
+    "解压密码不正确，请重新输入": "Incorrect archive password; please try again",
+    "解压带密码的 %s 需要安装 7-Zip（https://www.7-zip.org/）后重试，或者先手动解压再把文件夹拖进来":
+        "Extracting a password-protected {0} requires 7-Zip (https://www.7-zip.org/); install it and retry, or extract the archive yourself and drop the folder",
     "用 %s 解压": "Extracting with {0}",
     "%s共有 %d 个模型，并行转换 %d 个": "{1} models {0}, converting {2} at a time",
     "压缩包中": "in the archive",

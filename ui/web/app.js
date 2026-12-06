@@ -5,7 +5,7 @@
 //   tune.js     tune panel (per-model adjustments written into the VRM)
 //   layout.js   drag handles for the column widths
 import { $, S, api, errText, esc, pick, t, toast } from './core.js';
-import { renderFiles } from './files.js';
+import { consumePwRetry, openPwModal, renderFiles } from './files.js';
 import { applyOptsToForm, renderOutFolder, setOnOptsChange, syncDependents } from './options.js';
 import { appendLog, relocalizeLog, renderStatus } from './run.js';
 import { applyLayout } from './layout.js';
@@ -20,6 +20,7 @@ function applyLang() {
   document.querySelectorAll('[data-i18n-title]').forEach((e) => { e.title = t(e.dataset.i18nTitle); });
   document.querySelectorAll('[data-lang]').forEach((b) => b.classList.toggle('on', b.dataset.lang === S.lang));
   $('fileList').dataset.empty = t('empty');
+  if ($('pwToggle')) $('pwToggle').textContent = t($('pwInput').type === 'password' ? 'pwShow' : 'pwHide');
   renderModeNote();
   renderStatus(); renderOutFolder(); syncDependents(); relocalizeLog();
   syncPreviewBar();
@@ -64,7 +65,11 @@ function handleEvent(ev) {
     renderFiles();
     // a file just finished converting → open it in the preview: the first one of each run (unless the Tune
     // panel has unsaved changes for the model on screen), and the one already on screen (show the real output)
-    if (ev.file.status === 'done' && was === 'running') queueThumb(ev.file);
+    if (ev.file.status === 'done' && was === 'running') { consumePwRetry(ev.file.id); queueThumb(ev.file); }
+    if (ev.file.status === 'error' && was === 'running' && ev.file.need_password === 'wrong') {
+      const retry = consumePwRetry(ev.file.id);
+      if (retry) openPwModal(ev.file.id, retry, true);
+    }
     if (ev.file.status === 'done' && was !== 'done' && ev.file.outputs.some((o) => o.url || o.previewable)) {
       const first = !S.autoOpened && !(T.dirty && T.fid === S.current && ev.file.id !== S.current);
       if (first) S.autoOpened = true;
@@ -76,12 +81,19 @@ function handleEvent(ev) {
   } else if (ev.type === 'files') loadState();
   else if (ev.type === 'members') {
     const f = S.files.find((x) => x.id === ev.file);
-    if (f && ev.members) { f.members = ev.members; renderFiles(); }
+    if (f && ev.members) { consumePwRetry(ev.file); f.members = ev.members; renderFiles(); }
+    else if (ev.need_password && ev.file === S.current) { showBusy(null); openPwModal(ev.file, 'preview', ev.need_password === 'wrong'); }
     else if (ev.error && ev.file === S.current) { showBusy(null); toast(t('pvFailed', { err: errText(ev.error, ev.error_en) })); }
   } else if (ev.type === 'busy') {
     S.busy = ev.busy;
     if (ev.busy) S.autoOpened = false;
-    else { S.progress = null; S.result = { done: ev.done, failed: ev.failed, skipped: ev.skipped || 0 }; }
+    else {
+      S.progress = null; S.result = { done: ev.done, failed: ev.failed, skipped: ev.skipped || 0 };
+      if (!ev.done && ev.failed === 1 && $('pwModal').hidden) {
+        const locked = S.files.filter((x) => x.status === 'error' && x.need_password === 'need');
+        if (locked.length === 1) openPwModal(locked[0].id, 'convert', false);
+      }
+    }
     renderStatus();
   } else if (ev.type === 'progress') { S.progress = ev; renderStatus(); }
   else if (ev.type === 'preview_busy') {
@@ -90,8 +102,12 @@ function handleEvent(ev) {
     if (ev.file !== S.current) return;
     const keep = S.pendingKeepView, optsSig = S.pendingOptsSig;
     S.pendingKeepView = false; S.pendingOptsSig = null;
-    if (ev.error) { showBusy(null); toast(t('pvFailed', { err: errText(ev.error, ev.error_en) })); }
-    else loadModel(ev.url, ev.name, keep, { ...ev, optsSig });
+    if (ev.need_password) {
+      consumePwRetry(ev.file);
+      showBusy(null);
+      openPwModal(ev.file, 'preview', ev.need_password === 'wrong');
+    } else if (ev.error) { showBusy(null); toast(t('pvFailed', { err: errText(ev.error, ev.error_en) })); }
+    else { consumePwRetry(ev.file); loadModel(ev.url, ev.name, keep, { ...ev, optsSig }); }
   }
 }
 

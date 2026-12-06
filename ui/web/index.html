@@ -300,6 +300,26 @@
     </div>
   </main>
 </div>
+<div id="pwModal" class="modal" hidden>
+  <form id="pwForm" class="modal-card">
+    <div class="modal-head">
+      <h2 data-i18n="pwTitle"></h2>
+      <button type="button" id="pwClose" class="icon" aria-label="Close">✕</button>
+    </div>
+    <div id="pwFile" class="pw-file"></div>
+    <div class="pw-input-row">
+      <input id="pwInput" type="password" class="input" autocomplete="off" data-i18n-ph="pwPlaceholder">
+      <button type="button" id="pwToggle" class="btn small ghost"></button>
+    </div>
+    <div id="pwErr" class="err" hidden></div>
+    <label id="pwAllRow" class="switch" hidden><input type="checkbox" id="pwAll"><span data-i18n="pwApplyAll"></span></label>
+    <div class="hint flush" data-i18n="pwHint"></div>
+    <div class="modal-foot">
+      <button type="button" id="pwCancel" class="btn small" data-i18n="cancel"></button>
+      <button type="submit" id="pwSubmit" class="btn small primary" data-i18n="pwUnlock"></button>
+    </div>
+  </form>
+</div>
 <div id="toast" class="toast"></div>
 <script type="module" src="app.js"></script>
 </body>

@@ -36,6 +36,7 @@ import tempfile
 import time
 import traceback
 import zipfile
+import zlib
 
 import formats.longpath  # noqa: F401  Windows 超长路径支持（子进程 / CLI 入口同样生效）
 from formats import archive
@@ -174,31 +175,72 @@ def _safe_parts(name):
     return parts
 
 
-def extract_zip(path, dest):
+def _pw_bytes(password):
+    """ZIP 密码字节候选：优先 UTF-8；含非 ASCII 时再补 GBK / cp932（老打包工具按系统编码写密码）。"""
+    out = []
+    for enc in ("utf-8", "gbk", "cp932"):
+        try:
+            b = password.encode(enc)
+        except UnicodeEncodeError:
+            continue
+        if b not in out:
+            out.append(b)
+    return out
+
+
+def extract_zip(path, dest, password=None, log=None):
     """安全解压（去掉绝对路径和 ..，不会写到 dest 外面），返回解出的文件数。
 
+    带密码的 ZIP：传统 ZipCrypto 用标准库解压；遇到 AES-256（NotImplementedError）自动交给
+    formats/archive.py 用 7-Zip / Bandizip 等外部工具解压。
     文件名按 zip_members 的默认解码落盘后，再读每个 PMX：某个文件换一种解码正好是 PMX 引用的
     贴图路径（或 PMX 自己的模型名），就改成那个名字——否则贴图对不上，转出来没有贴图。
     """
     from formats import pmxio
+    os.makedirs(dest, exist_ok=True)
     entries = []                                     # (落盘相对路径, [候选相对路径])
     n = 0
+    aes_fallback = False
     with zipfile.ZipFile(path) as zf:
-        if any(i.flag_bits & 0x1 for i in zf.infolist()):   # 加密标志：有密码
-            raise RuntimeError(archive.PASSWORD_MSG)
-        for info, names in zip_members(zf):
-            if info.is_dir():
-                continue
-            cands = ["/".join(_safe_parts(x)) for x in names]
-            cands = [c for c in cands if c]
-            if not cands:
-                continue
-            target = os.path.join(dest, *cands[0].split("/"))
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            with zf.open(info) as src, open(target, "wb") as f:
-                shutil.copyfileobj(src, f)
-            entries.append((cands[0], cands))
-            n += 1
+        encrypted = any(i.flag_bits & 0x1 for i in zf.infolist())
+        if encrypted and not password:
+            raise archive.PasswordError(wrong=False)
+        members = zip_members(zf)
+        pw_tries = _pw_bytes(password) if encrypted else [None]
+        last_err = None
+        for pw in pw_tries:
+            entries = []
+            n = 0
+            try:
+                for info, names in members:
+                    if info.is_dir():
+                        continue
+                    cands = ["/".join(_safe_parts(x)) for x in names]
+                    cands = [c for c in cands if c]
+                    if not cands:
+                        continue
+                    target = os.path.join(dest, *cands[0].split("/"))
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    with zf.open(info, pwd=pw) as src, open(target, "wb") as f:
+                        shutil.copyfileobj(src, f)
+                    entries.append((cands[0], cands))
+                    n += 1
+                last_err = None
+                break
+            except NotImplementedError:
+                archive._clear_dir(dest)
+                aes_fallback = True
+                last_err = None
+                break
+            except (RuntimeError, zipfile.BadZipFile, zlib.error) as e:
+                archive._clear_dir(dest)
+                if not encrypted:
+                    raise
+                last_err = e
+        if last_err is not None:
+            raise archive.PasswordError(wrong=True) from last_err
+    if aes_fallback:
+        return archive.extract(path, dest, log=log, password=password, allow_zip=True)
     if all(len(c) == 1 for _, c in entries):
         return n
     wanted = set()                                   # PMX 期望存在的相对路径（小写）
@@ -514,9 +556,9 @@ def pmx_to_vrm(pmx, out_dir, opts, log, name=None, edits=None, **known):
     return out
 
 
-def convert_file(path, opts=None, log=None, out_dir=None, edits=None):
+def convert_file(path, opts=None, log=None, out_dir=None, edits=None, password=None):
     """转换一个文件，返回输出文件列表。out_dir 不给时按 opts["output"] 决定；
-    edits：这个文件在界面里的调整（vrm_edit），套到每个输出的 VRM 上。"""
+    edits：这个文件在界面里的调整（vrm_edit），套到每个输出的 VRM 上；password：加密压缩包密码。"""
     opts = merged(opts)
     log = log or (lambda m, t=None: None)
     kind = classify(path)
@@ -526,29 +568,29 @@ def convert_file(path, opts=None, log=None, out_dir=None, edits=None):
     log("→ %s" % os.path.basename(path), "head")
     log("输出目录：%s" % out_dir, "info")
     if kind in ARCHIVES:
-        return _convert_archive(path, kind, out_dir, opts, log, edits)
+        return _convert_archive(path, kind, out_dir, opts, log, edits, password=password)
     return _convert_model(path, kind, out_dir, opts, log, edits)
 
 
-def extract_archive(path, kind, dest, log=None):
+def extract_archive(path, kind, dest, log=None, password=None):
     """解压任意支持的压缩包，返回文件数。"""
     if kind == "zip":
-        return extract_zip(path, dest)
-    return archive.extract(path, dest, log)
+        return extract_zip(path, dest, password=password, log=log)
+    return archive.extract(path, dest, log, password=password)
 
 
-def scan_archive(path, kind, dest, log=None):
+def scan_archive(path, kind, dest, log=None, password=None):
     """解压压缩包到 dest（包里套包再解一层），返回 (文件数, 候选模型列表)。
     每个模型为 {"rel", "path", "name", "kind", "size"}（有 PMX 时只列 PMX，与实际转换清单一致）。"""
     log = log or (lambda m, t=None: None)
-    n = extract_archive(path, kind, dest, log)
+    n = extract_archive(path, kind, dest, log, password=password)
     found = find_inputs(dest)
     inner = [p for p in found if classify(p) in CONVERTIBLE - ARCHIVES]
     if not inner:                # 包里套包（zip 里放 7z 之类）：再解一层
         for i, p in enumerate(x for x in found if classify(x) in ARCHIVES):
             sub = os.path.join(dest, "__inner%d" % i)
             log("解压内层压缩包 %s" % os.path.relpath(p, dest), "info")
-            n += extract_archive(p, classify(p), sub, log)
+            n += extract_archive(p, classify(p), sub, log, password=password)
             inner += [q for q in find_inputs(sub) if classify(q) in CONVERTIBLE - ARCHIVES]
     pmx = [p for p in inner if classify(p) == "pmx"]
     todo = pmx or inner          # 有 PMX 就只转 PMX（同包里的 FBX 等通常是同一个模型）
@@ -558,11 +600,11 @@ def scan_archive(path, kind, dest, log=None):
     return n, members
 
 
-def scan_container(path, kind, dest, log=None):
+def scan_container(path, kind, dest, log=None, password=None):
     """解压压缩包或 unitypackage 到 dest，返回 (文件数, 候选模型列表)；没有可转换模型时抛出 RuntimeError。"""
     log = log or (lambda m, t=None: None)
     if kind in ARCHIVES:
-        n, members = scan_archive(path, kind, dest, log)
+        n, members = scan_archive(path, kind, dest, log, password=password)
         log("解压出 %d 个文件，其中模型 %d 个：%s" % (n, len(members), "、".join(
             os.path.relpath(m["path"], dest) for m in members)), "info")
         if not members:
@@ -591,10 +633,10 @@ def convert_member(member, out_dir, opts=None, log=None, edits=None):
     return _convert_inner(member["path"], member["rel"], out_dir, opts, log, edits=edits, name=member.get("name"))
 
 
-def _convert_archive(path, kind, out_dir, opts, log, edits=None):
+def _convert_archive(path, kind, out_dir, opts, log, edits=None, password=None):
     tmp = tempfile.mkdtemp(prefix="vrmify_%s_" % kind)
     try:
-        _, members = scan_container(path, kind, tmp, log)
+        _, members = scan_container(path, kind, tmp, log, password=password)
         # 只转 PMX 时几个模型的贴图都写进输出目录的同一个 textures 文件夹：一个一个转
         each = dict(opts, jobs=1) if opts["target"] == "pmx" else opts
         return _convert_each([(_convert_inner, (m["path"], os.path.relpath(m["path"], tmp), out_dir, opts),

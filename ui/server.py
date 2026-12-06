@@ -96,7 +96,7 @@ DATA_DIR = _data_dir()
 # Windows 超长路径（MAX_PATH 260）兼容层：要在其它模块 import 之前装上（导入即生效），
 # Unity 资源包解出的深层目录树超过 260 字符时 open / makedirs 才不会报 FileNotFoundError
 import formats.longpath  # noqa: E402,F401
-from formats import vrmio  # noqa: E402
+from formats import archive, vrmio  # noqa: E402
 from convert import logtext, parallel, pipeline, vrm_edit  # noqa: E402
 from convert.vrmconv import textures  # noqa: E402
 from ui.version import __version__  # noqa: E402
@@ -212,6 +212,16 @@ def _clean_ui(ui):
     return out
 
 
+def _pw_kind(err):
+    """识别压缩包密码错误：返回 "wrong"（密码错）/ "need"（需要密码）/ None（其它错误）。"""
+    if isinstance(err, archive.PasswordError):
+        return "wrong" if err.wrong else "need"
+    s = str(err or "")
+    if s.startswith("PasswordError:"):
+        return "wrong" if archive.PASSWORD_WRONG_MSG in s else "need"
+    return None
+
+
 class Backend:
     def __init__(self):
         self.lock = threading.RLock()
@@ -223,6 +233,7 @@ class Backend:
         self.preview_jobs = set()       # 正在后台转的预览（缓存键）：再点预览不重复转
         self.extract_order = []         # 已解压缓存的容器 fid（LRU，最近用过的在最后）
         self.extract_jobs = {}          # 正在后台解压的 fid → threading.Event
+        self.passwords = {}             # fid → 加密压缩包密码（仅存当前会话内存，绝不落盘）
         self.busy = False
         self.stop_flag = False
         self.window = None              # pywebview 窗口（有的话用它的原生对话框）
@@ -331,6 +342,8 @@ class Backend:
             e["members"] = f["members"]
         if f.get("active_member") is not None:
             e["active_member"] = f["active_member"]
+        if f.get("need_password"):
+            e["need_password"] = f["need_password"]
         return e
 
     def state(self):
@@ -374,6 +387,7 @@ class Backend:
                 f = self.files.get(i)
                 if f and f["status"] != "running":
                     del self.files[i]
+                    self.passwords.pop(i, None)
                     if i in self.extract_order:
                         self.extract_order.remove(i)
                     drop.append(os.path.join(self.tmp, i))
@@ -386,12 +400,40 @@ class Backend:
         with self.lock:
             for i in [k for k, f in self.files.items() if f["status"] != "running"]:
                 del self.files[i]
+                self.passwords.pop(i, None)
                 if i in self.extract_order:
                     self.extract_order.remove(i)
                 drop.append(os.path.join(self.tmp, i))
         for d in drop:
             shutil.rmtree(d, ignore_errors=True)
         self.emit(type="files")
+
+    def set_password(self, fid, password, apply_all=False):
+        """登记加密压缩包密码（仅存内存，不落盘），清除对应文件的密码错误状态。"""
+        pwd = "" if password is None else str(password)
+        updated = []
+        with self.lock:
+            f = self.files.get(fid)
+            if not f:
+                return {"error": "no such file"}
+            targets = [f]
+            if apply_all:
+                for other in self.files.values():
+                    if other["id"] != fid and other["kind"] in pipeline.ARCHIVES and other.get("need_password"):
+                        targets.append(other)
+            for it in targets:
+                if pwd:
+                    self.passwords[it["id"]] = pwd
+                else:
+                    self.passwords.pop(it["id"], None)
+                it["need_password"] = None
+                if it.get("status") == "error" and _pw_kind(it.get("error")):
+                    it["status"] = "pending"
+                    it["error"] = None
+                updated.append(self._entry(it))
+        for e in updated:
+            self.emit(type="file", file=e)
+        return {"ok": True, "ids": [e["id"] for e in updated]}
 
     def set_options(self, opts=None, lang=None, ui=None):
         reopen = []
@@ -460,10 +502,11 @@ class Backend:
         for fid in ids:
             with self.lock:
                 f = self.files.get(fid)
+                pwd = self.passwords.get(fid) if f else None
             if f:
-                todo.append((fid, f["path"], f["name"], self._convert_edits(f), self._opts_for(f["path"], opts)))
+                todo.append((fid, f["path"], f["name"], self._convert_edits(f), self._opts_for(f["path"], opts), pwd))
         total = len(todo)
-        jobs = parallel.jobs_for(total, opts.get("jobs"), [pipeline.memory_estimate(p) for _, p, _, _, _ in todo])
+        jobs = parallel.jobs_for(total, opts.get("jobs"), [pipeline.memory_estimate(p) for _, p, _, _, _, _ in todo])
         st = {"done": 0, "failed": 0, "skipped": 0, "finished": 0}
         running, t0 = {}, {}
 
@@ -472,24 +515,28 @@ class Backend:
 
         def start(fid):
             t0[fid] = time.time()
-            running[fid] = next(n for i, _, n, _, _ in todo if i == fid)
-            self._update(fid, status="running", error=None)
+            running[fid] = next(n for i, _, n, _, _, _ in todo if i == fid)
+            self._update(fid, status="running", error=None, need_password=None)
             progress()
 
         def finish(fid, ok, res):
             running.pop(fid, None)
             st["finished"] += 1
             if ok and res:
-                self._update(fid, status="done", outputs=self._outputs(res))
+                self._update(fid, status="done", outputs=self._outputs(res), need_password=None)
                 self.log("完成，用时 %.1f 秒" % (time.time() - t0[fid]), "ok", fid)
                 st["done"] += 1
             elif ok:                                 # 里面的模型都被「只转换人物」跳过了（原因在日志里）
-                self._update(fid, status="skipped", outputs=[])
+                self._update(fid, status="skipped", outputs=[], need_password=None)
                 st["skipped"] += 1
             else:
                 summary, tb = res
-                self.log(tb or summary, "err", fid)
-                self._update(fid, status="error", error=summary)
+                pw = _pw_kind(summary)
+                if pw == "wrong":
+                    with self.lock:
+                        self.passwords.pop(fid, None)
+                self.log(summary if pw else (tb or summary), "warn" if pw else "err", fid)
+                self._update(fid, status="error", error=summary, need_password=pw)
                 st["failed"] += 1
             progress()
 
@@ -500,18 +547,18 @@ class Backend:
         try:
             if jobs > 1:
                 self.log("并行转换 %d 个文件（共 %d 个）" % (jobs, total), "info")
-                parallel.run([(fid, pipeline.convert_file, (path, fopts), {"edits": edits})
-                              for fid, path, _, edits, fopts in todo], jobs,
+                parallel.run([(fid, pipeline.convert_file, (path, fopts), {"edits": edits, "password": pwd})
+                              for fid, path, _, edits, fopts, pwd in todo], jobs,
                              lambda fid: (lambda m, t=None: self.log(m, t, fid)),
                              start=start, done=finish, should_stop=stopped)
             else:
-                for fid, path, _, edits, fopts in todo:
+                for fid, path, _, edits, fopts, pwd in todo:
                     if stopped():
                         break
                     start(fid)
                     try:
                         outs = pipeline.convert_file(path, fopts, log=lambda m, t=None, fid=fid: self.log(m, t, fid),
-                                                     edits=edits)
+                                                     edits=edits, password=pwd)
                         finish(fid, True, outs)
                     except Exception as e:  # noqa: BLE001  一个文件失败不影响其它
                         finish(fid, False, ("%s: %s" % (type(e).__name__, e), traceback.format_exc()))
@@ -626,6 +673,7 @@ class Backend:
                 if ev is None:
                     ev = self.extract_jobs[fid] = threading.Event()
                     path, kind = f["path"], f["kind"]
+                    pwd = self.passwords.get(fid)
                     break
             ev.wait()
         dest = os.path.join(self.tmp, fid, "src")
@@ -634,8 +682,10 @@ class Backend:
             mtime = os.path.getmtime(path)
             shutil.rmtree(dest, ignore_errors=True)
             os.makedirs(dest, exist_ok=True)
-            _, members = pipeline.scan_container(path, kind, dest, log=lambda m, t=None: self.log(m, t, fid))
+            _, members = pipeline.scan_container(path, kind, dest,
+                                                 log=lambda m, t=None: self.log(m, t, fid), password=pwd)
             pub = _public_members(members)
+            file_ev = None
             with self.lock:
                 ff = self.files.get(fid)
                 if ff is None:
@@ -644,6 +694,12 @@ class Backend:
                 ext = {"mtime": mtime, "dir": dest, "members": members}
                 ff["extract"] = ext
                 ff["members"] = pub
+                if ff.get("need_password") or (ff.get("status") == "error" and _pw_kind(ff.get("error"))):
+                    ff["need_password"] = None
+                    if ff.get("status") == "error" and _pw_kind(ff.get("error")):
+                        ff["status"] = "pending"
+                        ff["error"] = None
+                    file_ev = self._entry(ff)
                 if fid in self.extract_order:
                     self.extract_order.remove(fid)
                 self.extract_order.append(fid)
@@ -655,8 +711,18 @@ class Backend:
                     old_f = self.files.get(old_id)
                     if old_f and old_f.get("extract"):
                         evicted.append(old_f.pop("extract")["dir"])
+            if file_ev is not None:
+                self.emit(type="file", file=file_ev)
             self.emit(type="members", file=fid, members=pub)
             return ext
+        except archive.PasswordError as e:
+            shutil.rmtree(dest, ignore_errors=True)
+            pw = _pw_kind(e)
+            if pw == "wrong":
+                with self.lock:
+                    self.passwords.pop(fid, None)
+            self._update(fid, need_password=pw)
+            raise
         except Exception:
             shutil.rmtree(dest, ignore_errors=True)
             raise
@@ -684,9 +750,10 @@ class Backend:
             try:
                 self._extract_sync(fid)
             except Exception as e:  # noqa: BLE001
-                self.log(traceback.format_exc(), "err", fid)
+                pw = _pw_kind(e)
                 err = "%s: %s" % (type(e).__name__, e)
-                self.emit(type="members", file=fid, error=err, error_en=logtext.to_en(err))
+                self.log(err if pw else traceback.format_exc(), "warn" if pw else "err", fid)
+                self.emit(type="members", file=fid, error=err, error_en=logtext.to_en(err), need_password=pw)
 
         threading.Thread(target=work, daemon=True).start()
         return {"pending": True}
@@ -928,9 +995,10 @@ class Backend:
                                                   member_info=m, keep_limit=keep_limit)
                             return
                     except Exception as e:  # noqa: BLE001
-                        self.log(traceback.format_exc(), "err", fid)
+                        pw = _pw_kind(e)
                         err = "%s: %s" % (type(e).__name__, e)
-                        self.emit(type="preview", file=fid, error=err, error_en=logtext.to_en(err))
+                        self.log(err if pw else traceback.format_exc(), "warn" if pw else "err", fid)
+                        self.emit(type="preview", file=fid, error=err, error_en=logtext.to_en(err), need_password=pw)
                     finally:
                         with self.lock:
                             self.preview_jobs.discard(want_token)
@@ -1294,6 +1362,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(b.preview(body.get("id"), body.get("output"), body.get("member")))
         if route == "/api/archive/members":
             return self._json(b.archive_members(body.get("id")))
+        if route == "/api/archive/password":
+            return self._json(b.set_password(body.get("id"), body.get("password"), bool(body.get("all"))))
         if route == "/api/open":
             return self._json({"ok": b.reveal(body.get("path"))})
         if route == "/api/tune":

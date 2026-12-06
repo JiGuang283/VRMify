@@ -29,8 +29,16 @@ import sys
 import tarfile
 
 _TAR = (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tbz", ".tar.xz", ".txz")
-# 有密码的包：不在程序里问密码（要依赖外部解压工具、网页版用不了），说清楚让用户先自己解开
-PASSWORD_MSG = "压缩包有密码，本程序不能解压带密码的压缩包：请先用解压软件输入密码解压，再把解压出来的文件夹拖进来"
+PASSWORD_MSG = "压缩包有密码，请输入解压密码后重试（也可先手动解压再拖入文件夹）"
+PASSWORD_WRONG_MSG = "解压密码不正确，请重新输入"
+
+
+class PasswordError(RuntimeError):
+    """压缩包需要密码或提供的密码不正确。wrong=False 表示尚未提供密码；wrong=True 表示已尝试密码但校验失败。"""
+
+    def __init__(self, msg=None, *, wrong=False):
+        self.wrong = bool(wrong)
+        super().__init__(msg or (PASSWORD_WRONG_MSG if self.wrong else PASSWORD_MSG))
 # 各解压工具说「要密码 / 密码不对 / 加密了」的诊断短语（7-Zip：Wrong password、Can not open encrypted archive；
 # Bandizip：Password required；Windows 的 tar：header is encrypted、Couldn't read passphrase；WinRAR：password is incorrect）
 _PASSWORD = re.compile(
@@ -257,15 +265,38 @@ def _run(cmd, timeout=1800):
     return r.returncode == 0, msg[-400:]
 
 
-def _py7zr(path, dest):
+def _mask_password(msg, password):
+    """报错与日志脱敏：绝不泄露用户输入的明文密码。"""
+    if not password or not msg:
+        return msg
+    return msg.replace(password, "***")
+
+
+def _clear_dir(dest):
+    for x in os.listdir(dest):
+        p = os.path.join(dest, x)
+        shutil.rmtree(p, ignore_errors=True) if os.path.isdir(p) else os.remove(p)
+
+
+def _py7zr(path, dest, password=None):
     import py7zr
-    with py7zr.SevenZipFile(path, "r") as z:
-        z.extractall(dest)
+    with py7zr.SevenZipFile(path, "r", password=password or None) as z:
+        enc = bool(getattr(z, "needs_password", lambda: False)())
+        if enc and not password:
+            raise PasswordError(wrong=False)
+        try:
+            z.extractall(dest)
+        except Exception as e:
+            if enc and password:
+                raise PasswordError(wrong=True) from e
+            raise
 
 
-def extract(path, dest, log=None):
-    """把 7z / rar / tar 压缩包解到 dest，返回解出的文件数。"""
+def extract(path, dest, log=None, password=None, allow_zip=False):
+    """把 7z / rar / tar（及 allow_zip=True 时的 AES 加密 zip）解到 dest，返回解出的文件数。"""
     k = kind(path)
+    if k is None and allow_zip and os.path.splitext(path)[1].lower() == ".zip":
+        k = "zip"
     if k is None:
         raise ValueError("不是支持的压缩包：%s" % os.path.basename(path))
     os.makedirs(dest, exist_ok=True)
@@ -273,39 +304,48 @@ def extract(path, dest, log=None):
         return _safe_tar(path, dest)
     t = tools()
     src = os.path.abspath(path)
+    pwd = password or ""
     tries = []
     if t["7z"]:
-        # -p 给个假密码：有密码的包直接失败，不会停在「输入密码」
-        tries.append(("7-Zip", [t["7z"], "x", "-y", "-bd", "-pnopassword", "-o" + dest, "--", src]))
+        # 没给密码时传假密码，有密码的包直接失败不会卡在「输入密码」
+        tries.append(("7-Zip", [t["7z"], "x", "-y", "-bd", "-p" + (pwd or "nopassword"), "-o" + dest, "--", src]))
     if t["unrar"] and k == "rar":
-        tries.append(("WinRAR", [t["unrar"], "x", "-y", "-o+", "-p-", "-idq", src, dest + os.sep]))
+        tries.append(("WinRAR", [t["unrar"], "x", "-y", "-o+", ("-p" + pwd) if pwd else "-p-", "-idq", src, dest + os.sep]))
     if t["bandizip"]:
-        tries.append(("Bandizip", [t["bandizip"], "x", "-y", "-o:" + dest, src]))
-    if t["bsdtar"]:
+        cmd = [t["bandizip"], "x", "-y"] + (["-p:" + pwd] if pwd else []) + ["-o:" + dest, src]
+        tries.append(("Bandizip", cmd))
+    if t["bsdtar"] and not pwd and k != "zip":
         tries.append(("tar", [t["bsdtar"], "-xf", src, "-C", dest]))
     errors = []
     for name, cmd in tries:
         ok, msg = _run(cmd)
+        msg = _mask_password(msg, pwd)
         n = _count_and_check(dest)
         if ok and n:
             if log:
                 log("用 %s 解压" % name, "info")
             return n
         errors.append("%s：%s" % (name, msg or "没有解出文件"))
-        for x in os.listdir(dest):               # 解了一半的清掉再换下一个工具
-            p = os.path.join(dest, x)
-            shutil.rmtree(p, ignore_errors=True) if os.path.isdir(p) else os.remove(p)
+        _clear_dir(dest)                         # 解了一半的清掉再换下一个工具
     if k == "7z" and t["py7zr"]:
         try:
-            _py7zr(src, dest)
+            _py7zr(src, dest, password=pwd or None)
             n = _count_and_check(dest)
             if n:
                 return n
+        except PasswordError:
+            _clear_dir(dest)
+            raise
         except Exception as e:  # noqa: BLE001
-            errors.append("py7zr：%s" % ("password " if "password" in type(e).__name__.lower() else "") + str(e))
+            _clear_dir(dest)
+            err = _mask_password(str(e), pwd)
+            errors.append("py7zr：%s" % ("password " if "password" in type(e).__name__.lower() else "") + err)
     if any(_PASSWORD.search(_strip_paths(e, src, dest)) for e in errors):
-        raise RuntimeError(PASSWORD_MSG)
-    hint =("没有找到能解 %s 的工具，请安装 7-Zip（https://www.7-zip.org/）后重试，"
+        raise PasswordError(wrong=bool(pwd))
+    if pwd and not tries and not (k == "7z" and t["py7zr"]):
+        raise RuntimeError("解压带密码的 %s 需要安装 7-Zip（https://www.7-zip.org/）后重试，"
+                           "或者先手动解压再把文件夹拖进来" % k)
+    hint = ("没有找到能解 %s 的工具，请安装 7-Zip（https://www.7-zip.org/）后重试，"
             "或者先手动解压再把文件夹拖进来" % k)
     if errors:
         hint = ("解压失败。常见原因：有密码、分卷不全、文件损坏；只用 Windows 自带的 tar 时，"

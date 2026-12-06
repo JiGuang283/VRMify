@@ -2242,11 +2242,126 @@ class PipelineTest(Base):
             self.assertFalse(ok)
             self.assertIn("密码错误", msg)
             with mock.patch.object(archive, "_run", side_effect=[(False, msg), (False, "failed")]):
-                with self.assertRaises(RuntimeError) as cm:
+                with self.assertRaises(archive.PasswordError) as cm:
                     archive.extract(p, os.path.join(self.tmp, "x7_gbk"))
             self.assertEqual(str(cm.exception), archive.PASSWORD_MSG)
+            self.assertFalse(cm.exception.wrong)
+
+            # 传入密码给外部工具：跳过 bsdtar、给 7-Zip/Bandizip 传密码参数、报错脱敏不泄露密码、错密抛 wrong=True
+            seen_cmds = []
+
+            def fake_run(cmd, timeout=1800):
+                seen_cmds.append(cmd)
+                return False, "ERROR: Wrong password -pmySecretPW"
+
+            archive._TOOLS = {"7z": "7z.exe", "unrar": None, "bandizip": "bz.exe", "bsdtar": "tar.exe", "py7zr": False}
+            with mock.patch.object(archive, "_run", side_effect=fake_run):
+                with self.assertRaises(archive.PasswordError) as cm:
+                    archive.extract(p, os.path.join(self.tmp, "x7_pw"), password="mySecretPW")
+            self.assertTrue(cm.exception.wrong)
+            self.assertEqual(str(cm.exception), archive.PASSWORD_WRONG_MSG)
+            self.assertEqual([c[0] for c in seen_cmds], ["7z.exe", "bz.exe"])
+            self.assertIn("-pmySecretPW", seen_cmds[0])
+            self.assertIn("-p:mySecretPW", seen_cmds[1])
+
+            # 报错里包含密码时必须脱敏为 ***
+            with mock.patch.object(archive, "_run", return_value=(False, "fatal with mySecretPW inside")):
+                with self.assertRaises(RuntimeError) as cm:
+                    archive.extract(p, os.path.join(self.tmp, "x7_mask"), password="mySecretPW")
+            self.assertNotIn("mySecretPW", str(cm.exception))
+            self.assertIn("***", str(cm.exception))
+
+            # 仅有 Windows bsdtar 时无法传密码，给出安装 7-Zip 提示而非误报密码错
+            archive._TOOLS = {"7z": None, "unrar": None, "bandizip": None, "bsdtar": "tar.exe", "py7zr": False}
+            with self.assertRaises(RuntimeError) as cm:
+                archive.extract(p, os.path.join(self.tmp, "x7_notool"), password="abc")
+            self.assertNotIsInstance(cm.exception, archive.PasswordError)
+            self.assertIn("7-Zip", str(cm.exception))
         finally:
             archive._TOOLS = saved
+
+    @staticmethod
+    def _make_encrypted_zip(path, items, password):
+        """纯标准库生成 ZipCrypto 加密 ZIP（STORED），用于真实验证 zipfile 密码解压。"""
+        import zlib as _zlib
+        crc_tab = []
+        for i in range(256):
+            c = i
+            for _ in range(8):
+                c = (c >> 1) ^ 0xEDB88320 if (c & 1) else (c >> 1)
+            crc_tab.append(c)
+
+        def encrypt(data, crc, pw_bytes):
+            k0, k1, k2 = 0x12345678, 0x23456789, 0x34567890
+
+            def upd(b):
+                nonlocal k0, k1, k2
+                k0 = ((k0 >> 8) ^ crc_tab[(k0 ^ b) & 0xFF]) & 0xFFFFFFFF
+                k1 = ((k1 + (k0 & 0xFF)) * 134775813 + 1) & 0xFFFFFFFF
+                k2 = ((k2 >> 8) ^ crc_tab[(k2 ^ ((k1 >> 24) & 0xFF)) & 0xFF]) & 0xFFFFFFFF
+
+            for b in pw_bytes:
+                upd(b)
+            hdr = bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, (crc >> 24) & 0xFF])
+            out = bytearray()
+            for p in hdr + data:
+                t = (k2 | 2) & 0xFFFF
+                out.append(p ^ (((t * (t ^ 1)) >> 8) & 0xFF))
+                upd(p)
+            return bytes(out)
+
+        pw_b = password.encode("utf-8")
+        body = bytearray()
+        cd = bytearray()
+        for name, data in items.items():
+            nb = name.encode("utf-8")
+            crc = _zlib.crc32(data) & 0xFFFFFFFF
+            enc = encrypt(data, crc, pw_b)
+            off = len(body)
+            flags = 0x0801   # UTF-8 + encrypted
+            body += struct.pack("<4sHHHHHIIIHH", b"PK\x03\x04", 20, flags, 0, 0, 0,
+                                crc, len(enc), len(data), len(nb), 0) + nb + enc
+            cd += struct.pack("<4sHHHHHHIIIHHHHHII", b"PK\x01\x02", 20, 20, flags, 0, 0, 0,
+                              crc, len(enc), len(data), len(nb), 0, 0, 0, 0, 0, off) + nb
+        eocd = struct.pack("<4sHHHHIIH", b"PK\x05\x06", 0, 0, len(items), len(items), len(cd), len(body), 0)
+        with open(path, "wb") as f:
+            f.write(body + cd + eocd)
+
+    def test_encrypted_zip_decrypt_and_aes_fallback(self):
+        """加密 ZIP：无密码报 need、错密码报 wrong、正确密码成功转换；AES-256 遇 NotImplementedError 自动回落外部工具。"""
+        from unittest import mock
+        with open(self.pmx, "rb") as f:
+            pmx_bytes = f.read()
+        z = os.path.join(self.tmp, "enc_real.zip")
+        self._make_encrypted_zip(z, {"m/a.pmx": pmx_bytes}, "vrm123")
+
+        with self.assertRaises(archive.PasswordError) as cm:
+            pipeline.convert_file(z, {}, out_dir=os.path.join(self.tmp, "enc_none"))
+        self.assertFalse(cm.exception.wrong)
+
+        with self.assertRaises(archive.PasswordError) as cm:
+            pipeline.convert_file(z, {}, out_dir=os.path.join(self.tmp, "enc_bad"), password="wrong")
+        self.assertTrue(cm.exception.wrong)
+
+        outs = pipeline.convert_file(z, {}, out_dir=os.path.join(self.tmp, "enc_ok"), password="vrm123")
+        self.assertEqual(len(outs), 1)
+        self.assertTrue(outs[0].endswith(".vrm") and os.path.isfile(outs[0]))
+
+        # AES-256（zipfile 抛 NotImplementedError）→ 自动转交 archive.extract(..., allow_zip=True)
+        calls = []
+
+        def fake_ext(path, dest, log=None, password=None, allow_zip=False):
+            calls.append((path, password, allow_zip))
+            os.makedirs(dest, exist_ok=True)
+            with open(os.path.join(dest, "a.pmx"), "wb") as f:
+                f.write(pmx_bytes)
+            return 1
+
+        with mock.patch.object(zipfile.ZipFile, "open", side_effect=NotImplementedError("AES")), \
+                mock.patch.object(archive, "extract", side_effect=fake_ext):
+            n = pipeline.extract_zip(z, os.path.join(self.tmp, "enc_aes"), password="aes_pw")
+        self.assertEqual(n, 1)
+        self.assertEqual(calls, [(z, "aes_pw", True)])
 
     def test_zip_with_edits(self):
         z = os.path.join(self.tmp, "pack.zip")

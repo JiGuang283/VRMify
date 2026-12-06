@@ -1,9 +1,82 @@
 // File list: add / remove, per-file status, multi-model archive directory and outputs, drag & drop.
-import { $, S, api, esc, pick, t, toast } from './core.js';
+import { $, S, api, errText, esc, pick, t, toast } from './core.js';
 import { modelUrl, previewFile } from './preview.js';
 import { modelOf } from './tune.js';
 
 const fmtSize = (n) => n > 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
+
+let pwCtx = null;          // { fid, action: 'preview' | 'convert' }
+let pwPending = null;      // { fid, action } — remembers last submitted password to re-prompt on wrong password
+
+export function consumePwRetry(fid) {
+  if (pwPending && pwPending.fid === fid) {
+    const act = pwPending.action;
+    pwPending = null;
+    return act;
+  }
+  return null;
+}
+
+export function openPwModal(fid, action = 'preview', wrong = false) {
+  const f = S.files.find((x) => x.id === fid);
+  if (!f) return;
+  pwCtx = { fid, action };
+  $('pwFile').textContent = f.name;
+  $('pwFile').title = f.path;
+  const inp = $('pwInput');
+  inp.value = '';
+  inp.type = 'password';
+  $('pwToggle').textContent = t('pwShow');
+  const err = $('pwErr');
+  err.hidden = !wrong;
+  err.textContent = wrong ? t('pwWrong') : '';
+  const lockedCount = S.files.filter((x) => x.need_password).length;
+  $('pwAllRow').hidden = lockedCount <= 1;
+  $('pwAll').checked = false;
+  $('pwModal').hidden = false;
+  requestAnimationFrame(() => inp.focus());
+}
+
+export function closePwModal() {
+  $('pwModal').hidden = true;
+  $('pwInput').value = '';
+  pwCtx = null;
+}
+
+$('pwClose').onclick = closePwModal;
+$('pwCancel').onclick = closePwModal;
+$('pwModal').addEventListener('click', (e) => { if (e.target === $('pwModal')) closePwModal(); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('pwModal').hidden) closePwModal(); });
+$('pwToggle').onclick = () => {
+  const inp = $('pwInput');
+  const show = inp.type === 'password';
+  inp.type = show ? 'text' : 'password';
+  $('pwToggle').textContent = t(show ? 'pwHide' : 'pwShow');
+  inp.focus();
+};
+$('pwForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (!pwCtx) return;
+  const { fid, action } = pwCtx;
+  const password = $('pwInput').value;
+  if (!password) {
+    $('pwErr').hidden = false;
+    $('pwErr').textContent = t('pwPlaceholder');
+    $('pwInput').focus();
+    return;
+  }
+  const all = !$('pwAllRow').hidden && $('pwAll').checked;
+  const r = await api('/api/archive/password', { id: fid, password, all });
+  closePwModal();
+  if (r.error) return toast(errText(r.error, r.error_en));
+  pwPending = { fid, action };
+  if (action === 'convert') {
+    if (S.busy) toast(t('pwSavedToast'));
+    else api('/api/convert', { ids: r.ids || [fid] });
+  } else {
+    previewFile(fid);
+  }
+});
 
 export function renderFiles() {
   const ul = $('fileList');
@@ -12,9 +85,10 @@ export function renderFiles() {
     const li = document.createElement('li');
     li.className = 'file' + (f.id === S.current ? ' current' : '');
     const btn = (act, icon, key) => `<button class="icon" data-act="${act}" title="${esc(t(key))}" aria-label="${esc(t(key))}">${icon}</button>`;
+    const chipCls = f.need_password && f.status !== 'running' && f.status !== 'done' ? 'locked' : f.status;
     li.innerHTML = `<div class="row1"><span class="kind">${f.kind}</span>
       <span class="name" title="${esc(f.path)} · ${fmtSize(f.size)}">${esc(f.name)}</span>
-      ${f.tuned ? `<span class="chip tuned" title="${esc(t('tuned'))}">✎</span>` : ''}<span class="chip ${f.status}">${t('st_' + f.status)}</span>
+      ${f.tuned ? `<span class="chip tuned" title="${esc(t('tuned'))}">✎</span>` : ''}<span class="chip ${chipCls}">${t('st_' + chipCls)}</span>
       ${btn('preview', '👁', 'preview')}${btn('reveal', '📂', 'reveal')}${btn('remove', '✕', 'remove')}</div>`;
 
     const multi = Array.isArray(f.members) && f.members.length >= 2;
@@ -61,7 +135,12 @@ export function renderFiles() {
       }).join('');
       li.append(d);
     }
-    if (f.error) { const d = document.createElement('div'); d.className = 'err'; d.textContent = pick(f.error, f.error_en); li.append(d); }
+    if (f.need_password && f.status !== 'running' && f.status !== 'done') {
+      const row = document.createElement('div'); row.className = 'pw-row';
+      row.innerHTML = `<span class="err">${esc(t(f.need_password === 'wrong' ? 'pwWrong' : 'pwNeed'))}</span>` +
+        `<button class="btn small" data-act="unlock">${esc(t('pwEnterBtn'))}</button>`;
+      li.append(row);
+    } else if (f.error) { const d = document.createElement('div'); d.className = 'err'; d.textContent = pick(f.error, f.error_en); li.append(d); }
     if (f.status === 'skipped') { const d = document.createElement('div'); d.className = 'note'; d.textContent = t('skippedNote'); li.append(d); }
     li.addEventListener('click', (e) => {
       const actEl = e.target.closest('[data-act]');
@@ -71,6 +150,8 @@ export function renderFiles() {
       if (act === 'toggle-members') {
         const cur = f.id in S.expanded ? S.expanded[f.id] : (f.members.length <= 6);
         S.expanded[f.id] = !cur; renderFiles();
+      } else if (act === 'unlock') {
+        openPwModal(f.id, f.status === 'error' ? 'convert' : 'preview', f.need_password === 'wrong');
       } else if (act === 'remove') api('/api/remove', { ids: [f.id] });
       else if (act === 'reveal') {
         const activeOut = f.id === S.current && S.pv.model && f.outputs.find((o) => modelOf(o.name) === S.pv.model);
