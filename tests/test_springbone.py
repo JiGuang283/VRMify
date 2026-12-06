@@ -143,6 +143,57 @@ class FlatLinkAndDiscoveryTest(unittest.TestCase):
         self.assertEqual(skipped2, 1)
         self.assertNotIn(9, {c.bones[0] for c in chains_no_skirt})
 
+    def test_low_anchor_flat_skirt_classified_as_skirt(self):
+        """平铺裙骨挂在非 humanoid 根骨（全ての親，anc==''）下且垂到胯部以下时，应归类为 skirt。"""
+        bones, parents, children, bpos, rbs, joints, dyn, _ = self._flat_skirt_data(cols=8, rows=3, root_y=0.0)
+        # 0: 全ての親(未进 human_b), 1: skirt_root 挂在 0 下, 2: hips(仅用于提供 hips_y)
+        hips_idx = len(bones)
+        bones.append(_bone("hips", 0, (0.0, 10.0, 0.0)))
+        parents.append(0)
+        bpos.append((0.0, 10.0, 0.0))
+        children.append([])
+        children[0].append(hips_idx)
+        link = sb._link_flat_bones(dyn, parents, children, bpos, rbs, joints)
+        human_b = {"hips": hips_idx}
+        vrm_of = {hips_idx: "hips"}
+        chains, skipped, _ = sb._discover_chains(len(parents), dyn, parents, link, bpos, human_b, vrm_of, True)
+        self.assertEqual(len(chains), 8)
+        self.assertTrue(all(c.kind == "skirt" and c.anchor == "" for c in chains))
+        chains_off, skipped_off, _ = sb._discover_chains(len(parents), dyn, parents, link, bpos, human_b, vrm_of, False)
+        self.assertEqual((len(chains_off), skipped_off), (0, 8))
+
+    def test_branched_skirt_hem_tips_kept_and_closest_child_preferred(self):
+        """裙摆 1→2 分叉末节（约 2.5 cm）不被当作短链丢弃，且等深分叉时主链优先走正下方更近的子骨。"""
+        # 0: hips(y=10); 主链 1(y=9.5)->2(y=8.5)->分叉 3(斜向 6cm) 与 4(正下方 2.5cm);
+        # 另挂一个独立 2.5cm 根短链 5（不是分叉）用于确认独立短链仍被跳过
+        bones = [
+            _bone("hips", -1, (0.0, 10.0, 0.0)),
+            _bone("sk1", 0, (1.0, 9.5, 0.0)),
+            _bone("sk2", 1, (1.0, 8.5, 0.0)),
+            _bone("sk3_diag", 2, (1.6, 8.1, 0.0), tail=(0.15, -0.2, 0.0)),
+            _bone("sk3_straight", 2, (1.0, 8.2, 0.0), tail=(0.0, -0.25, 0.0)),
+            _bone("tiny_root", 0, (-1.0, 9.5, 0.0), tail=(0.0, -0.25, 0.0)),
+        ]
+        parents = [b["parent"] for b in bones]
+        bpos = [b["pos"] for b in bones]
+        rbs = [_rb(i, b["pos"], mode=1) for i, b in enumerate(bones) if i >= 1]
+        model = {"bones": bones, "rigid_bodies": rbs, "joints": []}
+        nodes_pos = [(p[0] * 0.1, p[1] * 0.1, p[2] * 0.1) for p in bpos]
+        added = []
+        ext = sb.build_springs(
+            model, parents, set(), {"hips": 0}, None, bpos, 0.1,
+            lambda p: (p[0] * 0.1, p[1] * 0.1, p[2] * 0.1),
+            lambda b: b, lambda n: nodes_pos[n],
+            lambda nm, p, pos: (added.append(nm), nodes_pos.append(pos), len(nodes_pos) - 1)[2],
+            cfg=sb.SpringConfig(), set_parent=lambda c, p: None,
+        )
+        names = [sp["name"] for sp in ext["springs"]]
+        self.assertIn("sk1", names)
+        self.assertIn("sk3_diag", names)           # 分叉短节（2.5 cm）保留
+        self.assertNotIn("tiny_root", names)       # 独立短根链（2.5 cm）仍跳过
+        self.assertIn("sk3_straight_tail", added)  # 主链走正下方更近的 sk3_straight
+        self.assertNotIn("sk3_straight", names)
+
 
 class ColliderBankAndDecimationTest(unittest.TestCase):
     def test_collider_bank_ops_and_compact_preserves_base_order(self):

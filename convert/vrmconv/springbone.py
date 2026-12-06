@@ -518,14 +518,15 @@ def _link_flat_bones(dyn, parents, children, bpos, rbs, joints):
     return link
 
 
-def _classify_chain(chain_bones, anc, limb, bpos, hips_y):
+def _classify_chain(chain_bones, anc, limb, bpos, hips_y, is_flat=False):
     """归类单条物理链 → "skirt" | "arm" | "leg" | "hair"。
 
-    * 裙摆类（skirt）= 挂在 hips 上，或挂在躯干上、垂到胯部以下的链（侧面裙片、腰后飘带）。
+    * 裙摆类（skirt）= 挂在 hips 上，或挂在躯干上、垂到胯部以下的链（侧面裙片、腰后飘带），
+      或平铺关节连链（is_flat）挂在非 humanoid 根骨（如 全ての親 / センター）下且垂到胯部以下。
     * 挂在腿/脚上的是腿部配饰（leg：鞋带、腿环、脚踝蝴蝶结），不按裙摆高硬度处理。
     * 挂在手臂上的是手臂配饰（arm：袖子、手肘吊坠）。
     """
-    if anc == "hips" or (anc in _TORSO and hips_y is not None
+    if anc == "hips" or ((anc in _TORSO or (not anc and is_flat)) and hips_y is not None
                          and min(bpos[b][1] for b in chain_bones) < hips_y):
         return "skirt"
     if limb:
@@ -575,7 +576,8 @@ def _discover_chains(nb, dyn, parents, link, bpos, human_b, vrm_of, include_lowe
         used.add(r)
         cur = r
         while True:
-            kids = sorted([c for c in dkids[cur] if c not in used], key=lambda c: -dyn_depth(c))
+            kids = sorted([c for c in dkids[cur] if c not in used],
+                          key=lambda c: (-dyn_depth(c), math.dist(bpos[cur], bpos[c])))
             if not kids:
                 break
             pending.extend(kids[1:])
@@ -584,11 +586,11 @@ def _discover_chains(nb, dyn, parents, link, bpos, human_b, vrm_of, include_lowe
             used.add(cur)
         anc = anchor(r)
         limb = _limb_of(anc)
-        kind = _classify_chain(chain_bones, anc, limb, bpos, hips_y)
+        flat_group = parents[r] if any(b in link for b in chain_bones) else None
+        kind = _classify_chain(chain_bones, anc, limb, bpos, hips_y, is_flat=flat_group is not None)
         if kind == "skirt" and not include_lower:
             skipped_lower += 1
             continue
-        flat_group = parents[r] if any(b in link for b in chain_bones) else None
         chains.append(_Chain(bones=chain_bones, kind=kind, anchor=anc, limb=limb, flat_group=flat_group))
     return chains, skipped_lower, up
 
@@ -682,10 +684,12 @@ def _plan_chain(chain, cfg, bones, rbs, dyn, parents, children, human_set, alias
         virtual_name = (bones[last]["name"] or "bone") + "_tail"
 
     pos = {b: xf(bpos[b]) for b in chain_bones}
-    # 过短的链（3 cm 的胸部物理骨、四肢短配饰）只会高频颤动，不做 SpringBone
+    # 过短的链（3 cm 的胸部物理骨、四肢短配饰）只会高频颤动，不做 SpringBone；
+    # 但从裙摆主链末端分叉出来的裙边短节（如 1→2 分叉的裙底末圈）放宽至 1.2 cm，避免裙边一格软一格硬
     length = math.dist(pos[last], tpos) + sum(
         math.dist(pos[a], pos[b]) for a, b in zip(chain_bones, chain_bones[1:]))
-    if length < policy.min_len:
+    min_len = min(policy.min_len, 0.012) if (chain.kind == "skirt" and up_fn(chain_bones[0]) >= 0) else policy.min_len
+    if length < min_len:
         stats.tiny += 1
         return None
 
