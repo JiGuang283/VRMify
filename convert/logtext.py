@@ -162,6 +162,9 @@ TEMPLATES = {
         "pywebview is not installed, so VRMify opened in the browser (pip install pywebview for its own window).",
     "上传中断": "Upload interrupted",
     "独立窗口启动失败（%s），所以用浏览器打开。": "VRMify's window failed to start ({0}), so it opened in the browser.",
+    "独立窗口启动失败（Windows 阻止了从网络下载的组件：%s），所以用浏览器打开。右键压缩包 → 属性 → 勾选「解除锁定」后重新解压，再打开程序即可恢复独立窗口。":
+        "VRMify's window failed to start (Windows blocked a downloaded DLL: {0}), so it opened in the browser. "
+        "Right-click the downloaded .zip → Properties → check Unblock, then extract again to get its own window.",
     "拖放不可用（%s），请用「添加文件」": "Drag and drop is unavailable ({0}); use \"Add files\"",
     "浏览器模式下只加入了 %s 本身，旁边的贴图没有一起传过来，转出来可能没有贴图：请拖入整个模型文件夹或压缩包":
         "In browser mode only {0} itself was added; the textures next to it weren't passed along, so the result may "

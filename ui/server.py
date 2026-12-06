@@ -1134,7 +1134,9 @@ class Backend:
         cmd = ([sys.executable, "--dialog", mode] if getattr(sys, "frozen", False)
                else [sys.executable, os.path.join(HERE, "app.py"), "--dialog", mode])
         try:
-            r = subprocess.run(cmd, capture_output=True, encoding="utf-8", timeout=600)
+            env = os.environ.copy()
+            env["PYTHONUTF8"] = "1"
+            r = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=600, env=env)
             return json.loads(r.stdout.strip().splitlines()[-1]) if r.stdout.strip() else []
         except (OSError, ValueError, subprocess.TimeoutExpired):
             return []

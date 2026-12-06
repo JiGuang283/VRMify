@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import types
 import unittest
 import zipfile
 
@@ -296,6 +297,7 @@ class PmxReadTest(unittest.TestCase):
                 data = f.read()
             for tail, want in ((b"===COPYRIGHT_WATERMARK===SomeModel", "===COPYRIGHT_WATERMARK===SomeModel"),
                                ("著作権表示".encode("utf-16-le"), "著作権表示"),
+                               (b"\xff\xfe" + "テストモデル".encode("utf-16-le"), "テストモデル"),
                                (b"\0" * 16, "")):
                 p = os.path.join(tmp, "tail.pmx")
                 with open(p, "wb") as f:
@@ -306,7 +308,11 @@ class PmxReadTest(unittest.TestCase):
             logs = []
             pmx2vrm.convert(p, os.path.join(tmp, "tail.vrm"), log=lambda msg, tag=None: logs.append(msg))
             self.assertTrue(any("文件末尾附加了 16 字节" in x for x in logs), logs)
-            for tail in (b"\x05\x00\x00\x00", bytes(range(1, 40))):
+            for tail in (b"\x05\x00\x00\x00", bytes(range(1, 40)),
+                         b"abcd\x00efgh",
+                         struct.pack("<4f", 1.0, -1.0, 0.5, 2.0),
+                         struct.pack("<4f", 1.2345, 0.6789, 2.3456, 0.9876),
+                         struct.pack("<4H", 0x3F80, 0x4000, 0xE001, 0x1234)):
                 with open(p, "wb") as f:
                     f.write(data + tail)
                 with self.assertRaises(ValueError):
@@ -2104,6 +2110,41 @@ class PipelineTest(Base):
                     with self.assertRaises(RuntimeError) as cm:
                         archive.extract(p, os.path.join(self.tmp, "x7"))
                 self.assertEqual(str(cm.exception) == archive.PASSWORD_MSG, password, str(cm.exception))
+
+            # 文件名含「无密码」「password」的损坏包不应误报为有密码；本身真的有密码的 password.7z 仍应识别
+            named = os.path.join(self.tmp, "角色_无密码_password.7z")
+            with open(named, "wb") as f:
+                f.write(b"7z\xbc\xaf\x27\x1c")
+            with mock.patch.object(archive, "_run", side_effect=[
+                (False, "ERROR: %s : Unexpected end of archive" % named),
+                (False, "tar.exe: Failed to open '%s'" % os.path.basename(named)),
+            ]):
+                with self.assertRaises(RuntimeError) as cm:
+                    archive.extract(named, os.path.join(self.tmp, "x7_fp"))
+            self.assertNotEqual(str(cm.exception), archive.PASSWORD_MSG)
+
+            pw_named = os.path.join(self.tmp, "password.7z")
+            with open(pw_named, "wb") as f:
+                f.write(b"7z\xbc\xaf\x27\x1c")
+            with mock.patch.object(archive, "_run", side_effect=[
+                (False, "ERROR: %s : Wrong password" % pw_named),
+                (False, "tar.exe: truncated"),
+            ]):
+                with self.assertRaises(RuntimeError) as cm:
+                    archive.extract(pw_named, os.path.join(self.tmp, "x7_tp"))
+            self.assertEqual(str(cm.exception), archive.PASSWORD_MSG)
+
+            # 中文系统 GBK 输出的「密码错误」应正确解码而非变成替换符导致漏判
+            fake_proc = types.SimpleNamespace(returncode=2, stdout=b"", stderr="错误：密码错误".encode("gbk"))
+            with mock.patch.object(archive.subprocess, "run", return_value=fake_proc), \
+                    mock.patch.object(archive.locale, "getpreferredencoding", return_value="gbk"):
+                ok, msg = archive._run(["7z", "x", p])
+            self.assertFalse(ok)
+            self.assertIn("密码错误", msg)
+            with mock.patch.object(archive, "_run", side_effect=[(False, msg), (False, "failed")]):
+                with self.assertRaises(RuntimeError) as cm:
+                    archive.extract(p, os.path.join(self.tmp, "x7_gbk"))
+            self.assertEqual(str(cm.exception), archive.PASSWORD_MSG)
         finally:
             archive._TOOLS = saved
 

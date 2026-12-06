@@ -394,11 +394,16 @@ class StalePreviewTest(unittest.TestCase):
 class WindowFallbackTest(unittest.TestCase):
     """pywebview 换成假模块，_browser_loop 换成记录调用，看 main() 走哪条路。"""
 
-    def run_main(self, webview2, start_error=None, loader=None):
+    def run_main(self, webview2, start_error=None, create_error=None, loader=None):
         """webview2：注册表检测的结果；loader：WebView2 加载器报的版本（None = 没有）。→ (_browser_loop 的调用, backend, 假模块)"""
         fake = types.ModuleType("webview")
         fake.settings = {"WEBVIEW2_RUNTIME_PATH": None}
-        fake.create_window = lambda *a, **k: types.SimpleNamespace()
+
+        def create_window(*a, **k):
+            if create_error:
+                raise create_error
+            return types.SimpleNamespace()
+        fake.create_window = create_window
 
         def start(cb=None, **kw):
             if start_error:
@@ -411,7 +416,11 @@ class WindowFallbackTest(unittest.TestCase):
             r = real_serve(port)
             made.append(r[0])
             return r
-        with mock.patch.dict(sys.modules, {"webview": fake}),                 mock.patch.object(app, "_webview2_ok", lambda: webview2),                 mock.patch.object(app, "_webview2_loader_version", lambda: loader),                 mock.patch.object(server, "serve", serve),                 mock.patch.object(app, "_browser_loop", lambda *a: calls.append(a)):
+        with mock.patch.dict(sys.modules, {"webview": fake}), \
+                mock.patch.object(app, "_webview2_ok", lambda: webview2), \
+                mock.patch.object(app, "_webview2_loader_version", lambda: loader), \
+                mock.patch.object(server, "serve", serve), \
+                mock.patch.object(app, "_browser_loop", lambda *a: calls.append(a)):
             app.main(["--port", "0"])
         return calls, made[0], fake
 
@@ -445,6 +454,79 @@ class WindowFallbackTest(unittest.TestCase):
         self.assertIn("boom", b.mode_note["zh"])
         with open(b.mode_note["log"], encoding="utf-8") as f:
             self.assertIn("Traceback", f.read())
+
+    def test_create_window_fails_falls_back(self):
+        calls, b, _ = self.run_main(webview2=True, create_error=RuntimeError("create boom"))
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(calls[0][2])
+        self.assertEqual(b.mode_note["kind"], "window_failed")
+        self.assertIn("create boom", b.mode_note["zh"])
+
+    def test_window_fails_motw_guidance(self):
+        from convert import logtext
+        ex = RuntimeError("Failed to resolve Python.Runtime.Loader.Initialize from C:\\VRMify\\Python.Runtime.dll")
+        calls, b, _ = self.run_main(webview2=True, start_error=ex)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(b.mode_note["kind"], "window_failed")
+        self.assertIn("解除锁定", b.mode_note["zh"])
+        self.assertIn("Unblock", b.mode_note["en"])
+        self.assertIn("Unblock", logtext.to_en(b.mode_note["zh"]) or "")
+
+    def test_init_stdio_guards_none_streams(self):
+        """console=False 下 sys.stdout/stderr 为 None：提前绑定 UTF-8 devnull，防 pywebview 覆盖成 cp1252。"""
+        saved_out, saved_err = sys.stdout, sys.stderr
+        try:
+            sys.stdout = None
+            sys.stderr = None
+            app._init_stdio()
+            self.assertIsNotNone(sys.stdout)
+            self.assertIsNotNone(sys.stderr)
+            self.assertEqual(sys.stdout.encoding.lower().replace("_", "-"), "utf-8")
+            print("VRMify：测试中文输出", flush=True)
+        finally:
+            opened = [s for s in (sys.stdout, sys.stderr) if s not in (None, saved_out, saved_err)]
+            sys.stdout, sys.stderr = saved_out, saved_err
+            for s in opened:
+                s.close()
+
+    def test_browser_loop_survives_strict_cp1252_stdout(self):
+        """即便外部流仍是严格 cp1252（不支持全角冒号），退回浏览器也必须正常打开页面不崩溃。"""
+        import io
+        buf = io.BytesIO()
+        cp1252_out = io.TextIOWrapper(buf, encoding="cp1252", errors="strict")
+        opened = []
+        fake_backend = types.SimpleNamespace(last_seen=0.0, busy=False)
+        with mock.patch.object(sys, "stdout", cp1252_out), \
+                mock.patch.object(app.webbrowser, "open", lambda u: opened.append(u)), \
+                mock.patch.object(app.time, "time", side_effect=[100.0, 200.0]):
+            app._browser_loop(fake_backend, "http://127.0.0.1:9999/", True, False)
+        self.assertEqual(opened, ["http://127.0.0.1:9999/"])
+        self.assertIn(b"127.0.0.1:9999", buf.getvalue())
+
+    def test_dialog_outputs_pure_ascii_json_for_unicode_paths(self):
+        """--dialog 必须输出纯 ASCII JSON，避免 cp1252 / gbk 管道下中文日文路径乱码或崩溃。"""
+        import io
+        buf = io.BytesIO()
+        cp1252_out = io.TextIOWrapper(buf, encoding="cp1252", errors="strict")
+        wanted = ["D:\\模型\\叶瞬光\\初音ミク.pmx"]
+
+        class _FakeTk:
+            def withdraw(self): pass
+            def attributes(self, *a): pass
+            def destroy(self): pass
+
+        fake_tk = types.ModuleType("tkinter")
+        fake_tk.Tk = _FakeTk
+        fake_fd = types.ModuleType("tkinter.filedialog")
+        fake_fd.askopenfilenames = lambda **kw: tuple(wanted)
+        fake_tk.filedialog = fake_fd
+        with mock.patch.dict(sys.modules, {"tkinter": fake_tk, "tkinter.filedialog": fake_fd}), \
+                mock.patch.object(sys, "stdout", cp1252_out):
+            app._dialog("files")
+        cp1252_out.flush()
+        raw = buf.getvalue()
+        self.assertTrue(all(b < 128 for b in raw))
+        self.assertEqual(json.loads(raw.decode("utf-8")), wanted)
 
     def test_webview2_check_runs(self):
         self.assertIsInstance(app._webview2_ok(), bool)

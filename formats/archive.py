@@ -20,6 +20,7 @@ tar 用 Python 自带的 tarfile。7z / rar 没有可靠的纯 Python 实现，�
 安全：只解到 dest 里（工具自己会去掉绝对路径和 ..；解完再检查一遍，跑到外面的文件删掉），
 不解链接；有密码的包不会卡住等输入（stdin 关掉、给 7-Zip 一个假密码），直接报错。
 """
+import locale
 import os
 import re
 import shutil
@@ -30,9 +31,18 @@ import tarfile
 _TAR = (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tbz", ".tar.xz", ".txz")
 # 有密码的包：不在程序里问密码（要依赖外部解压工具、网页版用不了），说清楚让用户先自己解开
 PASSWORD_MSG = "压缩包有密码，本程序不能解压带密码的压缩包：请先用解压软件输入密码解压，再把解压出来的文件夹拖进来"
-# 各解压工具说「要密码 / 密码不对 / 加密了」的话（7-Zip：Wrong password、Can not open encrypted archive；
-# Bandizip：Password required；Windows 的 tar：header is encrypted、Couldn't read passphrase；WinRAR：password）
-_PASSWORD = re.compile(r"password|passphrase|encrypt|密码|密碼|パスワード", re.I)
+# 各解压工具说「要密码 / 密码不对 / 加密了」的诊断短语（7-Zip：Wrong password、Can not open encrypted archive；
+# Bandizip：Password required；Windows 的 tar：header is encrypted、Couldn't read passphrase；WinRAR：password is incorrect）
+_PASSWORD = re.compile(
+    r"(?:wrong|bad|invalid|incorrect|missing|need|enter|require[ds]?)\s+password"
+    r"|password\s*(?:is\s+)?(?:required|needed|wrong|incorrect|invalid|error|missing|mismatch|:)"
+    r"|passphrase|encrypt(?:ed|ion)"
+    r"|py7zr：password\b"
+    r"|密码错误|需要密码|请输入密码|输入密码|加密"
+    r"|密碼錯誤|需要密碼|請輸入密碼|輸入密碼"
+    r"|パスワードが違|パスワードが必要|パスワードを入力|暗号化",
+    re.I,
+)
 EXTS = (".7z", ".rar") + _TAR             # 文件对话框的过滤、拖放识别都用这个
 _NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
@@ -146,6 +156,16 @@ def tools(refresh=False):
 
 # ---- 解压
 
+def _inside(root, path):
+    """解引用后的 path 是否严格位于 root 目录内（兼容 Windows 盘符大小写与跨盘符边界）。"""
+    try:
+        real = os.path.realpath(path)
+        nr, np = os.path.normcase(root), os.path.normcase(real)
+        return np != nr and os.path.normcase(os.path.commonpath([root, real])) == nr
+    except ValueError:
+        return False
+
+
 def _count_and_check(dest):
     """解完检查：不在 dest 里的、链接都删掉，返回普通文件数。"""
     root = os.path.realpath(dest)
@@ -153,7 +173,7 @@ def _count_and_check(dest):
     for d, dirs, files in os.walk(dest):
         for name in list(dirs) + files:
             p = os.path.join(d, name)
-            if os.path.islink(p) or not os.path.realpath(p).startswith(root + os.sep):
+            if os.path.islink(p) or not _inside(root, p):
                 if os.path.isdir(p) and not os.path.islink(p):
                     shutil.rmtree(p, ignore_errors=True)
                 else:
@@ -181,7 +201,7 @@ def _safe_tar(path, dest):
             if not parts:
                 continue
             target = os.path.join(dest, *parts)
-            if not os.path.realpath(target).startswith(root + os.sep):
+            if not _inside(root, target):
                 continue
             os.makedirs(os.path.dirname(target), exist_ok=True)
             src = tf.extractfile(m)
@@ -193,6 +213,33 @@ def _safe_tar(path, dest):
     return n
 
 
+def _decode_output(raw):
+    """优先按 UTF-8 严格解码外部工具输出，失败则回退到系统本地编码（如简体中文 Windows 的 GBK）。"""
+    if not raw:
+        return ""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        enc = locale.getpreferredencoding(False) or "utf-8"
+        return raw.decode(enc, "replace")
+
+
+def _strip_paths(msg, *paths):
+    """匹配密码提示前先剥离报错里回显的源路径和文件名，防止「无密码.7z」「password.rar」损坏包误判。"""
+    clean = msg
+    tokens = set()
+    for p in paths:
+        if not p:
+            continue
+        for v in (p, os.path.dirname(p), os.path.basename(p)):
+            if len(v) >= 2:
+                tokens.add(v)
+                tokens.add(v.replace("\\", "/"))
+    for tok in sorted(tokens, key=len, reverse=True):
+        clean = re.sub(re.escape(tok), " ", clean, flags=re.I)
+    return clean
+
+
 def _run(cmd, timeout=1800):
     try:
         r = subprocess.run(cmd, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL,
@@ -201,9 +248,12 @@ def _run(cmd, timeout=1800):
         return False, "超时"
     except OSError as e:
         return False, str(e)
-    msg = (r.stderr or r.stdout or b"").decode("utf-8", "replace").strip()
-    if not msg and r.returncode:
-        msg = (r.stdout or b"").decode(sys.getfilesystemencoding() or "utf-8", "replace").strip()
+    err = _decode_output(r.stderr).strip()
+    out = _decode_output(r.stdout).strip()
+    if r.returncode:
+        msg = (out + "\n" + err).strip() if (err and out and err not in out) else (err or out)
+    else:
+        msg = err or out
     return r.returncode == 0, msg[-400:]
 
 
@@ -253,7 +303,7 @@ def extract(path, dest, log=None):
                 return n
         except Exception as e:  # noqa: BLE001
             errors.append("py7zr：%s" % ("password " if "password" in type(e).__name__.lower() else "") + str(e))
-    if any(_PASSWORD.search(e) for e in errors):
+    if any(_PASSWORD.search(_strip_paths(e, src, dest)) for e in errors):
         raise RuntimeError(PASSWORD_MSG)
     hint =("没有找到能解 %s 的工具，请安装 7-Zip（https://www.7-zip.org/）后重试，"
             "或者先手动解压再把文件夹拖进来" % k)

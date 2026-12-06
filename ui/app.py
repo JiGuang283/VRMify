@@ -22,6 +22,44 @@ if __name__ == "__main__" and not getattr(sys, "frozen", False):
         sys.path.insert(0, _root)
 
 
+def _init_stdio():
+    """确保 stdout / stderr 总是支持 UTF-8（不会因 cp1252 崩溃）。
+
+    Windows 打包为 console=False 时 sys.stdout / sys.stderr 初始为 None；
+    pywebview 导入其 http 模块时若见到 sys.stdout is None 会改为 open(os.devnull, 'w')
+    （默认系统代码页，英文 Windows 上即 cp1252 严格模式），后续退回浏览器打印中文提示时
+    即触发 UnicodeEncodeError。提前绑定 UTF-8 的 devnull 可阻止覆盖并保证输出安全。
+    """
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name, None)
+        if stream is None:
+            try:
+                setattr(sys, name, open(os.devnull, "w", encoding="utf-8", errors="replace"))
+            except OSError:
+                pass
+            continue
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _safe_print(msg):
+    """安全输出控制台提示：绝不因编码或管道异常阻断程序启动。"""
+    stream = sys.stdout
+    if stream is None:
+        return
+    try:
+        print(msg, flush=True)
+    except Exception:  # noqa: BLE001
+        try:
+            enc = getattr(stream, "encoding", None) or "ascii"
+            stream.write(msg.encode(enc, "replace").decode(enc, "replace") + "\n")
+            stream.flush()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _dialog(mode):
     """浏览器模式下由后端以子进程调用：弹 tkinter 对话框，把选中的路径以 JSON 打到 stdout。"""
     import tkinter as tk
@@ -40,7 +78,7 @@ def _dialog(mode):
             ("Models", "*.pmx *.vrm *.zip *.7z *.rar *.tar *.tgz *.gz *.bz2 *.xz *.fbx *.unitypackage *.uemodel *.psk *.pskx *.xps"),
             ("All files", "*.*")]))
     root.destroy()
-    print(json.dumps(paths, ensure_ascii=False))
+    print(json.dumps(paths, ensure_ascii=True))
 
 
 def _webview2_ok():
@@ -135,14 +173,53 @@ NO_PYWEBVIEW = ("没有安装 pywebview，所以用浏览器打开（pip install
                 "no_pywebview")
 
 
+def _has_motw_dll():
+    """检测 pythonnet 的核心 DLL 是否被 Windows Mark of the Web（Zone.Identifier）拦截。"""
+    if os.name != "nt":
+        return False
+    roots = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        roots.append(meipass)
+    try:
+        import importlib.util
+        spec = importlib.util.find_spec("pythonnet")
+        if spec and spec.submodule_search_locations:
+            roots.extend(spec.submodule_search_locations)
+    except Exception:  # noqa: BLE001
+        pass
+    for base in roots:
+        for rel in (("pythonnet", "runtime", "Python.Runtime.dll"), ("runtime", "Python.Runtime.dll")):
+            if os.path.exists(os.path.join(base, *rel) + ":Zone.Identifier"):
+                return True
+    return False
+
+
+def _is_motw_error(ex):
+    s = str(ex)
+    if "Python.Runtime" in s and ("Failed to resolve" in s or "Initialize" in s):
+        return True
+    if any(k in s for k in ("Python.Runtime", "clr_loader", "WebView2")):
+        return _has_motw_dll()
+    return False
+
+
 def _window_failed(ex):
     msg = "%s: %s" % (type(ex).__name__, ex)
+    if _is_motw_error(ex):
+        return (
+            "独立窗口启动失败（Windows 阻止了从网络下载的组件：%s），所以用浏览器打开。"
+            "右键压缩包 → 属性 → 勾选「解除锁定」后重新解压，再打开程序即可恢复独立窗口。" % msg,
+            "VRMify's window failed to start (Windows blocked a downloaded DLL: %s), so it opened in the browser. "
+            "Right-click the downloaded .zip → Properties → check Unblock, then extract again to get its own window." % msg,
+            "window_failed",
+        )
     return ("独立窗口启动失败（%s），所以用浏览器打开。" % msg,
             "VRMify's window failed to start (%s), so it opened in the browser." % msg, "window_failed")
 
 
 def _browser_loop(backend, url, open_page, keep):
-    print("VRMify：%s（关闭页面一分钟后自动退出，Ctrl+C 立即退出）" % url, flush=True)
+    _safe_print("VRMify：%s（关闭页面一分钟后自动退出，Ctrl+C 立即退出）" % url)
     if open_page:
         webbrowser.open(url)
     backend.last_seen = time.time()
@@ -151,6 +228,7 @@ def _browser_loop(backend, url, open_page, keep):
 
 
 def main(argv=None):
+    _init_stdio()
     argv = sys.argv[1:] if argv is None else argv
     if len(argv) >= 2 and argv[0] == "--dialog":
         return _dialog(argv[1])
@@ -160,10 +238,6 @@ def main(argv=None):
     ap.add_argument("--no-open", action="store_true", help="只启动服务并打印地址（调试用）")
     ap.add_argument("--port", type=int, default=0)
     a = ap.parse_args(argv)
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
 
     from ui import server
     backend, srv, url = server.serve(a.port)
@@ -179,6 +253,10 @@ def main(argv=None):
         except ImportError:
             webview = None
             _diagnose(backend, "浏览器", NO_PYWEBVIEW)
+        except Exception as ex:  # noqa: BLE001  依赖加载失败（如 DLL 异常）：退回浏览器
+            import traceback
+            webview = None
+            _diagnose(backend, "浏览器", _window_failed(ex), traceback.format_exc())
         if webview is not None and not _webview2_ok():
             # 注册表里没有记录（pywebview 只看注册表，会退回 IE 内核、窗口一片空白）：再问加载器
             ver = _webview2_loader_version()
@@ -193,25 +271,25 @@ def main(argv=None):
                 _diagnose(backend, "浏览器", NO_WEBVIEW2)
     try:
         if webview is not None:
-            win = webview.create_window("VRMify", url, width=1440, height=900, min_size=(1000, 640))
-            backend.window = win
-
-            def on_start():
-                _diagnose(backend, "独立窗口（WebView2）", detail=detail)
-                # 拖进窗口的文件：pywebview 5+ 在 drop 事件里给出完整路径
-                try:
-                    from webview.dom import DOMEventHandler
-
-                    def on_drop(e):
-                        files = (e.get("dataTransfer") or {}).get("files") or []
-                        backend.add_paths([f.get("pywebviewFullPath") for f in files])
-                    win.dom.document.events.drop += DOMEventHandler(on_drop, True, True)
-                except Exception as ex:  # noqa: BLE001  旧版 pywebview：只能用按钮添加
-                    backend.log("拖放不可用（%s），请用「添加文件」" % ex, "warn")
-
             try:
+                win = webview.create_window("VRMify", url, width=1440, height=900, min_size=(1000, 640))
+                backend.window = win
+
+                def on_start():
+                    _diagnose(backend, "独立窗口（WebView2）", detail=detail)
+                    # 拖进窗口的文件：pywebview 5+ 在 drop 事件里给出完整路径
+                    try:
+                        from webview.dom import DOMEventHandler
+
+                        def on_drop(e):
+                            files = (e.get("dataTransfer") or {}).get("files") or []
+                            backend.add_paths([f.get("pywebviewFullPath") for f in files])
+                        win.dom.document.events.drop += DOMEventHandler(on_drop, True, True)
+                    except Exception as ex:  # noqa: BLE001  旧版 pywebview：只能用按钮添加
+                        backend.log("拖放不可用（%s），请用「添加文件」" % ex, "warn")
+
                 webview.start(on_start, gui="edgechromium" if os.name == "nt" else None)
-            except Exception as ex:  # noqa: BLE001  窗口起不来：退回浏览器
+            except Exception as ex:  # noqa: BLE001  窗口建不起来或起不来：退回浏览器
                 import traceback
                 backend.window = None
                 _diagnose(backend, "浏览器", _window_failed(ex), detail + "\n" + traceback.format_exc())

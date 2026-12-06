@@ -495,11 +495,15 @@ def _link_flat_bones(dyn, parents, children, bpos, rbs, joints):
             d = math.dist(bpos[lo], bpos[hi])
             if d < 1e-6 or bpos[hi][1] - bpos[lo][1] < 0.2 * d:
                 continue
-            # 沿链越来越远离父骨（裙摆从腰往下）：同一圈上的到父骨差不多远
+            # 竖直倾角 ≥30°（up_ ≥ 0.5）的关节本身就沿裙摆向下，无论父骨在上方、齐平还是下方
+            # （如挂在脚底的 全ての親、或宽腰围 下半身）都直接放行；偏平斜向关节（11.5°～30°）
+            # 只在父骨位于上方且沿链明显远离父骨时接受，以放行大外张蓬松裙并拒绝同圈微斜横向关节。
             pp = parents[lo]
-            if 0 <= pp < nb and math.dist(bpos[lo], bpos[pp]) - math.dist(bpos[hi], bpos[pp]) < 0.25 * d:
-                continue
             up_ = (bpos[hi][1] - bpos[lo][1]) / d
+            if up_ < 0.5:
+                if not (0 <= pp < nb and bpos[pp][1] > bpos[hi][1] + 0.1 * d
+                        and math.dist(bpos[lo], bpos[pp]) - math.dist(bpos[hi], bpos[pp]) >= 0.25 * d):
+                    continue
             if lo not in best or (up_, -d) > best[lo][0]:
                 best[lo] = ((up_, -d), hi)
 

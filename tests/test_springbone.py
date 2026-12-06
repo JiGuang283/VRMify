@@ -56,16 +56,16 @@ class PolicyConfigTest(unittest.TestCase):
 
 
 class FlatLinkAndDiscoveryTest(unittest.TestCase):
-    def _flat_skirt_data(self, cols=8, rows=3, mixed=False):
+    def _flat_skirt_data(self, cols=8, rows=3, mixed=False, root_y=9.8, base_rad=1.2, drad=0.4, dy=1.2, tilt=0.0):
         # 0: hips, 1: skirt_root; 下面 rows × cols 根全部直接挂在 1 下
-        bones = [_bone("hips", -1, (0.0, 10.0, 0.0)), _bone("skirt_root", 0, (0.0, 9.8, 0.0))]
+        bones = [_bone("hips", -1, (0.0, 10.0, 0.0)), _bone("skirt_root", 0, (0.0, root_y, 0.0))]
         parents = [-1, 0]
         rbs = []
         rbi = {}
         for r in range(rows):
             for c in range(cols):
                 a = 2.0 * math.pi * c / cols
-                rad, y = 1.2 + 0.4 * r, 9.5 - 1.2 * r
+                rad, y = base_rad + drad * r, 9.5 - dy * r + tilt * math.cos(a)
                 bi = len(bones)
                 bones.append(_bone("sk_%d_%d" % (r, c), 1, (rad * math.sin(a), y, rad * math.cos(a))))
                 parents.append(1)
@@ -98,6 +98,18 @@ class FlatLinkAndDiscoveryTest(unittest.TestCase):
 
         _, parents_m, children_m, bpos_m, rbs_m, joints_m, dyn_m, _ = self._flat_skirt_data(mixed=True)
         self.assertEqual(sb._link_flat_bones(dyn_m, parents_m, children_m, bpos_m, rbs_m, joints_m), {})
+
+    def test_link_flat_bones_low_parent_and_wide_waist(self):
+        """低父骨（如 全ての親 y=0）与同高宽腰围父骨下，平铺裙摆纵向链仍应全连，且微斜顶圈横向不误连。"""
+        for kw in (dict(root_y=0.0, tilt=0.4),
+                   dict(root_y=9.5, base_rad=3.0, drad=0.0, dy=1.0, tilt=0.2)):
+            _, parents, children, bpos, rbs, joints, dyn, rbi = self._flat_skirt_data(cols=8, rows=3, **kw)
+            link = sb._link_flat_bones(dyn, parents, children, bpos, rbs, joints)
+            self.assertEqual(len(link), 16, kw)
+            for c in range(8):
+                self.assertNotIn(rbs[rbi[(0, c)]]["bone"], link, kw)
+                self.assertEqual(link[rbs[rbi[(1, c)]]["bone"]], rbs[rbi[(0, c)]]["bone"], kw)
+                self.assertEqual(link[rbs[rbi[(2, c)]]["bone"]], rbs[rbi[(1, c)]]["bone"], kw)
 
     def test_discover_chains_classification_and_branching(self):
         # 0 hips(y=10), 1 spine(y=12), 2 head(y=15), 3 leftUpperArm(y=14), 4 leftUpperLeg(y=9.5)

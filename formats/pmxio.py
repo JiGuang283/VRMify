@@ -446,18 +446,66 @@ def read_pmx(path):
     return m
 
 
+def _is_text_char(c):
+    """常见模型版权/备注文字字符：过滤随机 UTF-16LE 易命中的 CJK 扩展 A（如 float32 高字节）、私用区和生僻块。"""
+    o = ord(c)
+    if o in (0x09, 0x0A, 0x0D) or 0x20 <= o <= 0x7E:
+        return True
+    if 0xA0 <= o <= 0xFF:                                      # Latin-1 补充（含 © ®）
+        return True
+    if 0x2000 <= o <= 0x206F or 0x2100 <= o <= 0x214F:         # 常用标点、™ 等符号
+        return True
+    if 0x2500 <= o <= 0x26FF:                                  # 制表符与装饰符号
+        return True
+    if 0x3000 <= o <= 0x30FF:                                  # CJK 标点、平/片假名
+        return True
+    if 0x4E00 <= o <= 0x9FFF:                                  # 常用 CJK 统一表意文字（不含扩展 A）
+        return True
+    if 0xAC00 <= o <= 0xD7A3:                                  # 韩文音节
+        return True
+    if 0xFF01 <= o <= 0xFF60 or 0xFF65 <= o <= 0xFF9F:         # 全角 ASCII、半角片假名
+        return True
+    return False
+
+
+def _utf16_looks_text(s):
+    """校验 UTF-16LE 解出的串是否像真实文本，防止随机偶数二进制（如浮点结构体）误放行。"""
+    if len(s) < 4 or "\0" in s or not all(c.isprintable() or c in "\r\n\t" for c in s):
+        return False
+    good = sum(1 for c in s if _is_text_char(c))
+    if (len(s) < 12 and good < len(s)) or good / len(s) < 0.9:
+        return False
+    has_hangul = any(0xAC00 <= ord(c) <= 0xD7A3 for c in s)
+    has_kana = any(0x3040 <= ord(c) <= 0x30FF for c in s)
+    if has_hangul and has_kana:
+        return False
+    has_cjk = any(0x4E00 <= ord(c) <= 0x9FFF for c in s)
+    has_ascii_or_punct = any(ord(c) < 0x100 or 0x2000 <= ord(c) <= 0x303F or 0xFF01 <= ord(c) <= 0xFF60 for c in s)
+    if has_hangul and has_cjk and not has_ascii_or_punct:
+        return False
+    return True
+
+
 def _trailing_text(extra):
     """PMX 结构之后多出来的字节：全零 → ""；能当成可打印文字（UTF-8 / UTF-16LE）→ 文字（最多 80 字）；
     都不是 → None。"""
     if not extra.strip(b"\0"):
         return ""
-    for enc in ("utf-8", "utf-16-le"):
+    # UTF-8：多字节规则本身很严格；剥离首尾 NUL 后要求无内部 NUL 且全部可打印
+    try:
+        s = extra.decode("utf-8").strip("\0 \r\n\t")
+    except UnicodeDecodeError:
+        s = ""
+    if len(s) >= 4 and "\0" not in s and all(c.isprintable() or c in "\r\n\t" for c in s):
+        return s[:80]
+    # UTF-16LE：几乎任意偶数随机字节都能解码，必须结合字符集与脚本一致性做严格校验
+    if len(extra) % 2 == 0:
+        raw = extra[2:] if extra.startswith(b"\xff\xfe") else extra
         try:
-            s = extra.decode(enc).strip("\0 \r\n\t")
+            s = raw.decode("utf-16-le").strip("\0 \r\n\t")
         except UnicodeDecodeError:
-            continue
-        # 至少 4 个字：读错位剩下的零星几个字节偶尔也能解成一两个「字」
-        if len(s) >= 4 and all(c.isprintable() or c in "\r\n\t" for c in s):
+            s = ""
+        if _utf16_looks_text(s):
             return s[:80]
     return None
 
