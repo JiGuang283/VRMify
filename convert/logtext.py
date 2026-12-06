@@ -154,6 +154,8 @@ TEMPLATES = {
     "材质：%d 个半透明材质自带内外双层表面（%s），已关闭双面渲染，避免内层盖住外层":
         "Materials: {0} transparent materials already have inner and outer surfaces ({1}) and were set to single-sided "
         "so the inner surface doesn't render over the outer one",
+    "材质：跳过 %d 个不可见的隐藏材质（%s）（初始透明且无表情控制）":
+        "Materials: skipped {0} permanently invisible materials ({1}) (zero alpha with no controlling morph)",
     "贴图：%d 张不在模型记录的位置，已按文件名在模型文件夹里找到（%s）":
         "Textures: {0} weren't where the model says; found them by name in the model folder ({1})",
     "贴图：%d 张找不到（%s），用到它们的材质只有底色。贴图要和模型放在一起：请加入整个文件夹或压缩包":
@@ -258,6 +260,8 @@ TEMPLATES = {
     "表情：未找到眼睛高光材质或关闭高光的表情，未补充 hideHighlight":
         "Expressions: no eye highlight material or highlight-off morph found, hideHighlight not added",
     "表情：补充 tongue（%s）": "Expressions: added tongue ({0})",
+    "表情：跳过 %d 个调姿骨骼表情（%s），避免污染身体网格":
+        "Expressions: skipped {0} pose-calibration bone morphs ({1}) to avoid polluting body meshes",
     # ---- 材质 / 贴图
     "材质透明模式：不透明 %d · 裁剪（MASK）%d · 半透明（BLEND）%d":
         "Material transparency: {0} opaque · {1} cutout (MASK) · {2} semi-transparent (BLEND)",

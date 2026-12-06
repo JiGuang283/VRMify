@@ -102,6 +102,10 @@ class LogTextTest(unittest.TestCase):
             "已写出 奥黛塔.vrm（26.26 MB）· 节点 551 · morph target 70 · 表情 74":
                 "Wrote 奥黛塔.vrm (26.26 MB) · 551 nodes · 70 morph targets · 74 expressions",
             "ValueError: 不是 VRM 文件": "ValueError: Not a VRM file",
+            "材质：跳过 2 个不可见的隐藏材质（Skin_Hide、高光2）（初始透明且无表情控制）":
+                "Materials: skipped 2 permanently invisible materials (Skin_Hide, 高光2) (zero alpha with no controlling morph)",
+            "表情：跳过 27 个调姿骨骼表情（T-Pose、A-Pose），避免污染身体网格":
+                "Expressions: skipped 27 pose-calibration bone morphs (T-Pose, A-Pose) to avoid polluting body meshes",
         }
         for zh, en in cases.items():
             self.assertEqual(logtext.to_en(zh), en)

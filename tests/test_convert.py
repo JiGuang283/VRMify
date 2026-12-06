@@ -2382,5 +2382,204 @@ class PipelineTest(Base):
         self.assertEqual((m["name"], m["authors"]), ("zip 模型", ["someone"]))
 
 
+class EngineFixesTest(Base):
+    """v1.1 Phase 1：5 项转换器核心引擎硬伤回归单测。"""
+
+    def test_alias_preserves_eye_humanoid_slot(self):
+        """白泽系：左目/右目 100% 付与到 左目lim/右目lim 时保留眼骨槽位并正常生成视线表情；
+        若左右眼同时误指同一根骨（両目），则两者均不分配。"""
+        from convert.vrmconv import humanoid
+        # 1) 单元测试 _map_humanoid：正常传递 + 防多槽位并到同一根骨
+        b = LegBonesTest.bone
+        bones = [
+            b("頭", -1, (0, 15, 0)),
+            b("左目lim", 0, (0.3, 15, -0.2)),
+            b("右目lim", 0, (-0.3, 15, -0.2)),
+            b("左目", 0, (0.3, 15, -0.2), 1),
+            b("右目", 0, (-0.3, 15, -0.2), 2),
+        ]
+        alias = humanoid._append_aliases(bones, humanoid._clean_parents(bones), eps=0.01)
+        self.assertEqual(alias, {3: 1, 4: 2})
+        hm = humanoid._map_humanoid(bones, True, alias)
+        self.assertEqual(hm.get("leftEye"), 1)
+        self.assertEqual(hm.get("rightEye"), 2)
+
+        # 多槽位指向同一目标骨（如左右眼都与両目重合付与）时拒绝传递
+        bad_bones = [
+            b("頭", -1, (0, 15, 0)),
+            b("両目", 0, (0, 15, -0.2)),
+            b("左目", 0, (0, 15, -0.2), 1),
+            b("右目", 0, (0, 15, -0.2), 1),
+        ]
+        bad_alias = humanoid._append_aliases(bad_bones, humanoid._clean_parents(bad_bones), eps=0.01)
+        bad_hm = humanoid._map_humanoid(bad_bones, True, bad_alias)
+        self.assertNotIn("leftEye", bad_hm)
+        self.assertNotIn("rightEye", bad_hm)
+
+        # 2) 端到端转换：带 右目/左目 → lim 的模型正常产出眼骨与 look* 视线表情
+        src = synth.build(os.path.join(self.tmp, "eyelim"), "眼代理", eyes=True)
+        m = pmxio.read_pmx(src)
+        head = next(i for i, x in enumerate(m["bones"]) if x["name"] == "頭")
+        for side in ("左", "右"):
+            ei = next(i for i, x in enumerate(m["bones"]) if x["name"] == side + "目")
+            lim_i = len(m["bones"])
+            lim = copy.deepcopy(m["bones"][ei])
+            lim["name"] = side + "目lim"
+            lim["name_en"] = ""
+            lim["parent"] = head
+            lim["inherit_rot"] = None
+            lim["inherit_mov"] = None
+            m["bones"].append(lim)
+            m["bones"][ei]["flag"] |= 0x0100
+            m["bones"][ei]["inherit_rot"] = (lim_i, 1.0)
+        pmx_path = os.path.join(self.tmp, "eyelim", "lim.pmx")
+        pmxio.write_pmx(m, pmx_path)
+        out = os.path.join(self.tmp, "eyelim.vrm")
+        pmx2vrm.convert(pmx_path, out)
+        self.assertValid(out)
+        g = vrmio.read_glb(out)[0]
+        hb = g["extensions"]["VRMC_vrm"]["humanoid"]["humanBones"]
+        self.assertIn("leftEye", hb)
+        self.assertIn("rightEye", hb)
+        self.assertEqual(g["nodes"][hb["leftEye"]["node"]]["name"], "左目lim")
+        self.assertEqual(g["nodes"][hb["rightEye"]["node"]]["name"], "右目lim")
+        ex = g["extensions"]["VRMC_vrm"]["expressions"]["preset"]
+        for k in ("lookUp", "lookDown", "lookLeft", "lookRight"):
+            self.assertIn(k, ex)
+
+    def test_global_alpha_morph_and_empty_texture(self):
+        """全局 mat_idx=-1 淡出表情（透過）不迫使全身不透明材质变 MASK；空贴图槽 "" 不报缺贴图警告。"""
+        src = synth.build(os.path.join(self.tmp, "glob_a"), "全局淡出", eyes=True)
+        m = pmxio.read_pmx(src)
+        # 空字符串贴图占位槽，挂到材质 0 上
+        empty_ti = len(m["textures"])
+        m["textures"].append("")
+        m["materials"][0]["tex"] = empty_ti
+        # 全局淡出（mat_idx = -1, 乘算 alpha = 0）+ 仅隐藏材质 1 的单材质开关
+        fade_vals = [1.0, 1.0, 1.0, 0.0] + [1.0] * 24
+        m["morphs"].append({"name": "透過", "name_en": "fade", "panel": 4, "kind": 8,
+                            "offsets": [(-1, 0, fade_vals)]})
+        m["morphs"].append({"name": "hide_m1", "name_en": "hide_m1", "panel": 4, "kind": 8,
+                            "offsets": [(1, 0, fade_vals)]})
+        pmx_path = os.path.join(self.tmp, "glob_a", "glob.pmx")
+        pmxio.write_pmx(m, pmx_path)
+        out = os.path.join(self.tmp, "glob_a.vrm")
+        logs = []
+        pmx2vrm.convert(pmx_path, out, log=lambda s, t=None: logs.append((t, s)))
+        self.assertValid(out)
+        g = vrmio.read_glb(out)[0]
+        by_name = {mat["name"]: mat["alphaMode"] for mat in g["materials"]}
+        self.assertEqual(by_name[m["materials"][0]["name"]], "OPAQUE")
+        self.assertEqual(by_name[m["materials"][1]["name"]], "MASK")
+        self.assertFalse(any("找不到" in msg for _, msg in logs), logs)
+
+    def test_wink_displacement_weighted_and_duplicate_morph_pick(self):
+        """单眼眨眼按 L1 位移加权不受对侧微噪声干扰；同名表情优先选位移更大且面板匹配的项；
+        add_extras 对同名同偏移关高光表情去重。"""
+        src = synth.build(os.path.join(self.tmp, "wink_dup"), "加权眨眼")
+        m = pmxio.read_pmx(src)
+        hv = 5 * 8
+        left_vs = [hv + k for k in range(8) if m["vertices"][hv + k]["pos"][0] > 0]
+        right_vs = [hv + k for k in range(8) if m["vertices"][hv + k]["pos"][0] < 0]
+        # 4 个左侧真位移 (0.1) + 2 个右侧 1e-5 噪声：按顶点数仅 4/6=67% 失败，按 L1 位移为 99.99% 命中左眼
+        wink_l = [(v, (0.0, -0.1, 0.0)) for v in left_vs] + [(v, (0.0, 1e-5, 0.0)) for v in right_vs[:2]]
+        wink_r = [(v, (0.0, -0.1, 0.0)) for v in right_vs] + [(v, (0.0, 1e-5, 0.0)) for v in left_vs[:2]]
+        m["morphs"].append({"name": "ウィンク", "name_en": "wink", "panel": 2, "kind": 1, "offsets": wink_l})
+        m["morphs"].append({"name": "ウィンク右", "name_en": "wink_r", "panel": 2, "kind": 1, "offsets": wink_r})
+        # 同名重复「びっくり」：第 1 个幅值很小，第 2 个幅值很大 → 组合和单预设均应优先第 2 个
+        m["morphs"].append({"name": "上", "name_en": "up", "panel": 1, "kind": 1,
+                            "offsets": [(hv + 0, (0.0, 0.05, 0.0))]})
+        m["morphs"].append({"name": "びっくり", "name_en": "sur1", "panel": 2, "kind": 1,
+                            "offsets": [(hv + 2, (0.0, 0.002, 0.0))]})
+        m["morphs"].append({"name": "びっくり", "name_en": "sur2", "panel": 2, "kind": 1,
+                            "offsets": [(hv + 2, (0.0, 0.25, 0.0))]})
+        # 同名同偏移的两个关高光表情应去重
+        zero = [0.0] * 28
+        m["morphs"].append({"name": "eye hi off", "name_en": "", "panel": 4, "kind": 8, "offsets": [(0, 0, zero)]})
+        m["morphs"].append({"name": "eye hi off", "name_en": "", "panel": 4, "kind": 8, "offsets": [(0, 0, zero)]})
+        pmx_path = os.path.join(self.tmp, "wink_dup", "wd.pmx")
+        pmxio.write_pmx(m, pmx_path)
+        out = os.path.join(self.tmp, "wink_dup.vrm")
+        logs = []
+        pmx2vrm.convert(pmx_path, out, log=lambda s, t=None: logs.append(s))
+        self.assertValid(out)
+        g = vrmio.read_glb(out)[0]
+        ex = g["extensions"]["VRMC_vrm"]["expressions"]["preset"]
+        self.assertEqual(bind_names(g, ex["blinkLeft"]["morphTargetBinds"]), [("ウィンク", 1.0)])
+        self.assertEqual(bind_names(g, ex["blinkRight"]["morphTargetBinds"]), [("ウィンク右", 1.0)])
+        self.assertEqual(bind_names(g, ex["surprised"]["morphTargetBinds"]), [("上", 0.7), ("びっくり_2", 1.0)])
+        hl_logs = [s for s in logs if "补充 hideHighlight" in s]
+        self.assertEqual(hl_logs, ["表情：补充 hideHighlight（eye hi off）"])
+
+    def test_pose_bone_morph_filtered_keeps_eye_and_accessory(self):
+        """纯躯干/四肢大骨调姿骨骼表情（T-Pose / ElbowBlend）跳过不烘焙，眼骨和饰品骨骼表情正常保留。"""
+        src = synth.build(os.path.join(self.tmp, "pose_bm"), "调姿过滤", eyes=True)
+        m = pmxio.read_pmx(src)
+        bidx = {b["name"]: i for i, b in enumerate(m["bones"])}
+        # 添加一个非人形饰品骨（挂在头下，给几个顶点权重）
+        acc_i = len(m["bones"])
+        head_i = bidx["頭"]
+        acc_bone = copy.deepcopy(m["bones"][head_i])
+        acc_bone["name"] = "墨鏡"
+        acc_bone["name_en"] = "glasses"
+        acc_bone["parent"] = head_i
+        m["bones"].append(acc_bone)
+        for v in m["vertices"][5 * 8:5 * 8 + 4]:
+            v["wbones"] = [acc_i]
+            v["wtype"] = 0
+            v["wweights"] = []
+        q = (0.0, 0.0, 0.2588, 0.9659)
+        m["morphs"].append({"name": "T-Pose", "name_en": "T-Pose", "panel": 4, "kind": 2,
+                            "offsets": [(bidx["左腕"], (0, 0, 0), q), (bidx["右腕"], (0, 0, 0), q)]})
+        m["morphs"].append({"name": "ElbowBlend", "name_en": "ElbowBlend", "panel": 4, "kind": 2,
+                            "offsets": [(bidx["左ひじ"], (0, 0, 0), q)]})
+        m["morphs"].append({"name": "戴墨鏡", "name_en": "wear_glasses", "panel": 4, "kind": 2,
+                            "offsets": [(acc_i, (0.0, -0.2, 0.0), (0, 0, 0, 1))]})
+        pmx_path = os.path.join(self.tmp, "pose_bm", "pose.pmx")
+        pmxio.write_pmx(m, pmx_path)
+        out = os.path.join(self.tmp, "pose_bm.vrm")
+        logs = []
+        pmx2vrm.convert(pmx_path, out, log=lambda s, t=None: logs.append(s))
+        self.assertValid(out)
+        g, b = vrmio.read_glb(out)
+        custom = g["extensions"]["VRMC_vrm"]["expressions"]["custom"]
+        self.assertNotIn("T-Pose", custom)
+        self.assertNotIn("ElbowBlend", custom)
+        self.assertIn("寄り目", custom)
+        self.assertIn("戴墨鏡", custom)
+        self.assertEqual(len(morph_deltas(g, b, "戴墨鏡")), 4)
+        self.assertTrue(any("跳过 2 个调姿骨骼表情" in s for s in logs), logs)
+
+    def test_prune_dead_alpha0_materials(self):
+        """初始 alpha=0 且无表情控制的死隐藏材质裁剪导出，不报贴图缺失也不生成空壳 hideHighlight；
+        有表情能将其显示的初始 alpha=0 材质正常保留。"""
+        src = synth.build(os.path.join(self.tmp, "dead_a0"), "隐藏裁剪", eyes=True)
+        m = pmxio.read_pmx(src)
+        # 材质 1（目）改成死 alpha=0 高光材质，并给一个不存在的贴图
+        dead_ti = len(m["textures"])
+        m["textures"].append("nonexistent_dead_tex.png")
+        m["materials"][1]["name"] = "高光2"
+        m["materials"][1]["diffuse"] = (*m["materials"][1]["diffuse"][:3], 0.0)
+        m["materials"][1]["tex"] = dead_ti
+        # 材质 2（漫符）也设 alpha=0，但加一个材质表情可把它显示出来 → 应保留
+        m["materials"][2]["diffuse"] = (*m["materials"][2]["diffuse"][:3], 0.0)
+        show_vals = [0.0, 0.0, 0.0, 1.0] + [0.0] * 24
+        m["morphs"].append({"name": "show_m2", "name_en": "show_m2", "panel": 4, "kind": 8,
+                            "offsets": [(2, 1, show_vals)]})
+        pmx_path = os.path.join(self.tmp, "dead_a0", "dead.pmx")
+        pmxio.write_pmx(m, pmx_path)
+        out = os.path.join(self.tmp, "dead_a0.vrm")
+        logs = []
+        pmx2vrm.convert(pmx_path, out, log=lambda s, t=None: logs.append(s))
+        self.assertValid(out)
+        g = vrmio.read_glb(out)[0]
+        mat_names = [mat["name"] for mat in g["materials"]]
+        self.assertNotIn("高光2", mat_names)
+        self.assertIn(m["materials"][2]["name"], mat_names)
+        self.assertNotIn("hideHighlight", g["extensions"]["VRMC_vrm"]["expressions"]["custom"])
+        self.assertFalse(any("nonexistent_dead_tex" in s for s in logs), logs)
+        self.assertTrue(any("跳过 1 个不可见的隐藏材质（高光2）" in s for s in logs), logs)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -41,6 +41,44 @@ def _scale_rot(m, rate):
     return _axis_angle(ax, ang * rate)
 
 
+# 躯干与四肢大骨（不含 head / neck / jaw / eye / 手指 / 脚趾）：
+# 仅驱动这些大骨的骨骼表情通常是绑定调姿（如 T-Pose / A-Pose / ElbowBlend / ShoulderBlend），
+# 烘焙成顶点 morph target 会把静态身体/衣服网格拆出大量无用 BlendShape，且与骨骼动画叠加变形。
+POSE_ROLES = frozenset({
+    "hips", "spine", "chest", "upperChest",
+    "leftShoulder", "rightShoulder",
+    "leftUpperArm", "rightUpperArm",
+    "leftLowerArm", "rightLowerArm",
+    "leftHand", "rightHand",
+    "leftUpperLeg", "rightUpperLeg",
+    "leftLowerLeg", "rightLowerLeg",
+    "leftFoot", "rightFoot",
+})
+
+
+def is_pose_bone_morph(mo, human_b, alias=None):
+    """骨骼表情（kind 2）是否仅驱动躯干/四肢大骨的绑定调试姿势（非面部/眼/耳尾/饰品表情）。"""
+    if mo.get("kind") != 2 or not human_b:
+        return False
+    if mo.get("panel") in (1, 2, 3):          # 眉 / 目 / 口面板上的骨骼表情不跳过
+        return False
+    offsets = mo.get("offsets") or ()
+    if not offsets:
+        return False
+    pose_bones = {b for role, b in human_b.items() if role in POSE_ROLES}
+    if not pose_bones:
+        return False
+    alias = alias or {}
+    seen = False
+    for b, _, _ in offsets:
+        if b < 0:
+            continue
+        seen = True
+        if alias.get(b, b) not in pose_bones:
+            return False
+    return seen
+
+
 class BoneBaker:
     """骨骼表情 → {顶点: (dx, dy, dz)}（PMX 坐标）。"""
 

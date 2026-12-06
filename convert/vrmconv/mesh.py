@@ -115,11 +115,12 @@ def mirror_mismatches(verts, raw_weights, vweights, human, min_count=20):
     return sorted(((n,) + k for k, n in groups.items() if n >= min_count), reverse=True)
 
 
-def build_primitives(model, xf, xf_dir, vpos, vnrm, vweights, reverse_winding, make_material):
+def build_primitives(model, xf, xf_dir, vpos, vnrm, vweights, reverse_winding, make_material, skip_mats=None):
     """按 PMX 材质切网格。make_material(PMX 材质号, 材质) → glTF 材质号（只给有面的材质调用）。
 
+    skip_mats：跳过导出的 PMX 材质序号集合（如初始 alpha=0 且无表情控制的死隐藏材质）。
     返回 (prims, mat_gidx)：prims 每项含 local（PMX 顶点 → 本 primitive 顶点）、顶点数据、
-    索引和 glTF 材质号；mat_gidx：PMX 材质号 → glTF 材质号（0 面的材质不在里面）。
+    索引和 glTF 材质号；mat_gidx：PMX 材质号 → glTF 材质号（0 面或跳过的材质不在里面）。
     """
     verts = model["vertices"]
     faces = model["faces"]
@@ -128,6 +129,9 @@ def build_primitives(model, xf, xf_dir, vpos, vnrm, vweights, reverse_winding, m
     cursor = 0
     for mi_, mat in enumerate(model["materials"]):
         cnt = mat["faces"]
+        if skip_mats and mi_ in skip_mats:
+            cursor += cnt
+            continue
         tri_count = cnt // 3
         positions, normals, uvs, joints, weights = [], [], [], [], []
         local = {}

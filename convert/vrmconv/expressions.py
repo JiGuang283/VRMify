@@ -6,7 +6,7 @@ import unicodedata
 from formats import vrmio
 
 from . import morphbake
-from .materials import _lin_rgb, _mmd_color, _morph_material
+from .materials import _lin_rgb, _mmd_color, _morph_material, m_alpha
 from .mathutil import _m3vec
 
 # MMD 标准表情名 → VRM 预设
@@ -130,28 +130,56 @@ _TABLE_KEY = {True: {_key(n): p for n, p in EXPR_1_0.items()}, False: {_key(n): 
 _CN_KEY = {_key(n): p for n, p in EXPR_CN.items()}
 
 
+def _delta_energy(d):
+    """顶点偏移字典的总 L1 位移幅值（用于同名表情择优与单眼眨眼判定）。"""
+    return sum(abs(x) + abs(y) + abs(z) for x, y, z in d.values()) if d else 0.0
+
+
 class Lookup:
     """模型里的表情名索引：按 _key 找；找不到时认变体后缀 A / B / 1 / 2 / 3（怒りA、にこりB、笑い2），
-    不认 L / R 这类单边的。"""
+    不认 L / R 这类单边的。多个候选命中同一个规范键时，优先选面板匹配、偏移非空且幅值更大的项。"""
 
-    def __init__(self, names):
+    def __init__(self, names, deltas=None, panel=None, key_of=None):
         self.names = list(names)
+        self._deltas = deltas or {}
+        self._panel = panel or {}
+        self._by_key_all = {}
         self.by_key = {}
         for n in self.names:
-            self.by_key.setdefault(_key(n), n)
+            k = key_of(n) if key_of is not None else _key(n)
+            self._by_key_all.setdefault(k, []).append(n)
+        for k, cands in self._by_key_all.items():
+            self.by_key[k] = self._pick(cands, None)
 
-    def get(self, cand):
+    def _pick(self, cands, want_panel):
+        if len(cands) == 1:
+            return cands[0]
+
+        def score(item):
+            idx, n = item
+            if want_panel is not None:
+                p = self._panel.get(n)
+                p_ok = 2 if p == want_panel else (1 if p in (0, 4, None) else 0)
+            else:
+                p_ok = 0
+            e = _delta_energy(self._deltas.get(n))
+            return (p_ok, 1 if e > 0 else 0, e, -idx)
+        return max(enumerate(cands), key=score)[1]
+
+    def get(self, cand, want_panel=None):
         k = _key(cand)
-        if k in self.by_key:
-            return self.by_key[k]
+        cands = self._by_key_all.get(k)
+        if cands:
+            return self._pick(cands, want_panel) if want_panel is not None else self.by_key[k]
         for suf in ("a", "b", "1", "2", "3"):
-            if k + suf in self.by_key:
-                return self.by_key[k + suf]
+            cands = self._by_key_all.get(k + suf)
+            if cands:
+                return self._pick(cands, want_panel) if want_panel is not None else self.by_key[k + suf]
         return None
 
-    def all(self, cands):
+    def all(self, cands, want_panel=None):
         """几个名字都有 → 实际名字的元组；缺一个就 None。"""
-        got = tuple(self.get(c) for c in cands)
+        got = tuple(self.get(c, want_panel=want_panel) for c in cands)
         return got if all(got) and len(set(got)) == len(got) else None
 
 
@@ -220,9 +248,9 @@ def combo_recipes(deltas, panel, lookup=None):
                     n = _en_part(lookup, p, pn)
                     names = (n,) if n else None
                 elif isinstance(c, tuple):
-                    names = lookup.all(c)
+                    names = lookup.all(c, want_panel=pn)
                 else:
-                    n = lookup.get(c)
+                    n = lookup.get(c, want_panel=pn)
                     names = (n,) if n and panel.get(n) in (pn, 0, 4, None) else None
                 if not names or any(n not in deltas for n in names):
                     continue
@@ -254,15 +282,24 @@ def _wink_sides(flat, vertices):
 
     MMD 惯例「ウィンク」闭左眼、「ウィンク右」闭右眼、「ウィンク２」是同一只眼的笑眼版，
     但不少模型不守（鸣潮的「ウィンク２」闭右眼，有的「ウィンク」闭右眼）；ARKit 的 eyeBlinkLeft
-    是角色自己的左眼还是镜像也看工具。所以看顶点：PMX 里角色的左边是 +X，动的顶点九成以上在一边才算。
+    是角色自己的左眼还是镜像也看工具。所以看顶点：PMX 里角色的左边是 +X，按 L1 位移幅值加权，
+    九成以上位移在一边才算（不受对侧脸颊 1e-5 浮点噪声顶点干扰）。
     """
     out = {}
     for n, d, _, _ in flat:
         rank = _wink_rank(n)
         if not d or rank is None:
             continue
-        left = sum(1 for v in d if vertices[v]["pos"][0] > 0) / len(d)
-        side = "L" if left >= 0.9 else "R" if left <= 0.1 else None
+        left = total = 0.0
+        for v, off in d.items():
+            mag = abs(off[0]) + abs(off[1]) + abs(off[2])
+            total += mag
+            if vertices[v]["pos"][0] > 0:
+                left += mag
+        if total <= 1e-12:
+            continue
+        ratio = left / total
+        side = "L" if ratio >= 0.9 else "R" if ratio <= 0.1 else None
         if side:
             out.setdefault((side, rank), n)
     return out
@@ -281,16 +318,37 @@ _HL_NOT = re.compile(r"髪|髮|发|hair", re.I)                         # 头发
 TONGUE = ["舌出し", "舌だし", "ぺろっ", "ぺろり", "べー", "吐舌", "吐舌头", "tongueOut", "tongue_out", "てへぺろ"]
 
 
-def _highlight_materials(model):
+def _dead_alpha0_raw(model):
+    """初始 alpha < 0.01 且模型中没有任何材质表情能把它显示出来的材质序号集合。"""
+    mats = model["materials"]
+    with_faces = [mi for mi, m in enumerate(mats) if m["faces"] >= 3]
+    cands = {mi for mi in with_faces if m_alpha(mats[mi]) < 0.01}
+    if not cands:
+        return set()
+    alive = set()
+    for mo in model.get("morphs") or ():
+        if mo.get("kind") != 8:
+            continue
+        ops = [(mi, op, vals, 1.0) for mi, op, vals in mo.get("offsets") or ()]
+        for mi in list(cands - alive):
+            r = _morph_material(mats[mi], ops, mi)
+            if r is not None and r[0][3] > 0.01:
+                alive.add(mi)
+    dead = cands - alive
+    return dead if len(dead) < len(with_faces) else set()
+
+
+def _highlight_materials(model, prune_dead_alpha0=True):
     """眼睛高光材质的序号：名字像高光（目光、ハイライト、eye hi …），或名字里有单独的 hi、
-    又像眼睛（eye hi1、MI_Eye+hi）；头发高光除外。"""
+    又像眼睛（eye hi1、MI_Eye+hi）；头发高光和死 alpha=0 隐藏材质除外。"""
     tex = model.get("textures") or []
+    dead = _dead_alpha0_raw(model) if prune_dead_alpha0 else set()
     out = []
     for mi, mat in enumerate(model["materials"]):
         name = mat.get("name") or ""
         t = mat.get("tex", -1)
         tname = tex[t].replace("\\", "/").rsplit("/", 1)[-1] if 0 <= t < len(tex) else ""
-        if _HL_NOT.search(name) or mat["faces"] < 3:
+        if _HL_NOT.search(name) or mat["faces"] < 3 or mi in dead:
             continue
         if _HL_MAT.search(name) or (_HL_HI.search(name) and _HL_EYE.search(name)) or \
                 (_HL_EYE.search(name) and _HL_MAT.search(tname)):
@@ -339,7 +397,7 @@ def _collapse_morph(model, mats):
     return offsets
 
 
-def add_extras(model, log):
+def add_extras(model, log, prune_dead_alpha0=True):
     """补充两个自定义表情，加在 model["morphs"] 末尾（之后和别的表情一样转换）：
 
     hideHighlight  关掉眼睛高光：模型有对应的表情（「ハイライト消し」「eye hi off」…）就用它（几个合成一组）；
@@ -356,12 +414,21 @@ def add_extras(model, log):
         added.append(name)
 
     if "hideHighlight" not in names:
-        offs = [i for i, mo in enumerate(morphs) if _HL_OFF.search(mo["name"] or "")]
+        offs, seen_hl = [], set()
+        for i, mo in enumerate(morphs):
+            if not _HL_OFF.search(mo["name"] or "") or not mo.get("offsets"):
+                continue
+            # 同名且效果完全一致的重复关高光表情去重；不同名或不同偏移的仍一并保留
+            sig = (_key(mo["name"]), mo["kind"], repr(mo["offsets"]))
+            if sig in seen_hl:
+                continue
+            seen_hl.add(sig)
+            offs.append(i)
         if offs:
             group("hideHighlight", offs)
             log("表情：补充 hideHighlight（%s）" % " + ".join(morphs[i]["name"] for i in offs))
         else:
-            mats = _highlight_materials(model)
+            mats = _highlight_materials(model, prune_dead_alpha0=prune_dead_alpha0)
             offsets = _collapse_morph(model, mats) if mats else []
             if offsets:
                 morphs.append({"name": "hideHighlight", "name_en": "hideHighlight", "panel": 4, "kind": 1,
@@ -441,18 +508,23 @@ def _preset_en(name, is1):
     return p
 
 
-def _flatten_morphs(morphs, model=None, extra_bone=None, weights=None):
+def _flatten_morphs(morphs, model=None, extra_bone=None, weights=None,
+                    human_b=None, alias=None, out_panels=None, log=None):
     """把顶点 / 骨骼 / UV / 材质表情（含グループ展开）整理成
     [(名字, {顶点: (dx,dy,dz)}, [(材质, 运算, 28 个值, 比率)], {顶点: (du,dv)})]。
 
     材质表情（kind 8）在 MMD 里常用来显示/隐藏部件（脸红、换道具），
     VRM 对应 expression 的 materialColorBinds。材质号 -1 表示所有材质。
     骨骼表情（kind 2）给了 model 时烘焙成顶点偏移（morphbake.BoneBaker）；
+    仅驱动躯干/四肢大骨的绑定调姿骨骼表情（如 T-Pose / A-Pose / ElbowBlend）跳过不烘焙。
     UV 表情（kind 3）留给 build_expressions 换成贴图偏移。
     extra_bone：[(名字, 骨骼表情 offsets)]，追加的合成表情（视线），同样烘焙。
     weights：已经算好的不带付与别名的顶点权重（mesh.vertex_weights(..., {})），给了就不再算。
+    out_panels：可选 list，按与返回值一一对应的顺序写入源 PMX 面板号（供重名表情精确匹配面板）。
     """
     baker = morphbake.BoneBaker(model, weights) if model is not None else None
+    pose_skip = {i for i, mo in enumerate(morphs)
+                 if morphbake.is_pose_bone_morph(mo, human_b, alias)} if human_b else set()
     cache = {}
 
     def resolve(i, seen):
@@ -470,7 +542,10 @@ def _flatten_morphs(morphs, model=None, extra_bone=None, weights=None):
                     d[vi] = (off[0], off[1], off[2])
             res = d, [], {}
         elif k == 2:
-            res = (baker.deltas(mo["offsets"]) if baker else {}), [], {}
+            if i in pose_skip:
+                res = {}, [], {}
+            else:
+                res = (baker.deltas(mo["offsets"]) if baker else {}), [], {}
         elif k == 3:
             res = {}, [], {vi: (off[0], off[1]) for vi, off in mo["offsets"]
                            if abs(off[0]) + abs(off[1]) > 1e-9}
@@ -503,10 +578,18 @@ def _flatten_morphs(morphs, model=None, extra_bone=None, weights=None):
         d, m, u = resolve(i, frozenset())
         if d or m or u:
             out.append((mo["name"], d, m, u))
+            if out_panels is not None:
+                out_panels.append(mo.get("panel", 4))
     for name, offsets in extra_bone or ():
         d = baker.deltas(offsets) if baker else {}
         if d:
             out.append((name, d, [], {}))
+            if out_panels is not None:
+                out_panels.append(4)
+    if log and pose_skip:
+        names = [morphs[i]["name"] or ("morph%d" % i) for i in sorted(pose_skip)]
+        log("表情：跳过 %d 个调姿骨骼表情（%s），避免污染身体网格"
+            % (len(names), "、".join(names[:6]) + ("…" if len(names) > 6 else "")))
     return out
 
 
@@ -550,7 +633,8 @@ def report(expr_preset, blend_groups, is1, log, sources0=None):
         "warn" if {"blink", "aa"} & set(miss) else None)
 
 
-def build_expressions(flat, prims, mats, mat_gidx, gb, xf, vmat, is1, sparse_morphs, log, combo=True, hidden=()):
+def build_expressions(flat, prims, mats, mat_gidx, gb, xf, vmat, is1, sparse_morphs, log,
+                      combo=True, hidden=(), flat_panels=None):
     """表情 → 各 primitive 的 morph target + VRM 表情。
 
     flat：_flatten_morphs 的结果；prims：mesh.build_primitives 的结果（往 pr["tmap"] 里写 morph target）；
@@ -558,6 +642,7 @@ def build_expressions(flat, prims, mats, mat_gidx, gb, xf, vmat, is1, sparse_mor
     mats：materials.MaterialBuilder；vmat：T-pose 后每个顶点的混合旋转（表情偏移要跟着转）。
     combo：情绪预设组合眉 / 眼 / 嘴（COMBO）；原来单个对应的表情回到自定义表情。
     hidden：只做 morph target、不做表情的名字（视线表情的深度场，见 morphbake.split_gaze）。
+    flat_panels：与 flat 一一对应的源 PMX 面板号列表（缺省时按表情名查 model["morphs"]）。
     返回 dict：target_names、preset / custom（1.0）、blend_groups（0.x）。
     绑定里的 index 先是全局的 morph target 序号、node / mesh 先写 0，分好网格后由
     mesh.remap_binds 改成各网格里的序号和网格节点。
@@ -577,14 +662,31 @@ def build_expressions(flat, prims, mats, mat_gidx, gb, xf, vmat, is1, sparse_mor
     used_0x = set()
     mat_verts = None
     n_uv_expr = n_uv_bad = 0
-    slot_of = {}                     # PMX 表情名 → morph target 序号（组合预设用）
-    delta_of = {}                    # PMX 表情名 → 顶点偏移（组合时查重叠）
-    for mname, deltas, _, _ in flat:
-        if deltas:
-            delta_of.setdefault(mname, deltas)
-    panel = {mo["name"]: mo.get("panel") for mo in mats.model["morphs"]}
-    lookup = Lookup(delta_of)
-    recipes = combo_recipes(delta_of, panel, lookup) if combo else {}
+    # 预先给每条带顶点偏移的表情分配与 target_names 一致的唯一键，同名表情各自保留独立偏移与面板号，
+    # 供组合预设择优（面板匹配 > 非空 > 位移幅值更大）；单表情预设同样优先同名里偏移幅值最大的条目
+    fallback_panel = {mo["name"]: mo.get("panel") for mo in mats.model["morphs"]}
+    slot_of = {}                     # 唯一键 → morph target 序号（组合预设用）
+    delta_of = {}                    # 唯一键 → 顶点偏移（组合时查重叠）
+    panel_of = {}                    # 唯一键 → PMX 面板号
+    raw_of = {}                      # 唯一键 → 原始 PMX 表情名
+    entry_tkey = {}                  # flat 下标 → 唯一键
+    best_by_name = {}                # 原始表情名 → (能量, -下标, 下标)
+    seen_tkey = set()
+    for i, (mname, deltas, _, _) in enumerate(flat):
+        e = _delta_energy(deltas)
+        if mname not in best_by_name or (e, -i) > best_by_name[mname][:2]:
+            best_by_name[mname] = (e, -i, i)
+        if deltas or mname in hidden:
+            tk = uniq_name(mname, seen_tkey)
+            seen_tkey.add(tk)
+            entry_tkey[i] = tk
+            if deltas:
+                delta_of[tk] = deltas
+                panel_of[tk] = (flat_panels[i] if flat_panels is not None and i < len(flat_panels)
+                                else fallback_panel.get(mname))
+                raw_of[tk] = mname
+    lookup = Lookup(delta_of, deltas=delta_of, panel=panel_of, key_of=lambda n: _key(raw_of[n]))
+    recipes = combo_recipes(delta_of, panel_of, lookup) if combo else {}
 
     def add_target(name, deltas):
         """一个 morph target → 序号。只写进它动得到的 primitive（pr["tmap"][序号] = accessor），
@@ -624,11 +726,15 @@ def build_expressions(flat, prims, mats, mat_gidx, gb, xf, vmat, is1, sparse_mor
         target_set.add(target_names[-1])
         return slot
 
-    for mname, deltas, ops, uvs in flat:
+    for i, (mname, deltas, ops, uvs) in enumerate(flat):
         slot = None
         if deltas or mname in hidden:
             slot = add_target(mname, deltas)
+            tk = entry_tkey[i]
+            slot_of[tk] = slot
             slot_of.setdefault(mname, slot)
+            if best_by_name[mname][2] == i:
+                slot_of[mname] = slot
         if mname in hidden:
             continue
 
@@ -662,11 +768,13 @@ def build_expressions(flat, prims, mats, mat_gidx, gb, xf, vmat, is1, sparse_mor
         if colors:
             n_mat_expr += 1
 
-        preset = winks.get(mname) or _table_preset(mname, is1, keys)
-        if not preset and not _WINK.search(mname):
-            preset = _preset_en(mname, is1)
-            if preset in jp_presets:
-                preset = None
+        preset = None
+        if best_by_name[mname][2] == i:
+            preset = winks.get(mname) or _table_preset(mname, is1, keys)
+            if not preset and not _WINK.search(mname):
+                preset = _preset_en(mname, is1)
+                if preset in jp_presets:
+                    preset = None
         if is1:
             obj = {"morphTargetBinds": ([{"node": 0, "index": slot,
                                           "weight": 1.0}]

@@ -220,18 +220,23 @@ def convert(pmx_path, vrm_path, spec="1.0", scale_mode="auto",
     gaze_extra = _gaze(model, bs.human_b, is1, gaze, _log, look)
     if extra_expr and max_morphs != 0:
         expressions.add_extras(model, _log)
-    flat = expressions._flatten_morphs(model["morphs"], model, gaze_extra, weights=raw_weights)
+    flat_panels = []
+    flat = expressions._flatten_morphs(model["morphs"], model, gaze_extra, weights=raw_weights,
+                                       human_b=bs.human_b, alias=bs.alias, out_panels=flat_panels, log=_log)
     gaze_split = morphbake.split_gaze(flat, {n for n, _ in gaze_extra})
+    while len(flat_panels) < len(flat):
+        flat_panels.append(4)
     # max_morphs: None = 全部；0 = 不导出；n = 只取前 n 个
     if max_morphs is not None and max_morphs >= 0:
         flat = flat[:int(max_morphs)]
+        flat_panels = flat_panels[:len(flat)]
     mats = MaterialBuilder(model, base_dir, gb, is1, flat, outline=outline,
                            force_double_sided=force_double_sided,
                            tex_opt=textures.Optimizer(tex_max, tex_jpeg), known_alpha=tex_alpha,
                            tex_files=tex_files, opaque_tex=opaque_tex, scale=scale)
     mats.prefetch(threads)
     prims, mat_gidx = mesh.build_primitives(model, xf, xf_dir, vpos, vnrm, vweights,
-                                            reverse_winding, mats.make)
+                                            reverse_winding, mats.make, skip_mats=mats.dead_mats)
     mats.finalize()
     # skin.joints 只放留下的骨；JOINTS_0 从 PMX 骨序号换成在 joints 里的位置
     joint_bones = [i for i in range(len(bones)) if tree.bone_node(i) is not None]
@@ -245,7 +250,8 @@ def convert(pmx_path, vrm_path, spec="1.0", scale_mode="auto",
     # ---- 表情 → morph target + VRM expression
     expr = expressions.build_expressions(flat, prims, mats, mat_gidx, gb, xf, vmat,
                                          is1, sparse_morphs, _log, combo=combo_expr,
-                                         hidden={d for _, d, _ in gaze_split.values()})
+                                         hidden={d for _, d, _ in gaze_split.values()},
+                                         flat_panels=flat_panels)
     target_names = expr["target_names"]
     _gaze_binds(expr, gaze_split, look, is1)
 

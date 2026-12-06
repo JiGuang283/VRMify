@@ -396,6 +396,34 @@ def _morph_material(mat, ops, mi):
     return (dif, amb) if hit else None
 
 
+def dead_alpha0_materials(model, flat):
+    """初始 alpha < 0.01 且没有任何材质表情能把它显示出来的材质序号集合。
+
+    至少保留一个有面的非死材质，避免极端测试模型被全部裁空。
+    """
+    mats = model["materials"]
+    with_faces = [mi for mi, m in enumerate(mats) if m["faces"] >= 3]
+    cands = {mi for mi in with_faces if m_alpha(mats[mi]) < 0.01}
+    if not cands:
+        return set()
+    alive = set()
+    for f in flat:
+        ops = f[2]
+        if not ops:
+            continue
+        for mi in list(cands - alive):
+            r = _morph_material(mats[mi], ops, mi)
+            if r is not None and r[0][3] > 0.01:
+                alive.add(mi)
+    dead = cands - alive
+    return dead if len(dead) < len(with_faces) else set()
+
+
+def m_alpha(mat):
+    dif = mat.get("diffuse")
+    return dif[3] if dif and len(dif) >= 4 else 1.0
+
+
 class MaterialBuilder:
     """逐个 PMX 材质生成 glTF 材质，贴图写进 gb（vrmio.GLBBuilder）。
 
@@ -404,7 +432,8 @@ class MaterialBuilder:
     """
 
     def __init__(self, model, base_dir, gb, is1, flat, outline=False, force_double_sided=False,
-                 tex_opt=None, known_alpha=None, tex_files=None, opaque_tex=None, scale=None):
+                 tex_opt=None, known_alpha=None, tex_files=None, opaque_tex=None, scale=None,
+                 ignore_global_alpha_morph=True, prune_dead_alpha0=True):
         self.model = model
         self.scale = scale
         self.tex_opt = tex_opt           # textures.Optimizer：嵌入前缩小 / 转 JPEG（None = 原样）
@@ -421,8 +450,10 @@ class MaterialBuilder:
         self.is1 = is1
         self.outline = outline
         self.force_double_sided = force_double_sided
+        self.dead_mats = dead_alpha0_materials(model, flat) if prune_dead_alpha0 else set()
         # 「所有材质双面」时仍保持单面的：描边外壳、内侧面（one_sided_layers）
-        self.keep_one_sided = one_sided_layers(model) if force_double_sided else {}
+        self.keep_one_sided = ({k: v for k, v in one_sided_layers(model).items() if k not in self.dead_mats}
+                               if force_double_sided else {})
         self.blend_mats = {}             # PMX 材质序号 → glTF 材质序号（仅 BLEND 材质）
         self.double_walled = {}          # 自带内外双层表面的半透明材质（自动关双面，见 finalize）
         self.materials = []
@@ -443,11 +474,21 @@ class MaterialBuilder:
             k += mat["faces"]
         for f in flat:
             ops = f[2]
+            if not ops:
+                continue
+            ops_min = [o for o in ops if o[0] != -1] if ignore_global_alpha_morph else ops
             for mi_, mat in enumerate(model["materials"]):
                 r = _morph_material(mat, ops, mi_)
                 if r is not None:
-                    self.morph_min_alpha[mi_] = min(self.morph_min_alpha.get(mi_, 1.0), r[0][3])
                     self.morph_max_alpha[mi_] = max(self.morph_max_alpha.get(mi_, 0.0), r[0][3])
+                    if not ignore_global_alpha_morph:
+                        self.morph_min_alpha[mi_] = min(self.morph_min_alpha.get(mi_, 1.0), r[0][3])
+                if ignore_global_alpha_morph and ops_min:
+                    # 忽略作用全体材质（mat_idx == -1）的全局淡出表情（如 透過），
+                    # 防止全身不透明身体/脸/头发材质被误升级为 MASK
+                    r_min = _morph_material(mat, ops_min, mi_)
+                    if r_min is not None:
+                        self.morph_min_alpha[mi_] = min(self.morph_min_alpha.get(mi_, 1.0), r_min[0][3])
 
     def _find_info(self, idx):
         """PMX 贴图序号 → (磁盘上的文件路径, 'exact' | 'moved' | None)。优先用调用方直传的 tex_files。"""
@@ -479,16 +520,21 @@ class MaterialBuilder:
         slim = self.tex_opt.process(data, mime) if self.tex_opt is not None else (data, mime)
         return data, mime, alpha, slim, grid
 
+    def _has_tex_path(self, idx):
+        """贴图槽是否有非空路径（或调用方直传路径）；PMX 的空字符串占位槽视同无贴图。"""
+        if idx is None or idx < 0 or idx >= len(self.model["textures"]):
+            return False
+        return idx in self.tex_files or bool((self.model["textures"][idx] or "").strip())
+
     def prefetch(self, threads=1):
         """材质要用的贴图先一起读好（读文件、透明统计、瘦身）：Pillow 解码 / 编码在 C 里跑、不占 GIL，
         几张图可以同时处理。结果留给 resolve_tex，贴图写进 GLB 的顺序不变。"""
-        textures = self.model["textures"]
         want = []
-        for mat in self.model["materials"]:
-            if mat["faces"] < 3:                     # 没有三角面的材质不会生成（见 mesh.build_primitives）
+        for mi_, mat in enumerate(self.model["materials"]):
+            if mat["faces"] < 3 or mi_ in self.dead_mats:    # 无面或已裁剪的死隐藏材质不加载贴图
                 continue
             for idx in (mat["tex"], mat["sph"] if mat["sph_mode"] == 2 else -1):
-                if 0 <= idx < len(textures) and idx not in want:
+                if self._has_tex_path(idx) and idx not in want:
                     want.append(idx)
         if threads < 2 or len(want) < 2:
             return
@@ -498,7 +544,7 @@ class MaterialBuilder:
 
     def resolve_tex(self, idx):
         """PMX 贴图序号 → glTF texture 序号（-1 = 没有 / 读不了）。"""
-        if idx is None or idx < 0 or idx >= len(self.model["textures"]):
+        if not self._has_tex_path(idx):
             return -1
         if idx in self.img_cache:
             return self.img_cache[idx]
@@ -528,7 +574,7 @@ class MaterialBuilder:
         没有 toon、共享 toon07～10、贴图找不到或解不了时返回 None（走默认阴影）。"""
         if mat["toon_flag"]:
             key = ("shared", mat["toon"])
-        elif 0 <= mat["toon"] < len(self.model["textures"]):
+        elif self._has_tex_path(mat["toon"]):
             key = ("tex", mat["toon"])
         else:
             return None
@@ -638,7 +684,7 @@ class MaterialBuilder:
         si = -1
         if mat["sph_mode"] == 2:
             si = self.resolve_tex(mat["sph"])
-        elif mat["sph_mode"] == 1 and 0 <= mat["sph"] < len(self.model["textures"]):
+        elif mat["sph_mode"] == 1 and self._has_tex_path(mat["sph"]):
             self.sph_skipped += 1
         rq = 0
         if mode == "BLEND":         # 半透明按 PMX 材质顺序排绘制顺序
@@ -798,6 +844,10 @@ class MaterialBuilder:
         if self.double_walled:
             names = [self.model["materials"][i]["name"] for i in sorted(self.double_walled)]
             log("材质：%d 个半透明材质自带内外双层表面（%s），已关闭双面渲染，避免内层盖住外层"
+                % (len(names), "、".join(names[:6]) + ("…" if len(names) > 6 else "")))
+        if self.dead_mats:
+            names = [self.model["materials"][i]["name"] or ("mat%d" % i) for i in sorted(self.dead_mats)]
+            log("材质：跳过 %d 个不可见的隐藏材质（%s）（初始透明且无表情控制）"
                 % (len(names), "、".join(names[:6]) + ("…" if len(names) > 6 else "")))
 
         def names(rels):

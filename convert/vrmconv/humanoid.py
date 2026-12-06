@@ -327,13 +327,26 @@ def _map_humanoid(bones, is1, alias):
     """PMX 骨 → VRM humanoid 骨位，返回 {骨位: PMX 骨索引}。"""
     human = {}
     fingers = {}                     # (side, finger) → {节号: 骨索引}
+    alias_human = {}                 # 并入付与親的 MMD 核心骨 → 付与親（防 右目 → 右目lim 丢槽位）
+    alias_fingers = {}               # 并入付与親的 MMD 手指骨 → 付与親
+    alias_dst_slots = {}             # 付与親 → 映射到它的不同槽位集合（防多槽位误并到同一根骨）
     alt = {}                         # PMX 英文名（name_en）对上的：骨位 → 骨索引，日文名都分完再补位
     en = {}                          # 英文骨名兜底：骨位 → 骨索引
     # HumanIK 的 LeftLeg 是小腿（大腿叫 LeftUpLeg）；只有 Leg、没有 UpLeg / Thigh 时 Leg 才是大腿
     has_upleg = any(re.search(r"upleg|upperleg|thigh", (b["name"] or "").lower()) for b in bones)
     thumb_mc = any(re.search(r"thumb.?metacarpal", b["name"] or "", re.I) for b in bones)
     for i, b in enumerate(bones):
-        if i in alias:               # 已并入付与親的骨不参与映射
+        if i in alias:               # 已并入付与親的骨不直接映射，但核心 MMD 槽位记下来传递给付与親
+            dst = alias[i]
+            fk = _finger_key(b["name"])
+            if fk:
+                alias_fingers.setdefault(fk[:2], {}).setdefault(fk[2], dst)
+                alias_dst_slots.setdefault(dst, set()).add(("finger", fk))
+            else:
+                v = MMD_TO_VRM.get(b["name"])
+                if v:
+                    alias_human.setdefault(v, dst)
+                    alias_dst_slots.setdefault(dst, set()).add(("slot", v))
             continue
         fk = _finger_key(b["name"])
         if fk:
@@ -384,6 +397,18 @@ def _map_humanoid(bones, is1, alias):
             else:
                 en["chest"] = seq[1]
                 en.pop("upperChest", None)
+    # 核心 MMD 骨被 100% 付与合并到代理骨（如白泽系 右目 → 右目lim）时，把槽位传递给付与親：
+    # 优先级低于非 alias 直接命中、高于英文名兜底；且目标骨未被占用、仅对应单一槽位才传递
+    taken = set(human.values()) | {b_ for d in fingers.values() for b_ in d.values()}
+    for v, dst in alias_human.items():
+        if v not in human and dst not in taken and len(alias_dst_slots.get(dst, ())) == 1:
+            human[v] = dst
+            taken.add(dst)
+    for k, d in alias_fingers.items():
+        for seg, dst in d.items():
+            if seg not in fingers.get(k, {}) and dst not in taken and len(alias_dst_slots.get(dst, ())) == 1:
+                fingers.setdefault(k, {})[seg] = dst
+                taken.add(dst)
     # 英文名只在 MMD 名没对上时补位（同一个模型两套都有时以 MMD 名为准）
     for k, i in alt.items():
         human.setdefault(k, i)
