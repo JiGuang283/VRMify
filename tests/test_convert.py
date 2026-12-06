@@ -405,6 +405,106 @@ class OneSidedLayerTest(unittest.TestCase):
         model["materials"][1]["flag"] = 1                                   # 本来就是双面的不用管
         self.assertEqual(materials.one_sided_layers(model), {})
 
+    @staticmethod
+    def sheet(z, flip, nx=6, ny=6, x0=0.0, y0=10.0, w=2.0, h=2.0):
+        """一块位于 z 平面的平面网格：flip=False 法线朝 +z，flip=True 绕序与法线朝 -z。"""
+        verts, faces = [], []
+        nrm = (0.0, 0.0, -1.0 if flip else 1.0)
+        for iy in range(ny + 1):
+            for ix in range(nx + 1):
+                verts.append({"pos": (x0 + w * ix / nx, y0 + h * iy / ny, z),
+                              "normal": nrm, "uv": (ix / nx, iy / ny), "wbones": [0], "wweights": []})
+        for iy in range(ny):
+            for ix in range(nx):
+                a = iy * (nx + 1) + ix
+                b = a + 1
+                c = a + (nx + 1)
+                e = c + 1
+                # 右手叉积 (b-a)×(c-a) = (+x)×(+y) = +z，与 flip=False 法线一致
+                for tri in ((a, b, c), (b, e, c)):
+                    faces.extend(tri[::-1] if flip else tri)
+        return verts, faces
+
+    def test_double_walled_blend(self):
+        """有厚度的双层半透明布料（加厚 / 零厚度翻面 / 拆成双材质）自动关闭双面；
+        单层薄纱、面对面单层褶皱、紧贴不透明皮肤的丝袜不受影响。"""
+        from convert import logtext
+        from convert.vrmconv import materials
+
+        def mat_def(name, alpha, flag=1):
+            return {"name": name, "name_en": name, "diffuse": (1.0, 1.0, 1.0, alpha),
+                    "specular": (0.0, 0.0, 0.0), "shininess": 5.0, "ambient": (0.5, 0.5, 0.5),
+                    "flag": flag, "edge_color": (0.0, 0.0, 0.0, 1.0), "edge_size": 0.0,
+                    "tex": -1, "sph": -1, "sph_mode": 0, "toon_flag": 1, "toon": 10, "memo": "", "faces": 0}
+
+        model = {"vertices": [], "faces": [], "textures": [], "materials": [],
+                 "bones": [{"name": "頭", "pos": (0, 10, 0), "tail_kind": 0, "tail": (0, 0.1, 0)}]}
+
+        def add_mat(name, alpha, parts, flag=1):
+            f0 = len(model["faces"])
+            for v, f in parts:
+                base = len(model["vertices"])
+                model["vertices"] += v
+                model["faces"] += [base + x for x in f]
+            m = mat_def(name, alpha, flag)
+            m["faces"] = len(model["faces"]) - f0
+            model["materials"].append(m)
+
+        # 撑起身高 h = 20（y: 0..20），r = 0.008 * 20 = 0.16
+        add_mat("身体_锚点", 1.0, [self.sheet(0.0, False, nx=2, ny=2, x0=-10.0, y0=0.0, w=1.0, h=20.0)], flag=0)
+        # 1. 有厚度双层水手服（外层 z=+0.05 朝+z，内层 z=0.00 朝-z，背靠背相距 0.05 < 0.16）
+        add_mat("水手服2", 0.6, [self.sheet(0.05, False, x0=0.0), self.sheet(0.0, True, x0=0.0)], flag=1)
+        # 2. 零厚度复制翻面双层壳（外层内层都在 z=0，法线相反、顶点独立）
+        add_mat("零厚双层", 0.6, [self.sheet(0.0, False, x0=4.0), self.sheet(0.0, True, x0=4.0)], flag=1)
+        # 3. 单层薄纱（只有一层）
+        add_mat("单层薄纱", 0.5, [self.sheet(0.0, False, x0=8.0)], flag=1)
+        # 4. 面对面单层褶皱（z=0 朝+z 面对 z=0.05 朝-z：两面正面相对而非背靠背）
+        add_mat("面对面褶皱", 0.5, [self.sheet(0.0, False, x0=12.0), self.sheet(0.05, True, x0=12.0)], flag=1)
+        # 5. 紧贴不透明皮肤的单层丝袜（外层丝袜与不透明皮肤同向 +z，且皮肤不在 BLEND 池内）
+        add_mat("皮肤", 1.0, [self.sheet(0.0, False, x0=16.0)], flag=0)
+        add_mat("丝袜", 0.6, [self.sheet(0.02, False, x0=16.0)], flag=1)
+        # 6 & 7. 拆成两个 BLEND 材质的内外双层
+        add_mat("分体_外", 0.6, [self.sheet(0.04, False, x0=20.0)], flag=1)
+        add_mat("分体_内", 0.6, [self.sheet(0.0, True, x0=20.0)], flag=0)
+
+        for is1 in (True, False):
+            mb = materials.MaterialBuilder(model, ".", vrmio.GLBBuilder(), is1, [], force_double_sided=False)
+            for i, m in enumerate(model["materials"]):
+                mb.make(i, m)
+            mb.finalize()
+            by = {m["name"]: (idx, m) for idx, m in enumerate(mb.materials)}
+            self.assertFalse(by["水手服2"][1]["doubleSided"])
+            self.assertFalse(by["零厚双层"][1]["doubleSided"])
+            self.assertFalse(by["分体_外"][1]["doubleSided"])
+            self.assertTrue(by["单层薄纱"][1]["doubleSided"])
+            self.assertTrue(by["面对面褶皱"][1]["doubleSided"])
+            self.assertTrue(by["丝袜"][1]["doubleSided"])
+            if not is1:
+                self.assertEqual(mb.props_0x[by["水手服2"][0]]["floatProperties"]["_CullMode"], 2.0)
+                self.assertEqual(mb.props_0x[by["单层薄纱"][0]]["floatProperties"]["_CullMode"], 0.0)
+            logs = []
+            mb.log_summary(lambda msg, tag=None: logs.append(msg))
+            hit = [x for x in logs if "自带内外双层表面" in x]
+            self.assertEqual(len(hit), 1, logs)
+            self.assertIn("水手服2", hit[0])
+            self.assertIsNotNone(logtext.to_en(hit[0]))
+
+        # 开启「所有材质双面」时，原本单面的双层半透明布料同样不会误开双面，而单层薄纱会正常变双面
+        for m in model["materials"]:
+            m["flag"] = 0
+        mb_f = materials.MaterialBuilder(model, ".", vrmio.GLBBuilder(), True, [], force_double_sided=True)
+        for i, m in enumerate(model["materials"]):
+            mb_f.make(i, m)
+        mb_f.finalize()
+        by_f = {m["name"]: m for m in mb_f.materials}
+        self.assertFalse(by_f["水手服2"]["doubleSided"])
+        self.assertFalse(by_f["零厚双层"]["doubleSided"])
+        self.assertFalse(by_f["分体_外"]["doubleSided"])
+        self.assertFalse(by_f["分体_内"]["doubleSided"])
+        self.assertTrue(by_f["单层薄纱"]["doubleSided"])
+        self.assertTrue(by_f["面对面褶皱"]["doubleSided"])
+        self.assertTrue(by_f["丝袜"]["doubleSided"])
+
 
 class PartialAppendTest(unittest.TestCase):
     """按比例跟随关节的付与骨（ひざ補助 0.5）：权重按付与率分给关节骨；自检能发现没处理到的。"""

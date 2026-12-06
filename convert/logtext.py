@@ -149,6 +149,9 @@ TEMPLATES = {
     "材质：%d 个材质是描边外壳或内侧面（%s），「所有材质双面」时仍保持单面，否则会盖住模型或重叠闪烁":
         "Materials: {0} are outline shells or inner sides ({1}) and stay single-sided with \"All materials double-sided\"; "
         "otherwise they would cover the model or flicker against the outer layer",
+    "材质：%d 个半透明材质自带内外双层表面（%s），已关闭双面渲染，避免内层盖住外层":
+        "Materials: {0} transparent materials already have inner and outer surfaces ({1}) and were set to single-sided "
+        "so the inner surface doesn't render over the outer one",
     "贴图：%d 张不在模型记录的位置，已按文件名在模型文件夹里找到（%s）":
         "Textures: {0} weren't where the model says; found them by name in the model folder ({1})",
     "贴图：%d 张找不到（%s），用到它们的材质只有底色。贴图要和模型放在一起：请加入整个文件夹或压缩包":

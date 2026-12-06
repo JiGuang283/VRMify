@@ -232,6 +232,7 @@ def convert(pmx_path, vrm_path, spec="1.0", scale_mode="auto",
     mats.prefetch(threads)
     prims, mat_gidx = mesh.build_primitives(model, xf, xf_dir, vpos, vnrm, vweights,
                                             reverse_winding, mats.make)
+    mats.finalize()
     # skin.joints 只放留下的骨；JOINTS_0 从 PMX 骨序号换成在 joints 里的位置
     joint_bones = [i for i in range(len(bones)) if tree.bone_node(i) is not None]
     mesh.remap_joints(prims, {b: k for k, b in enumerate(joint_bones)})

@@ -231,6 +231,147 @@ def one_sided_layers(model, samples=300, inward_min=0.7, opposite_min=0.5):
     return out
 
 
+def _winding_sign(V, F, samples=200):
+    """PMX 三角面叉积与顶点法线的一致符号（+1 = 标准 PMX 左手系朝外；-1 = 全局反向绕序）。"""
+    nf = len(F) // 3
+    if nf < 1:
+        return 1.0
+    step = max(1, nf // samples)
+    ag = dis = 0
+    for ti in range(0, nf, step):
+        t = ti * 3
+        va, vb, vc = V[F[t]], V[F[t + 1]], V[F[t + 2]]
+        a, b_, c = va["pos"], vb["pos"], vc["pos"]
+        u = (b_[0] - a[0], b_[1] - a[1], b_[2] - a[2])
+        w = (c[0] - a[0], c[1] - a[1], c[2] - a[2])
+        fn = (u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0])
+        if fn[0] ** 2 + fn[1] ** 2 + fn[2] ** 2 < 1e-12:
+            continue
+        na, nb_, nc = va.get("normal"), vb.get("normal"), vc.get("normal")
+        if not (na and nb_ and nc):
+            continue
+        vn = (na[0] + nb_[0] + nc[0], na[1] + nb_[1] + nc[1], na[2] + nb_[2] + nc[2])
+        if fn[0] * vn[0] + fn[1] * vn[1] + fn[2] * vn[2] >= 0:
+            ag += 1
+        else:
+            dis += 1
+    return -1.0 if dis > ag else 1.0
+
+
+def double_walled_blend(model, targets, pool=None, samples=300, ratio_min=0.5):
+    """自带内外双层表面的半透明（BLEND）材质 → {材质序号: 背面反向配对比例}。
+
+    有厚度的半透明布料（如内外双层水手服、或复制翻面的双层壳）本身已同时包含外表面与内表面：
+    在 VRM（BLEND、ZWrite=Off）下再开启 doubleSided（Cull Off），紧贴在外层背后的内层背面也会被画出来，
+    按三角形顺序反盖到外层之上并产生灰白叠加斑块。关闭双面后正反两面仍各自完整，排序穿帮消失。
+    单层薄纱 / 蕾丝 / 透明丝带以及紧贴不透明皮肤的丝袜背面没有配对的反向 BLEND 层，不受影响。
+    """
+    V, F, mats = model["vertices"], model["faces"], model["materials"]
+    targets = [mi for mi in targets if 0 <= mi < len(mats) and mats[mi]["faces"] >= 3]
+    if not V or not targets:
+        return {}
+    pool_set = set(targets) if pool is None else (set(pool) | set(targets))
+    ys = [v["pos"][1] for v in V]
+    h = (max(ys) - min(ys)) or 1.0
+    r = 0.008 * h                    # 布料双层厚度上限（160 cm 人物约 1.28 cm），远小于袖管 / 裙身直径
+    eps = 0.0005 * h                 # 允许 0 厚度翻面双层壳的微小浮点偏差
+    r2 = r * r
+    cell = r
+    w_sign = _winding_sign(V, F)
+
+    face_start = []
+    k = 0
+    for m in mats:
+        face_start.append(k)
+        k += m["faces"]
+
+    # 同时索引候选用池（所有 BLEND 材质）的三角面心与顶点：
+    # 拓扑一致的双层壳靠面心（大三角面也不会漏检），错位重拓扑的双层壳靠顶点兜底。
+    grid = {}
+    seen_v = set()
+    for mi in pool_set:
+        if not (0 <= mi < len(mats)):
+            continue
+        start = face_start[mi]
+        end = min(start + mats[mi]["faces"], len(F))
+        for t in range(start, end - 2, 3):
+            ia, ib, ic = F[t], F[t + 1], F[t + 2]
+            a, b_, c = V[ia]["pos"], V[ib]["pos"], V[ic]["pos"]
+            u = (b_[0] - a[0], b_[1] - a[1], b_[2] - a[2])
+            w = (c[0] - a[0], c[1] - a[1], c[2] - a[2])
+            fn = (u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0])
+            ln = math.sqrt(fn[0] ** 2 + fn[1] ** 2 + fn[2] ** 2)
+            if ln >= 1e-12:
+                s = w_sign / ln
+                nrm = (fn[0] * s, fn[1] * s, fn[2] * s)
+                p = ((a[0] + b_[0] + c[0]) / 3, (a[1] + b_[1] + c[1]) / 3, (a[2] + b_[2] + c[2]) / 3)
+                grid.setdefault((int(p[0] // cell), int(p[1] // cell), int(p[2] // cell)), []).append(
+                    (p, nrm, (ia, ib, ic)))
+            for vi in (ia, ib, ic):
+                if vi in seen_v:
+                    continue
+                seen_v.add(vi)
+                vn = V[vi].get("normal")
+                if not vn:
+                    continue
+                lv = math.sqrt(vn[0] ** 2 + vn[1] ** 2 + vn[2] ** 2)
+                if lv < 1e-12:
+                    continue
+                vp = V[vi]["pos"]
+                grid.setdefault((int(vp[0] // cell), int(vp[1] // cell), int(vp[2] // cell)), []).append(
+                    (vp, (vn[0] / lv, vn[1] / lv, vn[2] / lv), (vi,)))
+
+    out = {}
+    for mi in targets:
+        n = mats[mi]["faces"] // 3
+        start = face_start[mi]
+        step = max(1, n // samples)
+        tot = paired = 0
+        for t in range(start, min(start + n * 3, len(F)) - 2, 3 * step):
+            ia, ib, ic = F[t], F[t + 1], F[t + 2]
+            a, b_, c = V[ia]["pos"], V[ib]["pos"], V[ic]["pos"]
+            u = (b_[0] - a[0], b_[1] - a[1], b_[2] - a[2])
+            w = (c[0] - a[0], c[1] - a[1], c[2] - a[2])
+            fn = (u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0])
+            ln = math.sqrt(fn[0] ** 2 + fn[1] ** 2 + fn[2] ** 2)
+            if ln < 1e-12:
+                continue
+            s = w_sign / ln
+            nrm = (fn[0] * s, fn[1] * s, fn[2] * s)
+            p = ((a[0] + b_[0] + c[0]) / 3, (a[1] + b_[1] + c[1]) / 3, (a[2] + b_[2] + c[2]) / 3)
+            tot += 1
+            tri_v = (ia, ib, ic)
+            cx, cy, cz = int(p[0] // cell), int(p[1] // cell), int(p[2] // cell)
+            hit = False
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for dz in (-1, 0, 1):
+                        for q, nq, qv in grid.get((cx + dx, cy + dy, cz + dz), ()):
+                            if nrm[0] * nq[0] + nrm[1] * nq[1] + nrm[2] * nq[2] >= -0.7:
+                                continue
+                            if any(v in tri_v for v in qv):
+                                continue
+                            dpx, dpy, dpz = p[0] - q[0], p[1] - q[1], p[2] - q[2]
+                            if dpx * dpx + dpy * dpy + dpz * dpz > r2:
+                                continue
+                            # q 必须位于当前面的背面方向（-nrm 方向 → (p - q)·nrm >= 0），排除面对面的单层褶皱
+                            depth = dpx * nrm[0] + dpy * nrm[1] + dpz * nrm[2]
+                            if -eps <= depth <= r:
+                                hit = True
+                                break
+                        if hit:
+                            break
+                    if hit:
+                        break
+                if hit:
+                    break
+            if hit:
+                paired += 1
+        if tot >= 20 and paired >= ratio_min * tot:
+            out[mi] = paired / tot
+    return out
+
+
 def _morph_material(mat, ops, mi):
     """把材质表情作用到材质 mi 上，返回权重为 1 时的 (漫反射 RGBA, 环境色 RGB)。
 
@@ -280,6 +421,8 @@ class MaterialBuilder:
         self.force_double_sided = force_double_sided
         # 「所有材质双面」时仍保持单面的：描边外壳、内侧面（one_sided_layers）
         self.keep_one_sided = one_sided_layers(model) if force_double_sided else {}
+        self.blend_mats = {}             # PMX 材质序号 → glTF 材质序号（仅 BLEND 材质）
+        self.double_walled = {}          # 自带内外双层表面的半透明材质（自动关双面，见 finalize）
         self.materials = []
         self.props_0x = []
         self.img_cache = {}
@@ -608,7 +751,22 @@ class MaterialBuilder:
                                           else "Opaque")},
             })
         self.materials.append(gmat)
-        return len(self.materials) - 1
+        gi = len(self.materials) - 1
+        if mode == "BLEND":
+            self.blend_mats[mi_] = gi
+        return gi
+
+    def finalize(self):
+        """所有材质建完后收尾：检测自带内外双层表面的双面 BLEND 材质并关闭双面，避免内层盖住外层。"""
+        targets = [mi for mi, gi in self.blend_mats.items() if self.materials[gi]["doubleSided"]]
+        if not targets:
+            return
+        self.double_walled = double_walled_blend(self.model, targets, pool=set(self.blend_mats))
+        for mi in self.double_walled:
+            gi = self.blend_mats[mi]
+            self.materials[gi]["doubleSided"] = False
+            if not self.is1 and gi < len(self.props_0x):
+                self.props_0x[gi]["floatProperties"]["_CullMode"] = 2.0
 
     def log_summary(self, log):
         modes = [m["alphaMode"] for m in self.materials]
@@ -634,6 +792,10 @@ class MaterialBuilder:
         if self.keep_one_sided:
             names = [self.model["materials"][i]["name"] for i in sorted(self.keep_one_sided)]
             log("材质：%d 个材质是描边外壳或内侧面（%s），「所有材质双面」时仍保持单面，否则会盖住模型或重叠闪烁"
+                % (len(names), "、".join(names[:6]) + ("…" if len(names) > 6 else "")))
+        if self.double_walled:
+            names = [self.model["materials"][i]["name"] for i in sorted(self.double_walled)]
+            log("材质：%d 个半透明材质自带内外双层表面（%s），已关闭双面渲染，避免内层盖住外层"
                 % (len(names), "、".join(names[:6]) + ("…" if len(names) > 6 else "")))
 
         def names(rels):
