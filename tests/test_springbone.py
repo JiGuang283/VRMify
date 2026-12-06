@@ -365,17 +365,24 @@ class SevenClassAndGuardsTest(unittest.TestCase):
         self.assertNotIn(19, by)
 
     def test_guard1_verlet_cap_guard2_hit_ratio_and_short_skirt_softening(self):
-        # 1) 5x 滑块倍率下，Guard 1 仍将有效 omega 封死在 verlet_div_factor * (4 - 2*drag)
+        # 1) 5x 滑块倍率下，Guard 1 按球面归一化方程 max_osc_hz=8.0 封顶，且随 drag 单调放宽，None 可关闭
+        self.assertGreater(sb._max_omega_for_hz(0.96, 8.0), sb._max_omega_for_hz(0.80, 8.0))
+        self.assertGreater(sb._max_omega_for_hz(0.80, 8.0), sb._max_omega_for_hz(0.64, 8.0))
         pol = sb.DEFAULT_POLICIES["hair"]
-        guards = sb.SpringGuards(verlet_div_factor=0.70, hit_len_ratio=0.72)
+        guards = sb.SpringGuards(max_osc_hz=8.0, hit_len_ratio=0.72)
         rbs = [_rb(1, (0, 0, 0), mode=1, size=(0.05, 0, 0))]
         jt = sb._segment_joint([1], 0.04, pol, stiffness_mul=5.0, dyn={1: 0}, rbs=rbs, scale=1.0, guards=guards)
-        max_stiff = guards.verlet_div_factor * (4.0 - 2.0 * pol.drag) * 0.04 * 60.0
-        self.assertLessEqual(jt["stiffness"], max_stiff + 1e-3)
+        max_stiff = sb._max_omega_for_hz(pol.drag, 8.0) * 0.04 * 60.0
+        self.assertAlmostEqual(jt["stiffness"], round(max_stiff, 4), places=3)
+        # Guard 1 传 None 关闭时，stiffness 不再被 max_osc_hz 截断
+        jt_off = sb._segment_joint([1], 0.04, pol, stiffness_mul=5.0, dyn={1: 0}, rbs=rbs, scale=1.0,
+                                   guards=sb.SpringGuards(max_osc_hz=None, hit_len_ratio=None))
+        self.assertGreater(jt_off["stiffness"], jt["stiffness"])
+        self.assertAlmostEqual(jt_off["hitRadius"], 0.05, places=5)
         # Guard 2：4 cm 节的碰撞半径被限制在 0.04 * 0.72 = 0.0288（不大于节长）
         self.assertAlmostEqual(jt["hitRadius"], round(0.04 * 0.72, 5), places=5)
 
-        # 2) 短裙饰（总长 7.7 cm < short_skirt_len=0.10）自动降刚度提阻尼缩球
+        # 2) 短裙饰（总长 7.7 cm < short_skirt_len=0.10）自动按配置降刚度提阻尼缩球；short_skirt_len=None 可关闭
         bones = [
             _bone("hips", -1, (0.0, 1.0, 0.0)),
             _bone("Dress_05_1", 0, (0.1, 0.95, 0.0)),
@@ -395,6 +402,77 @@ class SevenClassAndGuardsTest(unittest.TestCase):
         self.assertEqual(len(js) - 1, 2)
         self.assertGreaterEqual(js[0]["dragForce"], 0.75)
         self.assertLessEqual(js[1]["hitRadius"], round(0.026 * 0.50, 5) + 1e-5)
+
+        npos_off = [b["pos"] for b in bones]
+        ext_off = sb.build_springs(
+            model, [-1, 0, 1], {}, {"hips": 0}, None, npos_off, 1.0, lambda p: p,
+            lambda b: b, lambda n: npos_off[n],
+            lambda nm, p, pos: (npos_off.append(pos), len(npos_off) - 1)[1],
+            cfg=sb.SpringConfig(guards=sb.SpringGuards(short_skirt_len=None)),
+        )
+        self.assertAlmostEqual(ext_off["springs"][0]["joints"][0]["dragForce"],
+                               sb.DEFAULT_POLICIES["skirt"].drag, places=4)
+
+        # 3) spring_opts 叠加在 rules 之上，不丢弃自定义规则的其他策略与护栏
+        from convert import rules as rules_mod
+        rs = rules_mod.RuleSet(rules_mod.merge_data(rules_mod.default_raw(), {
+            "physics": {
+                "policies": {"ribbon": {"drag": 0.77}},
+                "guards": {"max_osc_hz": 6.5, "hair_arm_collide": False},
+            },
+        }))
+        cfg_ov = sb.SpringConfig.from_rules(rs, spring_opts={"omega": 0.25})
+        self.assertAlmostEqual(cfg_ov.policies["hair"].omega, 0.25)
+        self.assertAlmostEqual(cfg_ov.policies["ribbon"].drag, 0.77)
+        self.assertAlmostEqual(cfg_ov.guards.max_osc_hz, 6.5)
+        self.assertFalse(cfg_ov.hair_arm_collide)
+
+    def test_hips_soft_tissue_english_boundaries_and_joint_limits_alias(self):
+        """hips 下尻肉/臀肉应跳过；英文短词边界防误伤 Skirt_Swing/Detail/Belly/Panties 同时保留真实命名；
+        _build_joint_limits 支持反向刚体序与 alias 归一。"""
+        bones = [
+            _bone("hips", -1, (0, 10, 0)),
+            _bone("chest", 0, (0, 13, 0)),
+            _bone("尻肉_L", 0, (0.5, 9.5, -0.5), tail=(0, -0.8, 0)),            # 2: hips 软组织 → skip
+            _bone("Skirt_Swing_01", 0, (0, 9.5, 1.0), tail=(0, -3, 0)),         # 3: 防误判 tail_cape → skirt
+            _bone("Skirt_Detail_01", 0, (0, 9.5, 1.2), tail=(0, -3, 0)),        # 4: 防误判 tail_cape → skirt
+            _bone("Belly_Cloth_01", 0, (0, 9.5, 1.4), tail=(0, -3, 0)),         # 5: 防误判 ribbon → skirt
+            _bone("Panties_01", 0, (0, 9.5, 1.6), tail=(0, -3, 0)),             # 6: 防误判 ribbon → skirt
+            _bone("Bone_BowknotC01_L", 0, (0, 9.5, -1.0), tail=(0, -2, 0)),     # 7: 蝴蝶结 → ribbon
+            _bone("DressTie_1", 0, (0, 9.5, -1.2), tail=(0, -2, 0)),            # 8: 驼峰 Tie → ribbon
+            _bone("Ctr_Skin_Bag_01", 0, (0, 9.5, -1.4), tail=(0, -2, 0)),       # 9: Bag → ribbon
+            _bone("UpLace_01", 0, (0, 9.5, -1.6), tail=(0, -2, 0)),             # 10: 驼峰 Lace → ribbon
+            _bone("Ctr_L_Skin_FLace_01", 0, (0, 9.5, -1.7), tail=(0, -2, 0)),   # 11: 大写前缀 FLace → ribbon
+            _bone("Tail_01", 0, (0, 9.5, -1.8), tail=(0, -4, 0)),               # 12: Tail → tail_cape
+        ]
+        parents = [b["parent"] for b in bones]
+        bpos = [b["pos"] for b in bones]
+        human_b = {"hips": 0, "chest": 1}
+        vrm_of = {0: "hips", 1: "chest"}
+        dyn = {b: b for b in range(2, len(bones))}
+        chains, _, _ = sb._discover_chains(
+            len(bones), dyn, parents, {}, bpos, human_b, vrm_of, True,
+            bones=bones, scale=0.1, cfg=sb.SpringConfig(),
+        )
+        by = {c.bones[0]: c.kind for c in chains}
+        self.assertNotIn(2, by)
+        self.assertEqual(by[3], "skirt")
+        self.assertEqual(by[4], "skirt")
+        self.assertEqual(by[5], "skirt")
+        self.assertEqual(by[6], "skirt")
+        self.assertEqual(by[7], "ribbon")
+        self.assertEqual(by[8], "ribbon")
+        self.assertEqual(by[9], "ribbon")
+        self.assertEqual(by[10], "ribbon")
+        self.assertEqual(by[11], "ribbon")
+        self.assertEqual(by[12], "tail_cape")
+
+        # 反向刚体序 (rb_a=子骨, rb_b=父骨的 alias 骨) 同样触发 Guard 4 窄限位高阻尼
+        rbs = [_rb(10, (0, 0, 0), mode=0), _rb(2, (0, 0, 0), mode=1)]
+        rad3 = math.radians(3.0)
+        jts = [{"rb_a": 1, "rb_b": 0, "rot_min": (-rad3, 0, 0), "rot_max": (rad3, 0, 0), "spring_rot": (0, 0, 0)}]
+        jl = sb._build_joint_limits(rbs, jts, alias={10: 0})
+        self.assertTrue(sb._is_narrow_joint_chain([2], [-1, 0, 10], lambda b: -1, jl, sb.DEFAULT_GUARDS, alias={10: 0}))
 
     def test_guard3_analytical_gravity_rest_budget(self):
         # 水平伸出的 10 节长飘带（每节 0.08 m, stiff=1.0）：g=0.02 理论下坠 >> 1.5 cm → 应被压到 0

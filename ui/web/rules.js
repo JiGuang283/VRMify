@@ -2,6 +2,7 @@
 // Revealed automatically when <DATA_DIR>/rules/ contains .json files, or via Alt+Shift+R,
 // --rules-ui launch flag, or clicking the topbar version 5 times.
 import { $, S, api, esc, t, toast } from './core.js';
+import { flushOpts } from './options.js';
 import { previewFile, syncPreviewStale } from './preview.js';
 
 let rulesData = null;
@@ -95,6 +96,7 @@ export function renderRulesModal() {
   list.innerHTML = rows.join('');
   list.querySelectorAll('input[data-rule-file]').forEach((cb) => {
     cb.addEventListener('change', async () => {
+      await flushOpts();
       const disabled = [];
       list.querySelectorAll('input[data-rule-file]').forEach((el) => {
         if (!el.checked) disabled.push(el.dataset.ruleFile);
@@ -158,7 +160,7 @@ $('rulesHideBtn').onclick = async () => {
   const res = await api('/api/rules');
   applyRulesState(res);
   closeRulesModal();
-  toast(t('rulesEntryHidden'));
+  toast(t(res.show_entry ? 'rulesEntryStillShown' : 'rulesEntryHidden'));
 };
 
 // Power-user unlock: click topbar version 5 times within 2.5 s to toggle the Rules button
@@ -179,7 +181,7 @@ $('ver').addEventListener('click', async () => {
     openRulesModal();
   } else {
     closeRulesModal();
-    toast(t('rulesEntryHidden'));
+    toast(t(res.show_entry ? 'rulesEntryStillShown' : 'rulesEntryHidden'));
   }
 });
 

@@ -560,6 +560,7 @@ class Backend:
                 if was and not self.opts["vrm"]["avatar_only"]:
                     # 关掉「只转换人物」：之前因此跳过的文件回到「待转换」，点开始就会转
                     reopen = [i for i, f in self.files.items() if f["status"] == "skipped"]
+                self._refresh_rules()
             if lang in LANGS:
                 self.lang = lang
             if ui is not None:
@@ -605,6 +606,7 @@ class Backend:
             if not todo:
                 return False
             self.busy, self.stop_flag = True, False
+            self._refresh_rules()
             opts = json.loads(json.dumps(self.opts))
             opts["output"]["app_folder"] = APP_OUT
             opts = self._with_rules_dir(opts)
@@ -1011,6 +1013,7 @@ class Backend:
             if f["kind"] == "vrm":
                 return _pv_res(self._outputs([f["path"]])[0]["url"], f["name"],
                                "output", model=vrm_edit.model_key(f["path"]))
+            self._refresh_rules()
             opts = json.loads(json.dumps(self.opts))
             opts["target"] = "vrm"
             outs = f["outputs"]
@@ -1028,9 +1031,22 @@ class Backend:
                 if o.get("url") and not force_temp:
                     f["preview_want"] = ("output", o["path"])
                     return _pv_res(o["url"], o["name"], "output", member=mem_rel, model=m_key)
-                if not os.path.isfile(o["path"]):
-                    return {"error": "file not found"}
-                return self._start_vrm_preview(fid, f, o["path"], opts)
+                if o.get("url") and force_temp:
+                    # 强制重生成临时 VRM：必须从源文件（或容器对应成员）重转，不能把 .vrm 当作输入
+                    if f["kind"] in pipeline.CONTAINERS:
+                        ext = self._valid_extract(f)
+                        if ext:
+                            return self._resolve_container_member(fid, f, ext, mem_rel or m_key, opts, force_temp=True)
+                        member = mem_rel or m_key
+                        output = None
+                    else:
+                        pmxs = [x for x in outs if x.get("kind") == "pmx" and os.path.isfile(x["path"])]
+                        src = pmxs[-1]["path"] if pmxs else f["path"]
+                        return self._start_vrm_preview(fid, f, src, opts)
+                if output is not None:
+                    if not os.path.isfile(o["path"]):
+                        return {"error": "file not found"}
+                    return self._start_vrm_preview(fid, f, o["path"], opts)
 
             # 2) 压缩包 / unitypackage
             if f["kind"] in pipeline.CONTAINERS:
@@ -1134,7 +1150,7 @@ class Backend:
                 f["preview_want"] = ("output", vrms[-1]["path"])
                 return _pv_res(vrms[-1]["url"], vrms[-1]["name"], "output",
                                model=vrm_edit.model_key(vrms[-1]["path"]))
-            pmxs = [o for o in outs if o.get("previewable") and os.path.isfile(o["path"])]
+            pmxs = [o for o in outs if o.get("kind") == "pmx" and os.path.isfile(o["path"])]
             src = pmxs[-1]["path"] if pmxs else f["path"]
             return self._start_vrm_preview(fid, f, src, opts)
 
@@ -1150,6 +1166,11 @@ class Backend:
                     seen.add(k)
                     out.append(p)
 
+        # 当前正在查看临时预览（如按新规则刷新后）时，优先让 Tune 读取 preview_path，与画面保持一致
+        want = f.get("preview_want")
+        prefer_pv = bool(want) and not (isinstance(want, tuple) and want[0] == "output")
+        if prefer_pv:
+            add(f.get("preview_path"))
         for o in f["outputs"]:
             add(o["path"])
         add(f.get("preview_path"))

@@ -191,7 +191,7 @@ const segClick = (id, attr, fn) => $(id).addEventListener('click', (e) => {
 segClick('frameSeg', 'data-frame', (k) => viewer.frame(k));
 $('pvRefresh').onclick = () => {
   if (!S.current) return;
-  previewFile(S.current, { member: S.pv.member || S.pv.model || undefined, keepView: true });
+  previewFile(S.current, { member: S.pv.member || S.pv.model || undefined, keepView: true, forceTemp: true });
 };
 // R / Home: back to the selected framing (not while typing in a field)
 document.addEventListener('keydown', (e) => {

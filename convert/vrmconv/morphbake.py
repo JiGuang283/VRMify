@@ -70,8 +70,12 @@ def is_pose_bone_morph(mo, human_b, alias=None):
         return False
     alias = alias or {}
     seen = False
-    for b, _, _ in offsets:
+    for b, trans, quat in offsets:
         if b < 0:
+            continue
+        # 忽略零位移且零旋转的空占位项，避免无害占位干扰判定
+        if (max(abs(trans[0]), abs(trans[1]), abs(trans[2])) <= 1e-6
+                and max(abs(quat[0]), abs(quat[1]), abs(quat[2])) <= 1e-6):
             continue
         seen = True
         if alias.get(b, b) not in pose_bones:

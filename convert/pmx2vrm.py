@@ -220,7 +220,7 @@ def convert(pmx_path, vrm_path, spec="1.0", scale_mode="auto",
     # ---- 逐材质构建网格（材质表情会影响材质的 alphaMode，表情要先整理）
     gb = vrmio.GLBBuilder()
     gb.samplers.append(vrmio.default_sampler())
-    gaze_extra = _gaze(model, bs.human_b, is1, gaze, _log, look)
+    gaze_extra = _gaze(model, bs.human_b, is1, gaze, _log, look, rules=rs)
     if extra_expr and max_morphs != 0:
         expressions.add_extras(model, _log, rules=rs)
     flat_panels = []
@@ -380,13 +380,15 @@ def _prune_nodes(tree, bones, vweights, human, spring_ext, collapse, log):
 
 
 # -------------------------------------------------------------------- cli --
-def _gaze(model, human_b, is1, enabled, log, look=None):
+def _gaze(model, human_b, is1, enabled, log, look=None, rules=None):
     """要补的视线表情 → [(名字, 骨骼表情 offsets)]（交给 _flatten_morphs 烘焙）。"""
     if not enabled or "leftEye" not in human_b or "rightEye" not in human_b:
         return []
     have = set()
+    tkey = ({expressions._key(n): p for n, p in rules.preset_1_0.items()} if rules is not None else None)
+    ckey = ({expressions._key(n): p for n, p in rules.preset_cn.items()} if rules is not None else None)
     for mo in model["morphs"]:
-        p = expressions._table_preset(mo["name"], True) or expressions._preset_en(mo["name"], True)
+        p = expressions._table_preset(mo["name"], True, table_key=tkey, cn_key=ckey) or expressions._preset_en(mo["name"], True)
         if p:
             have.add(p)
     # 左右（上下）都要补时按 GAZE_MAX 烘焙，之后拆成横向 + 深度两个场、权重给出实际角度（morphbake.split_gaze）；
@@ -435,7 +437,7 @@ def main(argv=None):
     ap.add_argument("--no-spring", action="store_true",
                     help="不把 PMX 物理转成 SpringBone（默认转换，仅 VRM 1.0）")
     ap.add_argument("--no-spring-skirt", action="store_true",
-                    help="跳过下半身（hips / 腿）下的物理链，通常是裙摆")
+                    help="跳过裙摆类（skirt）物理链（飘带、头发、袖子等照常转换）")
     ap.add_argument("--spring-stiffness", type=float, default=1.0,
                     help="SpringBone 硬度整体倍率（默认 1.0，越大越硬）")
     ap.add_argument("--spring-gravity", type=float, default=None,

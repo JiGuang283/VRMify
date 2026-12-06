@@ -237,8 +237,8 @@ def _wink_rank(name):
     return None
 
 
-def _wink_sides(flat, vertices):
-    """→ {("L" / "R", 优先级): 表情名}，同一格取最前面的。
+def _wink_sides_idx(flat, vertices):
+    """→ {("L" / "R", 优先级): flat 下标}，同一格取最前面的。
 
     MMD 惯例「ウィンク」闭左眼、「ウィンク右」闭右眼、「ウィンク２」是同一只眼的笑眼版，
     但不少模型不守（鸣潮的「ウィンク２」闭右眼，有的「ウィンク」闭右眼）；ARKit 的 eyeBlinkLeft
@@ -246,7 +246,7 @@ def _wink_sides(flat, vertices):
     九成以上位移在一边才算（不受对侧脸颊 1e-5 浮点噪声顶点干扰）。
     """
     out = {}
-    for n, d, _, _ in flat:
+    for i, (n, d, _, _) in enumerate(flat):
         rank = _wink_rank(n)
         if not d or rank is None:
             continue
@@ -261,8 +261,13 @@ def _wink_sides(flat, vertices):
         ratio = left / total
         side = "L" if ratio >= 0.9 else "R" if ratio <= 0.1 else None
         if side:
-            out.setdefault((side, rank), n)
+            out.setdefault((side, rank), i)
     return out
+
+
+def _wink_sides(flat, vertices):
+    """→ {("L" / "R", 优先级): 表情名}（兼容接口，内部按 flat 下标定位）。"""
+    return {k: flat[i][0] for k, i in _wink_sides_idx(flat, vertices).items()}
 
 
 # ---- 补充的自定义表情（add_extras）：名字统一，程序按名字就能找到
@@ -418,23 +423,33 @@ def add_extras(model, log, prune_dead_alpha0=None, rules=None):
     return added
 
 
-def wink_presets(flat, vertices, is1):
-    """单眼眨眼 → {表情名: blinkLeft / blinkRight}（0.x：blink_l / blink_r）；按 _wink_rank 的优先级。"""
-    sides = _wink_sides(flat, vertices)
+def _wink_presets_by_index(flat, vertices, is1):
+    """单眼眨眼 → {flat 下标: blinkLeft / blinkRight}（0.x：blink_l / blink_r）；按 _wink_rank 的优先级。"""
+    sides = _wink_sides_idx(flat, vertices)
     to = {"L": "blinkLeft" if is1 else "blink_l", "R": "blinkRight" if is1 else "blink_r"}
     out = {}
     for side in ("L", "R"):
-        n = next((sides[(side, r)] for r in (0, 1, 2) if (side, r) in sides), None)
-        if n:
-            out[n] = to[side]
+        idx = next((sides[(side, r)] for r in (0, 1, 2) if (side, r) in sides), None)
+        if idx is not None:
+            out[idx] = to[side]
     return out
 
 
-def _table_preset(name, is1, keys=(), table_key=None, cn_key=None):
+def wink_presets(flat, vertices, is1):
+    """单眼眨眼 → {表情名: blinkLeft / blinkRight}（0.x：blink_l / blink_r）；按 _wink_rank 的优先级。"""
+    return {flat[i][0]: p for i, p in _wink_presets_by_index(flat, vertices, is1).items()}
+
+
+def _table_preset(name, is1, keys=(), table_key=None, cn_key=None, rules=None):
     """MMD 日文名、中文名 → 预设（按 _key 比较，ｷﾘｯ / キリッ、あ２ / あ2 都认）。
     keys：模型里所有表情名的 _key；给了的话也认变体后缀（啊2、まばたきA），前提是模型里没有不带后缀的那个。"""
-    tmap = table_key if table_key is not None else _TABLE_KEY[is1]
-    cmap = cn_key if cn_key is not None else _CN_KEY
+    if table_key is None:
+        table_key = ({_key(n): p for n, p in (rules.preset_1_0 if is1 else rules.preset_0_x).items()}
+                     if rules is not None else _TABLE_KEY[is1])
+    if cn_key is None:
+        cn_key = {_key(n): p for n, p in rules.preset_cn.items()} if rules is not None else _CN_KEY
+    tmap = table_key
+    cmap = cn_key
     k = _key(name)
     if k not in tmap and k not in cmap:
         m = re.fullmatch(r"(.+?)[ab123]", k)
@@ -629,10 +644,10 @@ def build_expressions(flat, prims, mats, mat_gidx, gb, xf, vmat, is1, sparse_mor
     blend_groups = []
     sources0 = {}
     n_mat_expr = 0
-    winks = wink_presets(flat, mats.model["vertices"], is1)
+    wink_by_idx = _wink_presets_by_index(flat, mats.model["vertices"], is1)
     # 日文名 / 中文名占用的预设，英文名不抢
     keys = {_key(n) for n, *_ in flat}
-    jp_presets = {_table_preset(n, is1, keys, table_key, cn_key) for n, *_ in flat} - {None} | set(winks.values())
+    jp_presets = {_table_preset(n, is1, keys, table_key, cn_key) for n, *_ in flat} - {None} | set(wink_by_idx.values())
     used_0x = set()
     mat_verts = None
     n_uv_expr = n_uv_bad = 0
@@ -704,11 +719,7 @@ def build_expressions(flat, prims, mats, mat_gidx, gb, xf, vmat, is1, sparse_mor
         slot = None
         if deltas or mname in hidden:
             slot = add_target(mname, deltas)
-            tk = entry_tkey[i]
-            slot_of[tk] = slot
-            slot_of.setdefault(mname, slot)
-            if best_by_name[mname][2] == i:
-                slot_of[mname] = slot
+            slot_of[entry_tkey[i]] = slot
         if mname in hidden:
             continue
 
@@ -742,9 +753,9 @@ def build_expressions(flat, prims, mats, mat_gidx, gb, xf, vmat, is1, sparse_mor
         if colors:
             n_mat_expr += 1
 
-        preset = None
-        if best_by_name[mname][2] == i:
-            preset = winks.get(mname) or _table_preset(mname, is1, keys, table_key, cn_key)
+        preset = wink_by_idx.get(i)
+        if preset is None and best_by_name[mname][2] == i:
+            preset = _table_preset(mname, is1, keys, table_key, cn_key)
             if not preset and not _WINK.search(mname):
                 preset = _preset_en(mname, is1)
                 if preset in jp_presets:
@@ -827,7 +838,7 @@ def build_expressions(flat, prims, mats, mat_gidx, gb, xf, vmat, is1, sparse_mor
                 obj["overrideBlink"] = "blend"
             expr_preset[p] = obj
         else:
-            p0 = _COMBO_0X[p]
+            p0 = _COMBO_0X.get(p)
             if p0:
                 for gr in blend_groups:
                     if gr["presetName"] == p0:
@@ -861,10 +872,11 @@ def build_expressions(flat, prims, mats, mat_gidx, gb, xf, vmat, is1, sparse_mor
         for names, w in items[1:]:
             binds += [(n, w) for n in lookup.all(names) or ()]
         add_multi(p, binds, "+".join(n for n, _ in binds))
-    by_side = {v: k for k, v in winks.items()}
-    lr = [by_side.get("blinkLeft" if is1 else "blink_l"), by_side.get("blinkRight" if is1 else "blink_r")]
-    if not have("blink") and all(n in slot_of for n in lr if n) and all(lr):
-        add_multi("blink", [(lr[0], 1.0), (lr[1], 1.0)], "+".join(lr))
+    by_side = {v: i for i, v in wink_by_idx.items()}
+    lr_i = [by_side.get("blinkLeft" if is1 else "blink_l"), by_side.get("blinkRight" if is1 else "blink_r")]
+    lr_tk = [entry_tkey.get(idx) if idx is not None else None for idx in lr_i]
+    if not have("blink") and all(lr_tk) and all(tk in slot_of for tk in lr_tk):
+        add_multi("blink", [(lr_tk[0], 1.0), (lr_tk[1], 1.0)], "+".join(raw_of[tk] for tk in lr_tk))
     report(expr_preset, blend_groups, is1, log, sources0)
     return {"target_names": target_names, "preset": expr_preset, "custom": expr_custom,
             "blend_groups": blend_groups}

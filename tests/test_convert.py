@@ -2581,6 +2581,65 @@ class EngineFixesTest(Base):
         self.assertFalse(any("nonexistent_dead_tex" in s for s in logs), logs)
         self.assertTrue(any("跳过 1 个不可见的隐藏材质（高光2）" in s for s in logs), logs)
 
+    def test_duplicate_morph_cross_panel_combos_and_wink_isolation(self):
+        """同名但不同面板的眉/眼表情与单眼眨眼不得互相覆写槽位或错绑。"""
+        src = synth.build(os.path.join(self.tmp, "dup_panel"), "跨面板同名")
+        m = pmxio.read_pmx(src)
+        hv = 5 * 8
+        left_vs = [hv + k for k in range(8) if m["vertices"][hv + k]["pos"][0] > 0]
+        right_vs = [hv + k for k in range(8) if m["vertices"][hv + k]["pos"][0] < 0]
+        # 同名「悲しむ」：眉（panel=1，位移小）与眼（panel=2，位移大）共存 + 嘴「口角下げ」
+        m["morphs"].append({"name": "悲しむ", "name_en": "sad_brow", "panel": 1, "kind": 1,
+                            "offsets": [(hv + 0, (0.0, 0.02, 0.0))]})
+        m["morphs"].append({"name": "悲しむ", "name_en": "sad_eye", "panel": 2, "kind": 1,
+                            "offsets": [(hv + 1, (0.0, -0.25, 0.0))]})
+        m["morphs"].append({"name": "口角下げ", "name_en": "sad_mouth", "panel": 3, "kind": 1,
+                            "offsets": [(hv + 2, (0.0, -0.05, 0.0))]})
+        # 同名「ウィンク」：第 0 项是左右对称大位移非眨眼，第 1 项才是真正的左眼单眼眨眼
+        sym = [(v, (0.0, 0.30, 0.0)) for v in left_vs[:2] + right_vs[:2]]
+        real_left = [(v, (0.0, -0.08, 0.0)) for v in left_vs]
+        m["morphs"].append({"name": "ウィンク", "name_en": "fake_wink", "panel": 1, "kind": 1, "offsets": sym})
+        m["morphs"].append({"name": "ウィンク", "name_en": "real_wink", "panel": 2, "kind": 1, "offsets": real_left})
+        pmx_path = os.path.join(self.tmp, "dup_panel", "dp.pmx")
+        pmxio.write_pmx(m, pmx_path)
+        out = os.path.join(self.tmp, "dup_panel.vrm")
+        pmx2vrm.convert(pmx_path, out)
+        self.assertValid(out)
+        g = vrmio.read_glb(out)[0]
+        ex = g["extensions"]["VRMC_vrm"]["expressions"]["preset"]
+        sad_binds = bind_names(g, ex["sad"]["morphTargetBinds"])
+        self.assertEqual(sad_binds, [("悲しむ", 1.0), ("悲しむ_2", 0.6), ("口角下げ", 0.5)])
+        self.assertEqual(bind_names(g, ex["blinkLeft"]["morphTargetBinds"]), [("ウィンク_2", 1.0)])
+
+    def test_pose_bone_morph_ignores_zero_offset_and_gaze_uses_custom_rules(self):
+        """调姿骨骼表情忽略零位移/零旋转占位项；_gaze 识别自定义规则映射的视线表情不重复烘焙。"""
+        import json
+        human_b = {"leftUpperArm": 1, "head": 2}
+        q = (0.0, 0.0, 0.2588, 0.9659)
+        mo_with_zero = {"kind": 2, "panel": 4, "offsets": [(1, (0, 0, 0), q), (2, (0, 0, 0), (0, 0, 0, 1))]}
+        mo_all_zero = {"kind": 2, "panel": 4, "offsets": [(1, (0, 0, 0), (0, 0, 0, 1))]}
+        self.assertTrue(morphbake.is_pose_bone_morph(mo_with_zero, human_b))
+        self.assertFalse(morphbake.is_pose_bone_morph(mo_all_zero, human_b))
+
+        src = synth.build(os.path.join(self.tmp, "gaze_rule"), "视线规则", eyes=True)
+        m = pmxio.read_pmx(src)
+        m["morphs"].append({"name": "自定义左看", "name_en": "", "panel": 2, "kind": 1,
+                            "offsets": [(5 * 8, (0.05, 0.0, 0.0))]})
+        pmx_path = os.path.join(self.tmp, "gaze_rule", "gr.pmx")
+        pmxio.write_pmx(m, pmx_path)
+        rule_p = os.path.join(self.tmp, "gaze_rule", "rule.json")
+        with open(rule_p, "w", encoding="utf-8") as fh:
+            json.dump({"version": 1, "expressions": {"preset_1_0": {"自定义左看": "lookLeft"}}}, fh)
+        out = os.path.join(self.tmp, "gaze_rule.vrm")
+        logs = []
+        pmx2vrm.convert(pmx_path, out, rules=rule_p, log=lambda s, t=None: logs.append(s))
+        self.assertValid(out)
+        g = vrmio.read_glb(out)[0]
+        ex = g["extensions"]["VRMC_vrm"]["expressions"]["preset"]
+        self.assertEqual(bind_names(g, ex["lookLeft"]["morphTargetBinds"]), [("自定义左看", 1.0)])
+        gaze_logs = [s for s in logs if "补充视线表情" in s]
+        self.assertTrue(gaze_logs and "lookLeft" not in gaze_logs[0], gaze_logs)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,8 +7,9 @@
   3. 显式传入规则：CLI --rules <文件或目录> 或 Python API 参数
 
 合并语义（增量补丁）：
-  * dict：递归合并；值为 None（JSON null）时删除对应键
-  * list：直接写数组表示整表替换；写 {"append": [...], "prepend": [...], "remove": [...]} 做增量编辑
+  * 开放词典（骨名映射、表情映射、combos、classify、autophys 等）：递归合并；值为 None（JSON null）时删除对应键
+  * 定型结构体可空字段（physics.policies.*.omega_max 与 physics.guards 可空护栏）：值为 None 时显式保留 None 以关闭该护栏
+  * list：直接写数组表示整表替换；写 {"append": [...], "prepend": [...], "remove": [...]} 做增量编辑（prepend 会把已有项提到最前）
 
 条件指纹（when，可选）：
   * 顶层 "when": {"bone_re": "...", "mat_re": "...", "morph_re": "...", "comment_re": "...", "name_re": "..."}
@@ -29,8 +30,25 @@ import sys
 
 SUPPORTED_VERSION = 1
 TOP_KEYS = frozenset({"version", "name", "description", "when", "bones", "expressions", "materials", "physics"})
+META_KEYS = frozenset({"version", "name", "description", "when"})
 SECTION_KEYS = ("bones", "expressions", "materials", "physics")
 WHEN_KEYS = frozenset({"bone_re", "mat_re", "morph_re", "comment_re", "name_re"})
+BONE_MAP_KEYS = frozenset({"mmd_to_vrm", "alt_to_vrm", "en_bones", "en_limbs", "en_fingers"})
+BONE_KEYS = BONE_MAP_KEYS | {"en_prefixes"}
+EXPR_MAP_KEYS = frozenset({"preset_1_0", "preset_0_x", "preset_cn"})
+EXPR_KEYS = EXPR_MAP_KEYS | {"combos", "extras"}
+COMBO_PRESETS = frozenset({"happy", "angry", "sad", "relaxed", "surprised"})
+EXPR_EXTRA_RE_KEYS = frozenset({
+    "hide_highlight_morph_re", "hide_highlight_mat_re",
+    "hide_highlight_hi_re", "hide_highlight_eye_re", "hide_highlight_not_re",
+})
+EXPR_EXTRA_LIST_KEYS = frozenset({"hide_highlight_exact_mats", "tongue"})
+EXPR_EXTRA_KEYS = EXPR_EXTRA_RE_KEYS | EXPR_EXTRA_LIST_KEYS
+MAT_BOOL_KEYS = frozenset({"prune_dead_alpha0", "ignore_global_alpha_morph"})
+PHYS_KEYS = frozenset({"classify", "policies", "guards", "autophys"})
+CLASSIFY_KEYS = frozenset({"bust", "soft_tissue", "tail_cape", "ribbon", "skirt", "sleeve"})
+POLICY_KINDS = frozenset({"hair", "bust", "skirt", "ribbon", "tail_cape", "arm", "leg"})
+AUTOPHYS_KEYS = frozenset({"swing_re", "never_re", "face_re", "hair_re", "skirt_re"})
 PANEL_NUM = {"brow": 1, "eye": 2, "mouth": 3, "1": 1, "2": 2, "3": 3}
 
 _POLICY_NUM_RANGES = {
@@ -45,11 +63,17 @@ _POLICY_NUM_RANGES = {
     "stiff_max": (0.01, 100.0, False),
     "omega_max": (0.05, 20.0, True),
 }
+_POLICY_KEYS = frozenset(_POLICY_NUM_RANGES) | {"collide"}
 
 _GUARD_NUM_RANGES = {
-    "verlet_div_factor": (0.1, 0.99, True, False),       # (lo, hi, allow_none, must_int)
+    # 60fps 归一化 Verlet 方程的振荡频率渐近线为 15 Hz（cos(2πf/60)=0），合法上限取 14.5 Hz
+    "max_osc_hz": (0.5, 14.5, True, False),              # (lo, hi, allow_none, must_int)
     "hit_len_ratio": (0.1, 2.0, True, False),
     "short_skirt_len": (0.0, 0.5, True, False),
+    "short_skirt_omega": (0.0, 20.0, False, False),
+    "short_skirt_drag": (0.0, 0.999, False, False),
+    "short_skirt_omega_max": (0.05, 20.0, True, False),
+    "short_skirt_hit_ratio": (0.1, 2.0, True, False),
     "gravity_rest_budget": (0.0, 0.5, True, False),
     "bust_max_len": (0.01, 1.0, False, False),
     "bust_max_bones": (1, 20, False, True),
@@ -58,8 +82,13 @@ _GUARD_NUM_RANGES = {
     "narrow_joint_drag": (0.0, 0.999, False, False),
     "long_chain_joints": (2, 100, True, True),
     "long_chain_drag": (0.0, 0.999, False, False),
+    "leg_proxy_max": (0.0, 5.0, False, False),
 }
-_GUARD_KEYS = frozenset(_GUARD_NUM_RANGES) | {"shrink_leg_col_kinds", "prune_unreachable_colliders"}
+_GUARD_BOOL_KEYS = frozenset({
+    "prune_unreachable_colliders", "hair_arm_collide", "shrink_leg_col", "leg_proxy",
+})
+_GUARD_KEYS = frozenset(_GUARD_NUM_RANGES) | _GUARD_BOOL_KEYS | {"shrink_leg_col_kinds"}
+_NULLABLE_GUARD_KEYS = frozenset(k for k, (_, _, allow_none, _) in _GUARD_NUM_RANGES.items() if allow_none)
 
 EXAMPLE_FILENAME = "example.json.disabled"
 EXAMPLE_CONTENT = """{
@@ -98,7 +127,7 @@ def default_path():
         p = os.path.join(sys._MEIPASS, "convert", "rules", "default.json")
         if os.path.isfile(p):
             return p
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "rules", "default.json")
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "default.json")
 
 
 @functools.lru_cache(maxsize=1)
@@ -120,6 +149,36 @@ def _check_regex(pattern, where, errors):
         re.compile(pattern)
     except re.error as e:
         errors.append("%s 正则语法错误：%s" % (where, e))
+
+
+def _check_en_prefix(pattern, where, errors):
+    if not isinstance(pattern, str) or not pattern:
+        errors.append("%s 应为非空正则字符串" % where)
+        return
+    try:
+        re.compile(pattern)
+        re.compile(r"^(?:%s)(?=[a-z])" % pattern)
+    except re.error as e:
+        errors.append("%s 正则语法错误：%s" % (where, e))
+
+
+def _check_nonempty_str(val, where, errors):
+    if not isinstance(val, str) or not val.strip():
+        errors.append("%s 应为非空字符串" % where)
+
+
+def _check_policy_kind(val, where, errors):
+    if not isinstance(val, str) or val not in POLICY_KINDS:
+        errors.append("%s 应为合法物理类别（%s）" % (where, "/".join(sorted(POLICY_KINDS))))
+
+
+def _check_str_map(val, where, errors):
+    if not isinstance(val, dict):
+        errors.append("%s 应为字典" % where)
+        return
+    for k, v in val.items():
+        if v is not None and not isinstance(v, str):
+            errors.append("%s.%s 应为字符串或 null" % (where, k))
 
 
 def _is_list_patch(val):
@@ -186,26 +245,36 @@ def validate_overlay(data):
         if not isinstance(bones, dict):
             errors.append("bones 应为对象")
         else:
-            for k in ("mmd_to_vrm", "alt_to_vrm", "en_bones", "en_limbs", "en_fingers"):
-                if k in bones and bones[k] is not None and not isinstance(bones[k], dict):
-                    errors.append("bones.%s 应为字典" % k)
+            bad_b = sorted(set(bones) - BONE_KEYS)
+            if bad_b:
+                errors.append("bones 包含未知字段：%s" % ", ".join(bad_b))
+            for k in BONE_MAP_KEYS:
+                if k in bones and bones[k] is not None:
+                    _check_str_map(bones[k], "bones.%s" % k, errors)
             if "en_prefixes" in bones and bones["en_prefixes"] is not None:
-                _validate_list_or_patch(bones["en_prefixes"], "bones.en_prefixes", errors, _check_regex)
+                _validate_list_or_patch(bones["en_prefixes"], "bones.en_prefixes", errors, _check_en_prefix)
 
     expr = data.get("expressions")
     if expr is not None:
         if not isinstance(expr, dict):
             errors.append("expressions 应为对象")
         else:
-            for k in ("preset_1_0", "preset_0_x", "preset_cn"):
-                if k in expr and expr[k] is not None and not isinstance(expr[k], dict):
-                    errors.append("expressions.%s 应为字典" % k)
+            bad_e = sorted(set(expr) - EXPR_KEYS)
+            if bad_e:
+                errors.append("expressions 包含未知字段：%s" % ", ".join(bad_e))
+            for k in EXPR_MAP_KEYS:
+                if k in expr and expr[k] is not None:
+                    _check_str_map(expr[k], "expressions.%s" % k, errors)
             combos = expr.get("combos")
             if combos is not None:
                 if not isinstance(combos, dict):
                     errors.append("expressions.combos 应为字典")
                 else:
                     for preset, parts in combos.items():
+                        if preset not in COMBO_PRESETS:
+                            errors.append("expressions.combos 包含不支持的预设：%s（支持：%s）"
+                                          % (preset, "/".join(sorted(COMBO_PRESETS))))
+                            continue
                         if parts is None:
                             continue
                         if not isinstance(parts, dict):
@@ -223,21 +292,27 @@ def validate_overlay(data):
                 if not isinstance(extras, dict):
                     errors.append("expressions.extras 应为对象")
                 else:
-                    for k in ("hide_highlight_morph_re", "hide_highlight_mat_re",
-                              "hide_highlight_hi_re", "hide_highlight_eye_re", "hide_highlight_not_re"):
+                    bad_ex = sorted(set(extras) - EXPR_EXTRA_KEYS)
+                    if bad_ex:
+                        errors.append("expressions.extras 包含未知字段：%s" % ", ".join(bad_ex))
+                    for k in EXPR_EXTRA_RE_KEYS:
                         if k in extras and extras[k] is not None:
                             _check_regex(extras[k], "expressions.extras.%s" % k, errors)
-                    for k in ("hide_highlight_exact_mats", "tongue"):
+                    for k in EXPR_EXTRA_LIST_KEYS:
                         if k in extras and extras[k] is not None:
-                            _validate_list_or_patch(extras[k], "expressions.extras.%s" % k, errors)
+                            _validate_list_or_patch(extras[k], "expressions.extras.%s" % k,
+                                                    errors, _check_nonempty_str)
 
     mats = data.get("materials")
     if mats is not None:
         if not isinstance(mats, dict):
             errors.append("materials 应为对象")
         else:
-            for k in ("prune_dead_alpha0", "ignore_global_alpha_morph"):
-                if k in mats and mats[k] is not None and not isinstance(mats[k], bool):
+            bad_m = sorted(set(mats) - MAT_BOOL_KEYS)
+            if bad_m:
+                errors.append("materials 包含未知字段：%s" % ", ".join(bad_m))
+            for k in MAT_BOOL_KEYS:
+                if k in mats and not isinstance(mats[k], bool):
                     errors.append("materials.%s 应为布尔值" % k)
 
     phys = data.get("physics")
@@ -245,13 +320,19 @@ def validate_overlay(data):
         if not isinstance(phys, dict):
             errors.append("physics 应为对象")
         else:
+            bad_p = sorted(set(phys) - PHYS_KEYS)
+            if bad_p:
+                errors.append("physics 包含未知字段：%s" % ", ".join(bad_p))
             cls = phys.get("classify")
             if cls is not None:
                 if not isinstance(cls, dict):
                     errors.append("physics.classify 应为对象")
                 else:
+                    bad_c = sorted(set(cls) - CLASSIFY_KEYS)
+                    if bad_c:
+                        errors.append("physics.classify 包含未知字段：%s" % ", ".join(bad_c))
                     for k, v in cls.items():
-                        if v is not None:
+                        if k in CLASSIFY_KEYS and v is not None:
                             _check_regex(v, "physics.classify.%s" % k, errors)
             pols = phys.get("policies")
             if pols is not None:
@@ -259,11 +340,18 @@ def validate_overlay(data):
                     errors.append("physics.policies 应为对象")
                 else:
                     for pname, pval in pols.items():
+                        if pname not in POLICY_KINDS:
+                            errors.append("physics.policies 包含未知类别：%s（支持：%s）"
+                                          % (pname, "/".join(sorted(POLICY_KINDS))))
+                            continue
                         if pval is None:
                             continue
                         if not isinstance(pval, dict):
                             errors.append("physics.policies.%s 应为对象" % pname)
                             continue
+                        bad_pf = sorted(set(pval) - _POLICY_KEYS)
+                        if bad_pf:
+                            errors.append("physics.policies.%s 包含未知字段：%s" % (pname, ", ".join(bad_pf)))
                         for fk, fv in pval.items():
                             if fk == "collide":
                                 if not isinstance(fv, bool):
@@ -291,24 +379,37 @@ def validate_overlay(data):
                                 not isinstance(gv, (int, float)) or isinstance(gv, bool))
                             if bad_t or not (lo <= float(gv) <= hi):
                                 errors.append("physics.guards.%s 应在 %g～%g 之间" % (gk, lo, hi))
-                        elif gk == "prune_unreachable_colliders":
+                        elif gk in _GUARD_BOOL_KEYS:
                             if not isinstance(gv, bool):
-                                errors.append("physics.guards.prune_unreachable_colliders 应为布尔值")
+                                errors.append("physics.guards.%s 应为布尔值" % gk)
                         elif gk == "shrink_leg_col_kinds" and gv is not None:
-                            _validate_list_or_patch(gv, "physics.guards.shrink_leg_col_kinds", errors)
+                            _validate_list_or_patch(gv, "physics.guards.shrink_leg_col_kinds",
+                                                    errors, _check_policy_kind)
             ap = phys.get("autophys")
             if ap is not None:
                 if not isinstance(ap, dict):
                     errors.append("physics.autophys 应为对象")
                 else:
+                    bad_a = sorted(set(ap) - AUTOPHYS_KEYS)
+                    if bad_a:
+                        errors.append("physics.autophys 包含未知字段：%s" % ", ".join(bad_a))
                     for k, v in ap.items():
-                        if v is not None:
+                        if k in AUTOPHYS_KEYS and v is not None:
                             _check_regex(v, "physics.autophys.%s" % k, errors)
 
     return errors
 
 
 # ------------------------------------------------------------------ 合并 --
+def _is_nullable_record_field(path):
+    """定型结构体中的可空字段：JSON null 表示显式置空/关闭，而非从字典删除键。"""
+    if len(path) == 3 and path[0] == "physics" and path[1] == "guards" and path[2] in _NULLABLE_GUARD_KEYS:
+        return True
+    if len(path) == 4 and path[0] == "physics" and path[1] == "policies" and path[3] == "omega_max":
+        return True
+    return False
+
+
 def _merge_list(base, patch):
     if isinstance(patch, list):
         return copy.deepcopy(patch)
@@ -317,8 +418,11 @@ def _merge_list(base, patch):
         rem = patch["remove"]
         out = [x for x in out if x not in rem]
     if "prepend" in patch:
-        pre = [copy.deepcopy(x) for x in patch["prepend"] if x not in out]
-        out = pre + out
+        pre = []
+        for x in patch["prepend"]:
+            if x not in pre:
+                pre.append(copy.deepcopy(x))
+        out = pre + [x for x in out if x not in pre]
     if "append" in patch:
         for x in patch["append"]:
             if x not in out:
@@ -326,20 +430,24 @@ def _merge_list(base, patch):
     return out
 
 
-def merge_data(base, overlay):
+def merge_data(base, overlay, _top=True, _path=()):
     """把 overlay 增量合并进 base（返回新 dict，不修改入参）。"""
     out = copy.deepcopy(base)
     if not isinstance(overlay, dict):
         return out
     for k, v in overlay.items():
-        if k in ("version", "name", "description", "when"):
+        if _top and k in META_KEYS:
             continue
+        child_path = _path + (k,)
         if v is None:
-            out.pop(k, None)
+            if _is_nullable_record_field(child_path):
+                out[k] = None
+            else:
+                out.pop(k, None)
         elif k in out and isinstance(out[k], list) and (isinstance(v, list) or _is_list_patch(v)):
             out[k] = _merge_list(out[k], v)
         elif k in out and isinstance(out[k], dict) and isinstance(v, dict):
-            out[k] = merge_data(out[k], v)
+            out[k] = merge_data(out[k], v, _top=False, _path=child_path)
         elif _is_list_patch(v):
             out[k] = _merge_list([], v)
         else:
@@ -352,7 +460,7 @@ def _normalize_combos(combos_dict):
     """JSON 具名面板字典 → expressions.COMBO 内部结构 {preset: [(panel_int, [(cand_or_tuple, weight)])]}。"""
     out = {}
     for preset, parts in (combos_dict or {}).items():
-        if not isinstance(parts, dict):
+        if preset not in COMBO_PRESETS or not isinstance(parts, dict):
             continue
         seq = []
         for pname in ("brow", "eye", "mouth", "1", "2", "3"):
@@ -383,7 +491,7 @@ class RuleSet:
         b = data.get("bones") or {}
         self.mmd_to_vrm = dict(b.get("mmd_to_vrm") or {})
         self.alt_to_vrm = dict(b.get("alt_to_vrm") or {})
-        prefs = [p for p in (b.get("en_prefixes") or ()) if p]
+        prefs = [p for p in (b.get("en_prefixes") or ()) if isinstance(p, str) and p]
         self.en_prefix_re = re.compile(r"^(?:%s)(?=[a-z])" % "|".join(prefs)) if prefs else re.compile(r"(?!)")
         self.en_bones = dict(b.get("en_bones") or {})
         self.en_limbs = dict(b.get("en_limbs") or {})
@@ -401,8 +509,11 @@ class RuleSet:
         self.hl_hi_re = re.compile(ex.get("hide_highlight_hi_re") or "(?!)", re.I)
         self.hl_eye_re = re.compile(ex.get("hide_highlight_eye_re") or "(?!)", re.I)
         self.hl_not_re = re.compile(ex.get("hide_highlight_not_re") or "(?!)", re.I)
-        self.hl_exact_mats = frozenset((x or "").strip().lower() for x in (ex.get("hide_highlight_exact_mats") or ()) if x)
-        self.tongue = list(ex.get("tongue") or ())
+        self.hl_exact_mats = frozenset(
+            x.strip().lower() for x in (ex.get("hide_highlight_exact_mats") or ())
+            if isinstance(x, str) and x.strip()
+        )
+        self.tongue = [x for x in (ex.get("tongue") or ()) if isinstance(x, str) and x.strip()]
 
         # ---- materials
         m = data.get("materials") or {}
@@ -638,14 +749,20 @@ class RuleBundle:
             active_ok.append(it)
         if not active_ok:
             return default_ruleset()
-        merged = default_raw()
-        applied = []
-        for it in active_ok:
-            merged = merge_data(merged, it["data"])
-            applied.append(it["file"])
+        try:
+            merged = default_raw()
+            applied = []
+            for it in active_ok:
+                merged = merge_data(merged, it["data"])
+                applied.append(it["file"])
+            rs = RuleSet(merged, applied=applied)
+        except Exception as e:  # noqa: BLE001
+            if log:
+                log("规则：合并或编译自定义规则失败，已回退默认规则（%s）" % e, "warn")
+            return default_ruleset()
         if log and applied:
             log("规则：已应用 %d 个自定义规则（%s）" % (len(applied), "、".join(applied)))
-        return RuleSet(merged, applied=applied)
+        return rs
 
 
 def resolve(rules=None, model=None, log=None):

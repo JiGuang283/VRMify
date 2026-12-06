@@ -334,8 +334,8 @@
     "classify": {
       "bust": "(?:胸|bust|mune|breast|oppai|boob)",
       "soft_tissue": "(?:ふくらはぎ|太もも|尻肉|臀肉)",
-      "tail_cape": "(?:tail|尾|しっぽ|shippo|cape|披风|披肩|pfd?_|マント|mantle|cloak|wing|翼|羽)",
-      "ribbon": "(?:ribbon|ribon|リボン|带|帶|bow|蝴蝶结|结|結|tie|belt|strap|背掛|背挂|飘|piao|怀表|lace|流苏|tassel|铃|bell|衣襟|衣領|衣领|bag|包|瓶|牌)",
+      "tail_cape": "(?:(?:(?<![a-zA-Z])|(?-i:(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])))(?:tails?|capes?|wings?)(?-i:(?![a-z]))|尾|しっぽ|shippo|披风|披肩|pfd?_|マント|mantle|cloak|翼|羽)",
+      "ribbon": "(?:(?:(?<![a-zA-Z])|(?-i:(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])))(?:bows?|ties?|laces?|bells?|bags?)(?-i:(?![a-z]))|bowknot|bowtie|necktie|shoelace|necklace|ribbon|ribon|リボン|带|帶|蝴蝶结|结|結|belt|strap|背掛|背挂|飘|piao|怀表|流苏|tassel|铃|衣襟|衣領|衣领|包|瓶|牌)",
       "skirt": "(?:skirt|裙|スカート|dress|suso|裾|coat|外套|衣摆|下摆)",
       "sleeve": "(?:sleeve|袖|sode|cuff|(?<![a-z])wd_)"
     },
@@ -349,9 +349,13 @@
       "leg":       { "omega": 2.80, "drag": 0.96, "gravity": 0.00, "seg_min": 0.08, "hit_min": 0.010, "hit_max": 0.05, "min_len": 0.060, "stiff_min": 3.0,  "stiff_max": 15.0, "omega_max": 2.90, "collide": false }
     },
     "guards": {
-      "verlet_div_factor": 0.70,
+      "max_osc_hz": 8.0,
       "hit_len_ratio": 0.72,
       "short_skirt_len": 0.10,
+      "short_skirt_omega": 0.60,
+      "short_skirt_drag": 0.75,
+      "short_skirt_omega_max": 0.90,
+      "short_skirt_hit_ratio": 0.50,
       "gravity_rest_budget": 0.015,
       "bust_max_len": 0.18,
       "bust_max_bones": 3,
@@ -361,7 +365,11 @@
       "long_chain_joints": 10,
       "long_chain_drag": 0.72,
       "shrink_leg_col_kinds": ["skirt", "ribbon", "tail_cape"],
-      "prune_unreachable_colliders": true
+      "prune_unreachable_colliders": true,
+      "hair_arm_collide": true,
+      "shrink_leg_col": true,
+      "leg_proxy": true,
+      "leg_proxy_max": 1.0
     },
     "autophys": {
       "swing_re": "hair|kami|髪|ahoge|bang|fringe|pony|twin|braid|skirt|スカート|suso|裾|dress|sode|sleeve|袖|ribbon|ribon|リボン|necktie|cape|cloak|mantle|scarf|マフラー|tassel|frill|フリル|tail|尻尾|shippo|しっぽ|coat|jacket_?(?:l|r|b|f)",

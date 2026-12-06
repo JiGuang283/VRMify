@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""convert/rules.py 规则引擎、增量合并、条件指纹、CLI --rules 与隐藏式规则 API 单元测试。"""
+"""convert/rules 规则引擎、增量合并、条件指纹、CLI --rules 与隐藏式规则 API 单元测试。"""
 import copy
 import json
 import os
@@ -92,13 +92,90 @@ class MergeAndValidationTest(unittest.TestCase):
             {"materials": {"prune_dead_alpha0": "yes"}},
             {"physics": {"policies": {"hair": {"drag": 1.2}}}},
             {"physics": {"guards": {"unknown_guard": 1}}},
-            {"physics": {"guards": {"verlet_div_factor": 1.5}}},
+            {"physics": {"guards": {"max_osc_hz": 15.0}}},
             {"physics": {"guards": {"bust_max_bones": 1.5}}},
             {"physics": {"guards": {"prune_unreachable_colliders": "yes"}}},
+            {"physics": {"guards": {"hair_arm_collide": None}}},
+            {"physics": {"guards": {"shrink_leg_col_kinds": [123]}}},
+            {"physics": {"guards": {"shrink_leg_col_kinds": ["not_a_kind"]}}},
+            {"physics": {"policies": {"unknown_kind": {"drag": 0.5}}}},
+            {"physics": {"policies": {"hair": {"unknown_field": 1}}}},
+            {"expressions": {"combos": {"bogus_preset": {"eye": [["x", 1.0]]}}}},
+            {"expressions": {"extras": {"hide_highlight_exact_mats": [123]}}},
+            {"expressions": {"extras": {"tongue": {"append": [None]}}}},
+            {"expressions": {"preset_1_0": {"a": 123}}},
+            {"bones": {"mmd_to_vrm": {"a": 123}}},
+            {"bones": {"en_prefixes": ["(?i)bad_inline_flag"]}},
+            {"materials": {"prune_dead_alpha0": None}},
         ]
         for case in bad_cases:
             self.assertTrue(rules.validate_overlay(case), case)
 
+    def test_nullable_guards_prepend_promotion_nested_meta_and_fallback(self):
+        base = rules.default_raw()
+        # 1) null 显式关闭可空护栏与 policy.omega_max，不被 merge_data 删除后回退默认
+        off_patch = {
+            "version": 1,
+            "physics": {
+                "policies": {"hair": {"omega_max": None}},
+                "guards": {
+                    "max_osc_hz": None,
+                    "gravity_rest_budget": None,
+                    "short_skirt_len": None,
+                    "short_skirt_omega_max": None,
+                    "narrow_joint_deg": None,
+                    "long_chain_joints": None,
+                    "hair_arm_collide": False,
+                    "leg_proxy": False,
+                    "leg_proxy_max": 0.5,
+                },
+            },
+        }
+        self.assertEqual(rules.validate_overlay(off_patch), [])
+        merged = rules.merge_data(base, off_patch)
+        self.assertIsNone(merged["physics"]["policies"]["hair"]["omega_max"])
+        self.assertIsNone(merged["physics"]["guards"]["max_osc_hz"])
+        self.assertIsNone(merged["physics"]["guards"]["gravity_rest_budget"])
+        cfg = springbone.SpringConfig.from_rules(rules.RuleSet(merged))
+        self.assertIsNone(cfg.policies["hair"].omega_max)
+        self.assertIsNone(cfg.guards.max_osc_hz)
+        self.assertIsNone(cfg.guards.gravity_rest_budget)
+        self.assertIsNone(cfg.guards.short_skirt_len)
+        self.assertIsNone(cfg.guards.narrow_joint_deg)
+        self.assertIsNone(cfg.guards.long_chain_joints)
+        self.assertFalse(cfg.hair_arm_collide)
+        self.assertFalse(cfg.leg_proxy)
+        self.assertAlmostEqual(cfg.leg_proxy_max, 0.5)
+
+        # 2) prepend 提升已有候选优先级且不重复；内层含 name/version/when 键不被吞掉
+        promo = {
+            "version": 1,
+            "name": "顶层元信息",
+            "bones": {"en_bones": {"name": "head", "version": "neck"}},
+            "expressions": {
+                "combos": {"sad": {"eye": {"prepend": [["たれ目", 0.6], ["たれ目", 0.6]]}}},
+            },
+        }
+        self.assertEqual(rules.validate_overlay(promo), [])
+        m2 = rules.merge_data(base, promo)
+        self.assertEqual(m2["bones"]["en_bones"]["name"], "head")
+        self.assertEqual(m2["bones"]["en_bones"]["version"], "neck")
+        sad_eye = m2["expressions"]["combos"]["sad"]["eye"]
+        self.assertEqual(sad_eye[0], ["たれ目", 0.6])
+        self.assertEqual(sad_eye.count(["たれ目", 0.6]), 1)
+
+        # 3) RuleBundle.resolve_for_model 编译失败时记录告警并降级到默认规则，不阻断转换
+        logs = []
+        bad_bundle = rules.RuleBundle([{
+            "file": "corrupt.json", "path": "corrupt.json", "name": "corrupt",
+            "enabled": True, "ok": True, "errors": [], "sections": ["physics"], "conditional": False,
+            "data": {"physics": {"classify": {"bust": "[unclosed_regex"}}},
+        }])
+        rs_fb = bad_bundle.resolve_for_model(log=lambda m, t=None: logs.append((t, m)))
+        self.assertEqual(rs_fb.applied, ())
+        self.assertTrue(any(t == "warn" and "回退默认规则" in m for t, m in logs), logs)
+
+    def test_bad_files_skipped_in_dir(self):
         tmp = tempfile.mkdtemp(prefix="vrmify_rules_bad_")
         try:
             with open(os.path.join(tmp, "01_bad_json.json"), "w", encoding="utf-8") as f:
@@ -293,6 +370,7 @@ class HiddenRulesServerApiTest(unittest.TestCase):
             backend2.close()
 
     def test_force_temp_preview_bypasses_stale_formal_output(self):
+        import time
         pmx = synth.build(os.path.join(self.tmp, "m"), "强制预览")
         backend = self.server.Backend()
         try:
@@ -304,8 +382,52 @@ class HiddenRulesServerApiTest(unittest.TestCase):
                 backend.files[fid]["outputs"] = backend._outputs([formal])
             r1 = backend.preview(fid)
             self.assertEqual(r1["source"], "output")
+
+            def _wait_preview_event(after_seq):
+                deadline = time.time() + 15.0
+                while time.time() < deadline:
+                    evs = backend.wait_events(after_seq, timeout=0.2)
+                    for ev in evs:
+                        after_seq = max(after_seq, ev["seq"])
+                        if ev.get("type") == "preview" and ev.get("file") == fid:
+                            return ev, after_seq
+                self.fail("timed out waiting for preview event")
+
+            seq0 = backend.events[-1][0] if backend.events else 0
             r2 = backend.preview(fid, force_temp=True)
-            self.assertTrue(r2.get("pending") or r2.get("source") == "preview")
+            if r2.get("pending"):
+                ev, seq0 = _wait_preview_event(seq0)
+            else:
+                ev = r2
+            self.assertIsNone(ev.get("error"), ev)
+            self.assertTrue(ev.get("url"), ev)
+            self.assertEqual(ev.get("source"), "preview")
+
+            # 指定 output=0 + force_temp=True 同样不得把 formal.vrm 送去转换
+            r3 = backend.preview(fid, output=0, force_temp=True)
+            self.assertIsNone(r3.get("error"), r3)
+            self.assertEqual(r3.get("source"), "preview")
+
+            # 当前查看临时预览时，_tune_targets 优先把 preview_path 排在正式输出之前
+            with backend.lock:
+                tgts = backend._tune_targets(backend.files[fid])
+                pv_path = backend.files[fid]["preview_path"]
+            self.assertEqual(os.path.normcase(os.path.abspath(tgts[0])),
+                             os.path.normcase(os.path.abspath(pv_path)))
+
+            # 盘上改写规则文件后，不显式点重载，直接 preview(force_temp=True) 自动刷新 rules_sig 并重转
+            os.makedirs(self.server.RULES_DIR, exist_ok=True)
+            sig_before = backend.rules_sig
+            with open(os.path.join(self.server.RULES_DIR, "99_live.json"), "w", encoding="utf-8") as fh:
+                json.dump({"version": 1, "physics": {"policies": {"hair": {"drag": 0.72}}}}, fh)
+            r4 = backend.preview(fid, force_temp=True)
+            self.assertNotEqual(backend.rules_sig, sig_before)
+            if r4.get("pending"):
+                ev4, _ = _wait_preview_event(seq0)
+            else:
+                ev4 = r4
+            self.assertIsNone(ev4.get("error"), ev4)
+            self.assertTrue(ev4.get("url"), ev4)
         finally:
             backend.close()
 

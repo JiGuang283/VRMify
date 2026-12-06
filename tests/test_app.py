@@ -458,8 +458,8 @@ class WindowFallbackTest(unittest.TestCase):
         calls, made = [], []
         real_serve = server.serve
 
-        def serve(port=0):
-            r = real_serve(port)
+        def serve(port=0, **kw):
+            r = real_serve(port, **kw)
             made.append(r[0])
             return r
         with mock.patch.dict(sys.modules, {"webview": fake}), \
@@ -590,8 +590,8 @@ class WindowFallbackTest(unittest.TestCase):
         calls, made = [], []
         real_serve = server.serve
 
-        def serve(port=0):
-            r = real_serve(port)
+        def serve(port=0, **kw):
+            r = real_serve(port, **kw)
             made.append(r[0])
             return r
 

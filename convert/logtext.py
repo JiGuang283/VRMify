@@ -212,8 +212,6 @@ TEMPLATES = {
     "物理：模型不含物理刚体，已按骨骼名和骨架结构自动添加 %d 根摆动骨（头发、裙摆、袖子、飘带等）和 %d 个身体碰撞体":
         "Physics: the model has no rigid bodies, so {0} swaying bones (hair, skirts, sleeves, ribbons …) and "
         "{1} body colliders were added from the bone names and the skeleton",
-    "SpringBone：%d 条链（裙摆类 %d、头发等 %d）· 碰撞体 %d · 碰撞组 %d":
-        "SpringBone: {0} chains ({1} skirt-like, {2} hair and others) · {3} colliders · {4} collider groups",
     "SpringBone：%d 条链（%s）· 碰撞体 %d · 碰撞组 %d":
         "SpringBone: {0} chains ({1}) · {2} colliders · {3} collider groups",
     "裙摆 %d": "{0} skirt",
@@ -273,6 +271,8 @@ TEMPLATES = {
         "Expressions: skipped {0} pose-calibration bone morphs ({1}) to avoid polluting body meshes",
     # ---- 规则引擎
     "规则：%s 格式有误已跳过（%s）": "Rules: skipped invalid file {0} ({1})",
+    "规则：合并或编译自定义规则失败，已回退默认规则（%s）":
+        "Rules: failed to merge or compile custom rules, falling back to defaults ({0})",
     "规则：已应用 %d 个自定义规则（%s）": "Rules: applied {0} custom rule files ({1})",
     # ---- 材质 / 贴图
     "材质透明模式：不透明 %d · 裁剪（MASK）%d · 半透明（BLEND）%d":

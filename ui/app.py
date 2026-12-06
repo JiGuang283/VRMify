@@ -270,9 +270,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
 
     from ui import server
-    backend, srv, url = server.serve(a.port)
-    if a.rules_ui:
-        backend.rules_ui_flag = True
+    backend, srv, url = server.serve(a.port, rules_ui=a.rules_ui)
     if a.paths:
         backend.add_paths(a.paths)
 
