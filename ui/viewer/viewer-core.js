@@ -26,6 +26,24 @@ function gait(f, freq, thigh, knee, bob, armSwing) {
 // relaxed hand for the preview (degrees per segment, proximal → distal; thumb: metacarpal → distal)
 const RELAX = { Thumb: [12, 10, 8], Index: [10, 15, 10], Middle: [12, 18, 12], Ring: [15, 20, 13], Little: [18, 22, 15] };
 const THUMB_IN = 25;               // the thumb's first segment also turns in toward the index finger (rest: 45° out)
+const RELAX_ENTRIES = Object.entries(RELAX);
+const RELAX_SIDES = [['left', 1], ['right', -1]];
+const SEGS_THUMB = ['Metacarpal', 'Proximal', 'Distal'];
+const SEGS_OTHER = ['Proximal', 'Intermediate', 'Distal'];
+
+// Preallocated scratch math objects to avoid per-frame GC churn in hot 60fps loops
+const _V_DOWN = new THREE.Vector3(0, -1, 0);
+const _V_YAXIS = new THREE.Vector3();
+const _V_DIR = new THREE.Vector3();
+const _V_AX = new THREE.Vector3();
+const _V_TMP1 = new THREE.Vector3();
+const _V_TMP2 = new THREE.Vector3();
+const _V_D = new THREE.Vector3();
+const _V_U = new THREE.Vector3();
+const _V_V = new THREE.Vector3();
+const _Q_1 = new THREE.Quaternion();
+const _Q_2 = new THREE.Quaternion();
+const _Q_3 = new THREE.Quaternion();
 
 export const MOTIONS = {
   tpose: () => ({}),
@@ -50,8 +68,12 @@ export class Viewer {
     this.light = { az: 35, el: 40, intensity: 1.4, ambient: 0.6, shadow: true };
     this.onLoad = null;
     this._loadGen = 0;
+    this._dirty = true;
+    this._boneHover = -1;
+    this._rafId = 0;
+    this._disposed = false;
 
-    const r = this.renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+    const r = this.renderer = new THREE.WebGLRenderer({ antialias: true });
     r.setPixelRatio(pixelRatio || Math.min(2, window.devicePixelRatio || 1));
     r.shadowMap.enabled = true;
     r.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -69,6 +91,7 @@ export class Viewer {
     this.controls.enableDamping = true;
     this.controls.zoomToCursor = true;            // the wheel zooms toward the point under the pointer
     this.controls.minDistance = 0.03;
+    this.controls.addEventListener('change', () => this.markDirty());
     // double-click: that point of the model (or the bone under the pointer) becomes the orbit centre;
     // on the empty background it goes back to the last framing (resetView)
     r.domElement.addEventListener('dblclick', (e) => {
@@ -92,12 +115,50 @@ export class Viewer {
     this.loader = new GLTFLoader();
     this.loader.register((p) => new VRMLoaderPlugin(p));
 
-    new ResizeObserver(() => this.resize()).observe(container);
+    this._ro = new ResizeObserver(() => this.resize());
+    this._ro.observe(container);
     this.resize();
     this._fitShadow();
     this.clock = new THREE.Clock();
-    const tick = () => { requestAnimationFrame(tick); this._tick(); };
-    if (loop) tick();
+    this._onVisibility = () => {
+      if (!document.hidden) {
+        this.clock.getDelta();
+        this.markDirty();
+      }
+    };
+    if (loop) {
+      document.addEventListener('visibilitychange', this._onVisibility);
+      const tick = () => {
+        if (this._disposed) return;
+        this._rafId = requestAnimationFrame(tick);
+        this._tick();
+      };
+      this._rafId = requestAnimationFrame(tick);
+    }
+  }
+
+  markDirty() { this._dirty = true; }
+
+  get boneHover() { return this._boneHover; }
+  set boneHover(v) {
+    if (this._boneHover !== v) {
+      this._boneHover = v;
+      this.markDirty();
+    }
+  }
+
+  dispose() {
+    if (this._disposed) return;
+    this._disposed = true;
+    if (this._rafId) { cancelAnimationFrame(this._rafId); this._rafId = 0; }
+    if (this._onVisibility) document.removeEventListener('visibilitychange', this._onVisibility);
+    if (this._ro) { this._ro.disconnect(); this._ro = null; }
+    this.clear();
+    this.controls.dispose();
+    this.floor.geometry.dispose();
+    this.floor.material.dispose();
+    this.renderer.dispose();
+    this.renderer.domElement.remove();
   }
 
   resize() {
@@ -105,6 +166,7 @@ export class Viewer {
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    this.markDirty();
   }
 
   get loaded() { return !!this.vrm; }
@@ -142,7 +204,8 @@ export class Viewer {
     if (this._boneGfx) this.setBonesVisible(false, true);
     this.highlightChain(null);
     this._byNode = null;
-    this._boneList = null; this._bonePos = null; this.boneHover = -1;
+    this._boneList = null; this._bonePos = null; this._boneHover = -1;
+    this.markDirty();
   }
 
   _setModel(gltf, v, name) {
@@ -174,6 +237,7 @@ export class Viewer {
     if (this.springManager) this.springManager.reset();
     this.info = this._info(gltf, v);
     if (this.showBones) this.setBonesVisible(true);
+    this.markDirty();
     if (this.onLoad) this.onLoad(this.info);
   }
 
@@ -218,6 +282,7 @@ export class Viewer {
     const [pos, tgt] = presets[kind] || presets.body;
     this._focus = null;
     this.camera.position.set(...pos); this.controls.target.set(...tgt); this.controls.update();
+    this.markDirty();
   }
 
   // the point of the model under the pointer (client coordinates): a bone of the skeleton overlay when one is
@@ -239,6 +304,7 @@ export class Viewer {
   // move the orbit centre to p (world), keeping the viewing direction and distance; eased over ~0.3 s
   focusOn(p) {
     this._focus = { from: this.controls.target.clone(), to: p.clone(), t: 0 };
+    this.markDirty();
   }
 
   // the orbit centre onto a SpringBone chain (its joint nodes), a little closer when far away
@@ -265,9 +331,11 @@ export class Viewer {
     const f = this._focus;
     f.t = Math.min(1, f.t + dt / 0.3);
     const k = 1 - Math.pow(1 - f.t, 3);
-    const tgt = f.from.clone().lerp(f.to, k), d = tgt.clone().sub(this.controls.target);
-    this.controls.target.add(d);
-    this.camera.position.add(d);
+    _V_TMP1.copy(f.from).lerp(f.to, k);
+    _V_TMP2.copy(_V_TMP1).sub(this.controls.target);
+    this.controls.target.add(_V_TMP2);
+    this.camera.position.add(_V_TMP2);
+    this.markDirty();
     if (f.t >= 1) this._focus = null;
   }
 
@@ -282,6 +350,7 @@ export class Viewer {
     this.sun.intensity = L.intensity;
     this.ambient.intensity = L.ambient;
     this.sun.castShadow = !!L.shadow;
+    this.markDirty();
   }
 
   _fitShadow() {
@@ -294,20 +363,32 @@ export class Viewer {
     this.setLight({});
   }
 
-  setBackground(color) { this.scene.background = new THREE.Color(color); }
+  setBackground(color) { this.scene.background = new THREE.Color(color); this.markDirty(); }
 
   // ------------------------------------------------------------ motion --
-  setMotion(m) { if (MOTIONS[m]) { this.motion = m; this.t = 0; } }
-  setSpeed(s) { this.speed = s; }
-  setPaused(p) { this.paused = p; }
+  setMotion(m) {
+    if (MOTIONS[m]) {
+      this.motion = m; this.t = 0;
+      if (this.paused && this.vrm) { this._applyMotion(0); this.vrm.update(0); }
+      this.markDirty();
+    }
+  }
+  setSpeed(s) { this.speed = s; this.markDirty(); }
+  setPaused(p) {
+    this.paused = p;
+    if (!p) this.clock.getDelta();
+    this.markDirty();
+  }
   setSpring(on) {
     this.springOn = on;
     if (!this.vrm) return;
     this.vrm.springBoneManager = on ? this.springManager : undefined;
     if (on && this.springManager) this.springManager.reset();
+    this.markDirty();
   }
   resetPhysics() {
     if (this.springManager) this.springManager.reset();
+    this.markDirty();
   }
 
   // glTF node index → SpringBone joint (three-vrm keeps no spring/chain grouping, the file does)
@@ -333,6 +414,7 @@ export class Viewer {
       else if (p.enabled !== false && this._removedJoints.has(j)) { mgr.addJoint(j); this._removedJoints.delete(j); readded = true; }
     }
     if (readded) mgr.reset();
+    this.markDirty();
   }
 
   _applyMotion(f) {
@@ -358,29 +440,47 @@ export class Viewer {
   // arms down the hands would look stiff. Each segment bends toward the palm (−Y at rest) by RELAX degrees × k
   // (k follows the arms: 0 in T-pose). Axis = rest direction × down; s flips X/Z for VRM 0.x like set() above
   _relaxHands(n, s, k) {
-    const down = new THREE.Vector3(0, -1, 0), ax = new THREE.Vector3(), q = new THREE.Quaternion(), qi = new THREE.Quaternion();
-    for (const [side, sx] of [['left', 1], ['right', -1]]) {
-      qi.setFromAxisAngle(new THREE.Vector3(0, sx, 0), THREE.MathUtils.degToRad(THUMB_IN * k));
-      for (const [f, degs] of Object.entries(RELAX)) {
-        const dir = f === 'Thumb' ? new THREE.Vector3(sx, 0, 1).normalize() : new THREE.Vector3(sx, 0, 0);
-        ax.crossVectors(dir, down).normalize();
-        ax.set(ax.x * s, ax.y, ax.z * s);
-        (f === 'Thumb' ? ['Metacarpal', 'Proximal', 'Distal'] : ['Proximal', 'Intermediate', 'Distal']).forEach((seg, i) => {
-          const o = n(side + f + seg);
-          if (!o) return;
-          q.setFromAxisAngle(ax, THREE.MathUtils.degToRad(degs[i] * k));
-          o.quaternion.copy(f === 'Thumb' && i === 0 ? qi.clone().multiply(q) : q);
-        });
+    for (let si = 0; si < RELAX_SIDES.length; si++) {
+      const side = RELAX_SIDES[si][0], sx = RELAX_SIDES[si][1];
+      _V_YAXIS.set(0, sx, 0);
+      _Q_1.setFromAxisAngle(_V_YAXIS, THREE.MathUtils.degToRad(THUMB_IN * k));
+      for (let fi = 0; fi < RELAX_ENTRIES.length; fi++) {
+        const f = RELAX_ENTRIES[fi][0], degs = RELAX_ENTRIES[fi][1];
+        const isThumb = f === 'Thumb';
+        if (isThumb) _V_DIR.set(sx, 0, 1).normalize();
+        else _V_DIR.set(sx, 0, 0);
+        _V_AX.crossVectors(_V_DIR, _V_DOWN).normalize();
+        _V_AX.set(_V_AX.x * s, _V_AX.y, _V_AX.z * s);
+        const segs = isThumb ? SEGS_THUMB : SEGS_OTHER;
+        for (let i = 0; i < segs.length; i++) {
+          const o = n(side + f + segs[i]);
+          if (!o) continue;
+          _Q_2.setFromAxisAngle(_V_AX, THREE.MathUtils.degToRad(degs[i] * k));
+          if (isThumb && i === 0) {
+            _Q_3.copy(_Q_1).multiply(_Q_2);
+            o.quaternion.copy(_Q_3);
+          } else {
+            o.quaternion.copy(_Q_2);
+          }
+        }
       }
     }
   }
 
   // -------------------------------------------------------- expressions --
   setExpression(name, value) {
-    if (this.vrm && this.vrm.expressionManager) this.vrm.expressionManager.setValue(name, value);
+    if (this.vrm && this.vrm.expressionManager) {
+      this.vrm.expressionManager.setValue(name, value);
+      if (this.paused) this.vrm.update(0);
+      this.markDirty();
+    }
   }
   resetExpressions() {
-    if (this.vrm && this.vrm.expressionManager) this.vrm.expressionManager.resetValues();
+    if (this.vrm && this.vrm.expressionManager) {
+      this.vrm.expressionManager.resetValues();
+      if (this.paused) this.vrm.update(0);
+      this.markDirty();
+    }
   }
 
   // eye gaze preview: yaw / pitch in degrees as VRM lookAt takes them (±90 = the far end of the range).
@@ -394,9 +494,16 @@ export class Viewer {
     for (const [k, names] of Object.entries(maps)) {
       for (const n of names) ap[n].outputScale = ranges && ranges[k] != null ? ranges[k] : ap._origScale[n];
     }
-    if (yaw === null) { la.autoUpdate = true; ap.applyYawPitch(0, 0); return true; }
+    if (yaw === null) {
+      la.autoUpdate = true; ap.applyYawPitch(0, 0);
+      if (this.paused) this.vrm.update(0);
+      this.markDirty();
+      return true;
+    }
     la.autoUpdate = false;
     ap.applyYawPitch(yaw, pitch);
+    if (this.paused) this.vrm.update(0);
+    this.markDirty();
     return true;
   }
 
@@ -468,6 +575,7 @@ export class Viewer {
       this.scene.remove(this._chainGfx);
       this._chainGfx.traverse((o) => { o.geometry?.dispose(); o.material?.dispose(); });
       this._chainGfx = null;
+      this.markDirty();
     }
     const sb = this.vrm && this.gltf.parser.json.extensions?.VRMC_springBone;
     if (!nodes || !nodes.length || !sb) return;
@@ -522,28 +630,35 @@ export class Viewer {
     this._chain = { line, joints: js, items, caps };
     this.scene.add(g);
     this._updateChain();
+    this.markDirty();
   }
 
   _updateChain() {
-    const { line, joints, items, caps } = this._chain, p = new THREE.Vector3();
+    const { line, joints, items, caps } = this._chain;
     const lp = line.geometry.attributes.position;
-    joints.forEach((j, i) => { p.setFromMatrixPosition(j.obj.matrixWorld); lp.setXYZ(i, p.x, p.y, p.z); });
+    for (let i = 0; i < joints.length; i++) {
+      _V_TMP1.setFromMatrixPosition(joints[i].obj.matrixWorld);
+      lp.setXYZ(i, _V_TMP1.x, _V_TMP1.y, _V_TMP1.z);
+    }
     lp.needsUpdate = true;
-    for (const it of items) {
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
       it.mesh.position.copy(it.offset).applyMatrix4(it.obj.matrixWorld);
       it.mesh.scale.setScalar(it.r);
     }
     // capsule sides: four lines between the end balls, offset by the radius across the axis
-    const d = new THREE.Vector3(), u = new THREE.Vector3(), v = new THREE.Vector3();
-    for (const c of caps) {
+    for (let i = 0; i < caps.length; i++) {
+      const c = caps[i];
       const A = c.a.mesh.position, B = c.b.mesh.position, r = c.a.r, cp = c.line.geometry.attributes.position;
-      d.subVectors(B, A).normalize();
-      u.set(Math.abs(d.y) < 0.9 ? 0 : 1, Math.abs(d.y) < 0.9 ? 1 : 0, 0).cross(d).normalize();
-      v.crossVectors(d, u);
-      [u, v, u.clone().negate(), v.clone().negate()].forEach((w, k) => {
-        cp.setXYZ(k * 2, A.x + w.x * r, A.y + w.y * r, A.z + w.z * r);
-        cp.setXYZ(k * 2 + 1, B.x + w.x * r, B.y + w.y * r, B.z + w.z * r);
-      });
+      _V_D.subVectors(B, A).normalize();
+      _V_U.set(Math.abs(_V_D.y) < 0.9 ? 0 : 1, Math.abs(_V_D.y) < 0.9 ? 1 : 0, 0).cross(_V_D).normalize();
+      _V_V.crossVectors(_V_D, _V_U);
+      const ux = _V_U.x * r, uy = _V_U.y * r, uz = _V_U.z * r;
+      const vx = _V_V.x * r, vy = _V_V.y * r, vz = _V_V.z * r;
+      cp.setXYZ(0, A.x + ux, A.y + uy, A.z + uz); cp.setXYZ(1, B.x + ux, B.y + uy, B.z + uz);
+      cp.setXYZ(2, A.x + vx, A.y + vy, A.z + vz); cp.setXYZ(3, B.x + vx, B.y + vy, B.z + vz);
+      cp.setXYZ(4, A.x - ux, A.y - uy, A.z - uz); cp.setXYZ(5, B.x - ux, B.y - uy, B.z - uz);
+      cp.setXYZ(6, A.x - vx, A.y - vy, A.z - vz); cp.setXYZ(7, B.x - vx, B.y - vy, B.z - vz);
       cp.needsUpdate = true;
     }
   }
@@ -558,7 +673,7 @@ export class Viewer {
   // skeleton overlay: a line to the parent and a dot per bone, coloured by role, drawn over the model
   setBonesVisible(on, keep = false) {
     if (!keep) this.showBones = on;
-    if (this._boneGfx) { this.scene.remove(this._boneGfx); this._boneGfx.traverse((o) => { o.geometry?.dispose(); o.material?.dispose(); }); this._boneGfx = null; }
+    if (this._boneGfx) { this.scene.remove(this._boneGfx); this._boneGfx.traverse((o) => { o.geometry?.dispose(); o.material?.dispose(); }); this._boneGfx = null; this.markDirty(); }
     if (!on || !this.loaded) return;
     const list = this.bones(), n = list.length;
     const col = (k) => new THREE.Color(BONE_COLORS[k]);
@@ -585,37 +700,42 @@ export class Viewer {
     this._boneGfx = g;
     this.scene.add(g);
     this._updateBones();
+    this.markDirty();
   }
 
   _updateBones() {
     const g = this._boneGfx;
     if (!g) return;
     const list = this.bones(), [ls, ds, hp] = g.children;
-    const lp = ls.geometry.attributes.position, dp = ds.geometry.attributes.position, v = new THREE.Vector3();
+    const lp = ls.geometry.attributes.position, dp = ds.geometry.attributes.position;
     this._bonePos = this._bonePos || list.map(() => new THREE.Vector3());
-    list.forEach((b, i) => this._bonePos[i].setFromMatrixPosition(b.obj.matrixWorld));
-    list.forEach((b, i) => {
-      const p = this._bonePos[i], q = b.parent >= 0 ? this._bonePos[b.parent] : p;
+    for (let i = 0; i < list.length; i++) this._bonePos[i].setFromMatrixPosition(list[i].obj.matrixWorld);
+    for (let i = 0; i < list.length; i++) {
+      const b = list[i], p = this._bonePos[i], q = b.parent >= 0 ? this._bonePos[b.parent] : p;
       dp.setXYZ(i, p.x, p.y, p.z);
       lp.setXYZ(i * 2, p.x, p.y, p.z); lp.setXYZ(i * 2 + 1, q.x, q.y, q.z);
-    });
+    }
     lp.needsUpdate = dp.needsUpdate = true;
-    hp.visible = this.boneHover != null && this.boneHover >= 0;
-    if (hp.visible) { v.copy(this._bonePos[this.boneHover]); hp.geometry.attributes.position.setXYZ(0, v.x, v.y, v.z); hp.geometry.attributes.position.needsUpdate = true; }
+    hp.visible = this._boneHover != null && this._boneHover >= 0;
+    if (hp.visible) {
+      const bp = this._bonePos[this._boneHover];
+      hp.geometry.attributes.position.setXYZ(0, bp.x, bp.y, bp.z);
+      hp.geometry.attributes.position.needsUpdate = true;
+    }
   }
 
   // bone under the pointer (client coordinates), within `px` pixels → { index, name, kind, parent } or null;
   // highlights it in the overlay
   boneAt(x, y, px = 10) {
     if (!this._boneGfx || !this._bonePos) return null;
-    const r = this.renderer.domElement.getBoundingClientRect(), v = new THREE.Vector3();
+    const r = this.renderer.domElement.getBoundingClientRect();
     let best = -1, bd = px * px, bz = Infinity;
-    this._bonePos.forEach((p, i) => {
-      v.copy(p).project(this.camera);
-      if (v.z > 1) return;
-      const dx = (v.x + 1) / 2 * r.width + r.left - x, dy = (1 - v.y) / 2 * r.height + r.top - y, d = dx * dx + dy * dy;
-      if (d < bd - 1e-6 || (Math.abs(d - bd) < 1e-6 && v.z < bz)) { best = i; bd = d; bz = v.z; }
-    });
+    for (let i = 0; i < this._bonePos.length; i++) {
+      _V_TMP1.copy(this._bonePos[i]).project(this.camera);
+      if (_V_TMP1.z > 1) continue;
+      const dx = (_V_TMP1.x + 1) / 2 * r.width + r.left - x, dy = (1 - _V_TMP1.y) / 2 * r.height + r.top - y, d = dx * dx + dy * dy;
+      if (d < bd - 1e-6 || (Math.abs(d - bd) < 1e-6 && _V_TMP1.z < bz)) { best = i; bd = d; bz = _V_TMP1.z; }
+    }
     this.boneHover = best;
     if (best < 0) return null;
     const list = this.bones(), b = list[best];
@@ -639,6 +759,8 @@ export class Viewer {
   // --------------------------------------------------------------- loop --
   _tick() {
     const dt = Math.min(0.1, this.clock.getDelta());
+    if (document.hidden) return;
+    let needRender = this._dirty;
     if (this.vrm && !this.paused) {
       // motion advances on a 60 Hz grid (like the QA harness); physics steps with real time
       this.acc += dt * this.speed * 60;
@@ -647,9 +769,15 @@ export class Viewer {
       this.t += steps;
       this._applyMotion(this.t);
       this.vrm.update(dt * this.speed);
+      needRender = true;
     }
-    if (this._focus) this._stepFocus(dt);
-    this.controls.update();
+    if (this._focus) {
+      this._stepFocus(dt);
+      needRender = true;
+    }
+    if (this.controls.update()) needRender = true;
+    if (!needRender) return;
+    this._dirty = false;
     if (this._boneGfx || this._chainGfx) this.scene.updateMatrixWorld();
     if (this._boneGfx) this._updateBones();
     if (this._chainGfx) this._updateChain();

@@ -1,7 +1,7 @@
 // 3D preview (viewer-core.js), its toolbar and the side column (light / expressions / tune / info).
 import { BONE_COLORS, Viewer } from '/viewer/viewer-core.js';
 import { $, S, api, errText, esc, t, toast } from './core.js';
-import { renderFiles } from './files.js';
+import { renderFile } from './files.js';
 import { flushOpts, previewOptsSig } from './options.js';
 import { T, leaveTune, loadTune, modelOf, springParams } from './tune.js';
 
@@ -55,7 +55,8 @@ function modelForRequest(id, o) {
 export async function previewFile(id, opts) {
   const o = typeof opts === 'number' ? { output: opts } : (opts || {});
   if (!leaveTune(id, modelForRequest(id, o))) return;
-  const sameFile = (id === S.current);
+  const prev = S.current;
+  const sameFile = (id === prev);
   S.current = id;
   if (!sameFile) {
     S.pv = { fid: id, member: o.member ?? null, source: null, model: null, optsSig: null, stale: false };
@@ -63,7 +64,8 @@ export async function previewFile(id, opts) {
   } else if (o.member !== undefined) {
     S.pv.member = o.member;
   }
-  renderFiles();
+  if (!sameFile && prev) renderFile(prev);
+  renderFile(id);
   // the tune panel opens with the preview once there is a VRM to tune, unless another panel is open
   if (!openPanel()) S.autoTune = true;
   if (!sameFile) loadTune();
@@ -125,7 +127,7 @@ export async function loadModel(url, name, keepView, meta) {
     $('pvTitle').textContent = name;
     $('pvTitle').title = name;
     syncPreviewBar();
-    renderFiles();
+    if (S.current) renderFile(S.current);
     if (!T.dirty) loadTune();         // the Tune panel shows the model on screen (an archive can hold several)
   } catch (e) {
     if (seq !== loadSeq) return;

@@ -300,13 +300,13 @@ def extract_zip(path, dest, password=None, log=None):
         if not rel.lower().endswith(".pmx"):
             continue
         try:
-            m = pmxio.read_pmx(os.path.join(dest, *rel.split("/")))
+            name, textures = pmxio.read_pmx_textures(os.path.join(dest, *rel.split("/")))
         except Exception:  # noqa: BLE001  读不了就不纠正
             continue
         base = rel.rsplit("/", 1)[0] + "/" if "/" in rel else ""
-        for t in m["textures"]:
+        for t in textures:
             wanted.add((base + "/".join(_safe_parts(t))).lower())
-        pmx_names[rel] = (m.get("name") or "").strip()
+        pmx_names[rel] = (name or "").strip()
     for rel, cands in entries:
         if len(cands) < 2:
             continue
@@ -556,7 +556,8 @@ def _convert_each(tasks, names, sizes, opts, log, where):
     keyed = [(i,) + tuple(t) for i, t in enumerate(tasks)]
     if jobs > 1:
         log("%s共有 %d 个模型，并行转换 %d 个" % (where, len(tasks), jobs), "info")
-        results = parallel.run(keyed, jobs, lambda i: (lambda m, t=None: log("[%s] %s" % (names[i], m), t)))
+        results = parallel.run(keyed, jobs, lambda i: (lambda m, t=None: log("[%s] %s" % (names[i], m), t)),
+                               weights={i: sizes[i] for i in range(len(sizes))})
     else:
         results = {}
         for i, func, args, kw in keyed:
@@ -608,9 +609,21 @@ def pmx_to_vrm(pmx, out_dir, opts, log, name=None, edits=None, **known):
     return out
 
 
-def convert_file(path, opts=None, log=None, out_dir=None, edits=None, password=None):
+def _usable_extracted(extracted):
+    """校验调用方透传的预览解压缓存是否完整可用。"""
+    if not extracted or not isinstance(extracted, dict):
+        return False
+    d = extracted.get("dir")
+    members = extracted.get("members")
+    if not d or not os.path.isdir(d) or not members:
+        return False
+    return all(isinstance(m, dict) and m.get("path") and os.path.isfile(m["path"]) for m in members)
+
+
+def convert_file(path, opts=None, log=None, out_dir=None, edits=None, password=None, extracted=None):
     """转换一个文件，返回输出文件列表。out_dir 不给时按 opts["output"] 决定；
-    edits：这个文件在界面里的调整（vrm_edit），套到每个输出的 VRM 上；password：加密压缩包密码。"""
+    edits：这个文件在界面里的调整（vrm_edit），套到每个输出的 VRM 上；password：加密压缩包密码；
+    extracted：可选的已解压容器缓存 {"dir", "members"}（预览阶段已解压且持有租约时复用，免二次解压）。"""
     opts = merged(opts)
     log = log or (lambda m, t=None: None)
     kind = classify(path)
@@ -620,8 +633,8 @@ def convert_file(path, opts=None, log=None, out_dir=None, edits=None, password=N
     log("→ %s" % os.path.basename(path), "head")
     log("输出目录：%s" % out_dir, "info")
     if kind in ARCHIVES:
-        return _convert_archive(path, kind, out_dir, opts, log, edits, password=password)
-    return _convert_model(path, kind, out_dir, opts, log, edits)
+        return _convert_archive(path, kind, out_dir, opts, log, edits, password=password, extracted=extracted)
+    return _convert_model(path, kind, out_dir, opts, log, edits, extracted=extracted)
 
 
 def extract_archive(path, kind, dest, log=None, password=None):
@@ -685,7 +698,15 @@ def convert_member(member, out_dir, opts=None, log=None, edits=None):
     return _convert_inner(member["path"], member["rel"], out_dir, opts, log, edits=edits, name=member.get("name"))
 
 
-def _convert_archive(path, kind, out_dir, opts, log, edits=None, password=None):
+def _convert_archive(path, kind, out_dir, opts, log, edits=None, password=None, extracted=None):
+    if _usable_extracted(extracted):
+        base = extracted["dir"]
+        members = extracted["members"]
+        log("复用已解压的预览缓存（%d 个模型）" % len(members), "info")
+        each = dict(opts, jobs=1) if opts["target"] == "pmx" else opts
+        return _convert_each([(_convert_inner, (m["path"], os.path.relpath(m["path"], base), out_dir, opts),
+                               {"edits": edits, "name": m["name"]}) for m in members],
+                             [m["name"] for m in members], [m["size"] for m in members], each, log, "压缩包中")
     tmp = tempfile.mkdtemp(prefix="vrmify_%s_" % kind)
     try:
         _, members = scan_container(path, kind, tmp, log, password=password)
@@ -728,7 +749,7 @@ def _build_other(path, kind, opts, log, name):
     raise ValueError("不支持的输入：%s" % kind)
 
 
-def _convert_model(path, kind, out_dir, opts, log, edits=None, name=None):
+def _convert_model(path, kind, out_dir, opts, log, edits=None, name=None, extracted=None):
     """name：转 VRM 时的输出名（不给时用文件名；unitypackage 里的几个模型各用各的文件名）。"""
     if kind == "pmx":
         return _to_vrm(path, out_dir, opts, log, name=name, edits=edits)
@@ -739,6 +760,10 @@ def _convert_model(path, kind, out_dir, opts, log, edits=None, name=None):
         return pmxs
     # 转 VRM 时内存直通，不写临时 PMX 和临时贴图目录，输出目录只留 VRM
     if kind in ("fbx", "unitypackage"):
+        if kind == "unitypackage" and _usable_extracted(extracted):
+            fbxs = [m["path"] for m in extracted["members"]]
+            log("复用已解压的预览缓存（%d 个模型）" % len(fbxs), "info")
+            return _fbxs_to_vrm(fbxs, out_dir, opts, log, edits, name=None)
         fbxs, dest = _unpack_fbxs(path, log) if kind == "unitypackage" else ([path], None)
         try:
             return _fbxs_to_vrm(fbxs, out_dir, opts, log, edits, name=name if kind == "fbx" else None)

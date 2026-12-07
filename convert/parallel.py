@@ -194,8 +194,12 @@ def _call(key, func, args, kwargs):
     return out
 
 
-def run(tasks, jobs, log_for, start=None, done=None, should_stop=None):
-    """→ {key: (成功?, 结果 或 (错误摘要, 完整 traceback))}。should_stop() 为真后不再开始新任务。"""
+def run(tasks, jobs, log_for, start=None, done=None, should_stop=None, weights=None):
+    """→ {key: (成功?, 结果 或 (错误摘要, 完整 traceback))}。should_stop() 为真后不再开始新任务。
+
+    weights：可选的 {key: 预估工作量/文件体积} 字典或与 tasks 等长的序列；给出时按 LPT（最大任务优先）
+    降序投递到进程池，避免大任务排在队尾造成多核空等（同权保持原顺序，结果仍按 key 索引返回）。
+    """
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
     finished = {key: threading.Event() for key, *_ in tasks}
@@ -217,7 +221,14 @@ def run(tasks, jobs, log_for, start=None, done=None, should_stop=None):
     th = threading.Thread(target=pump, daemon=True)
     th.start()
     by_key = {t[0]: t for t in tasks}
-    results, pending, running, started = {}, list(tasks), {}, set()
+    pending = list(tasks)
+    if weights is not None and len(pending) > 1:
+        if isinstance(weights, dict):
+            pending.sort(key=lambda t: -(weights.get(t[0]) or 0))
+        else:
+            w_by_key = {t[0]: (w or 0) for t, w in zip(tasks, weights)}
+            pending.sort(key=lambda t: -w_by_key.get(t[0], 0))
+    results, running, started = {}, {}, set()
     broken = False
     try:
         with cf.ProcessPoolExecutor(max_workers=jobs, mp_context=ctx, initializer=_init, initargs=(q,)) as ex:

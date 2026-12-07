@@ -717,6 +717,7 @@ def convert(path, out_path, scale_mode="mmd", log=None, name=None,
     """XPS / XNALara → PMX。返回统计 dict。"""
     _l = log or _log_default
     out_dir = os.path.dirname(os.path.abspath(out_path))
+    os.makedirs(out_dir, exist_ok=True)
     tex_dir = os.path.join(out_dir, "textures")
     model, meta = build_model(
         path, scale_mode=scale_mode, log=_l, name=name,

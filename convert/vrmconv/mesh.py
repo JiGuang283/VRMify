@@ -9,21 +9,41 @@ from formats import vrmio
 def _weights_of(v, nb, alias):
     """一个顶点的 [(PMX 骨, 权重)]（见 vertex_weights）。"""
     wt = v["wtype"]
-    bs = [x for x in v["wbones"] if 0 <= x < nb]
-    if not bs:
-        bs = [0]
+    wb_raw = v["wbones"]
     if wt == 0:
-        return [(alias.get(bs[0], bs[0]), 1.0)]
-    if wt in (1, 3):                 # BDEF2 / SDEF（SDEF 退化成线性混合）
+        if wb_raw and 0 <= wb_raw[0] < nb:
+            b0 = wb_raw[0]
+        else:
+            b0 = 0
+            for x in wb_raw:
+                if 0 <= x < nb:
+                    b0 = x
+                    break
+        if alias:
+            b0 = alias.get(b0, b0)
+        return [(b0, 1.0)]
+    if wt == 1 or wt == 3:                 # BDEF2 / SDEF（SDEF 退化成线性混合）
         # 和下面的通用算法结果完全相同，只是不建字典、不排序（顶点大多是这种）
-        w0 = v["wweights"][0] if v["wweights"] else 1.0
-        a = alias.get(bs[0], bs[0])
-        b = bs[1] if len(bs) > 1 else bs[0]
-        b = alias.get(b, b)
-        wa, wb = max(0.0, w0), max(0.0, 1.0 - w0)
+        if len(wb_raw) >= 2 and 0 <= wb_raw[0] < nb and 0 <= wb_raw[1] < nb:
+            a, b = wb_raw[0], wb_raw[1]
+        else:
+            bs = [x for x in wb_raw if 0 <= x < nb]
+            if not bs:
+                a = b = 0
+            else:
+                a = bs[0]
+                b = bs[1] if len(bs) > 1 else a
+        if alias:
+            a = alias.get(a, a)
+            b = alias.get(b, b)
+        ww = v["wweights"]
+        w0 = ww[0] if ww else 1.0
+        wa = w0 if w0 > 0.0 else 0.0
+        wb = 1.0 - w0
+        if wb <= 0.0:
+            wb = 0.0
         if a == b:
-            tot = wa + wb
-            return [(a, 1.0 if tot <= 1e-9 else tot / tot)]
+            return [(a, 1.0)]
         if wb > wa:
             a, b, wa, wb = b, a, wb, wa
         tot = wa + wb
@@ -31,18 +51,93 @@ def _weights_of(v, nb, alias):
             return [(a, 1.0)]
         return [(a, wa / tot), (b, wb / tot)]
     # BDEF4 / QDEF
-    ws = list(v["wweights"]) + [0.0] * 4
-    wl = [(bs[k] if k < len(bs) else bs[0], ws[k]) for k in range(4)]
-    if sum(x[1] for x in wl) <= 1e-9:
-        wl = [(bs[0], 1.0)]
-    acc = {}
-    for b_, w in wl:
-        b_ = alias.get(b_, b_)
-        acc[b_] = acc.get(b_, 0.0) + max(0.0, w)
+    ww = v["wweights"]
+    if (len(wb_raw) >= 4 and len(ww) >= 4
+            and 0 <= wb_raw[0] < nb and 0 <= wb_raw[1] < nb
+            and 0 <= wb_raw[2] < nb and 0 <= wb_raw[3] < nb):
+        b0, b1, b2, b3 = wb_raw[0], wb_raw[1], wb_raw[2], wb_raw[3]
+        w0, w1, w2, w3 = ww[0], ww[1], ww[2], ww[3]
+        if sum((w0, w1, w2, w3)) <= 1e-9:
+            if alias:
+                b0 = alias.get(b0, b0)
+            return [(b0, 1.0)]
+        if alias:
+            ag = alias.get
+            b0 = ag(b0, b0)
+            b1 = ag(b1, b1)
+            b2 = ag(b2, b2)
+            b3 = ag(b3, b3)
+        if w0 <= 0.0:
+            w0 = 0.0
+        if w1 <= 0.0:
+            w1 = 0.0
+        if w2 <= 0.0:
+            w2 = 0.0
+        if w3 <= 0.0:
+            w3 = 0.0
+        if b0 != b1 and b0 != b2 and b0 != b3 and b1 != b2 and b1 != b3 and b2 != b3:
+            # 稳定 4 元素降序插入排序（用 sum(tuple) 保持与 Python 3.12 sum() 逐比特一致）
+            if w1 > w0:
+                b0, w0, b1, w1 = b1, w1, b0, w0
+            if w2 > w1:
+                b1, w1, b2, w2 = b2, w2, b1, w1
+                if w1 > w0:
+                    b0, w0, b1, w1 = b1, w1, b0, w0
+            if w3 > w2:
+                b2, w2, b3, w3 = b3, w3, b2, w2
+                if w2 > w1:
+                    b1, w1, b2, w2 = b2, w2, b1, w1
+                    if w1 > w0:
+                        b0, w0, b1, w1 = b1, w1, b0, w0
+            tot = sum((w0, w1, w2, w3))
+            if tot <= 1e-9:
+                return [(b0, 1.0)]
+            return [(b0, w0 / tot), (b1, w1 / tot), (b2, w2 / tot), (b3, w3 / tot)]
+        acc = {b0: w0}
+        acc[b1] = acc.get(b1, 0.0) + w1
+        acc[b2] = acc.get(b2, 0.0) + w2
+        acc[b3] = acc.get(b3, 0.0) + w3
+        nacc = len(acc)
+        if nacc == 1:
+            return [(b0, 1.0)]
+        if nacc == 2:
+            (ka, va), (kb, vb) = acc.items()
+            if vb > va:
+                ka, va, kb, vb = kb, vb, ka, va
+            tot = va + vb
+            return [(ka, 1.0)] if tot <= 1e-9 else [(ka, va / tot), (kb, vb / tot)]
+        (ka, va), (kb, vb), (kc, vc) = acc.items()
+        if vb > va:
+            ka, va, kb, vb = kb, vb, ka, va
+        if vc > vb:
+            kb, vb, kc, vc = kc, vc, kb, vb
+            if vb > va:
+                ka, va, kb, vb = kb, vb, ka, va
+        tot = sum((va, vb, vc))
+        return [(ka, 1.0)] if tot <= 1e-9 else [(ka, va / tot), (kb, vb / tot), (kc, vc / tot)]
+    else:
+        bs = [x for x in wb_raw if 0 <= x < nb]
+        if not bs:
+            bs = [0]
+        ws = list(ww) + [0.0] * 4
+        nbs = len(bs)
+        wl = [(bs[k] if k < nbs else bs[0], ws[k]) for k in range(4)]
+        if wl[0][1] + wl[1][1] + wl[2][1] + wl[3][1] <= 1e-9:
+            wl = [(bs[0], 1.0)]
+        acc = {}
+        if alias:
+            ag = alias.get
+            for b_, w in wl:
+                b_ = ag(b_, b_)
+                acc[b_] = acc.get(b_, 0.0) + (w if w > 0.0 else 0.0)
+        else:
+            for b_, w in wl:
+                acc[b_] = acc.get(b_, 0.0) + (w if w > 0.0 else 0.0)
+        b0 = bs[0]
     wl = sorted(acc.items(), key=lambda x: -x[1])[:4]
     tot = sum(w for _, w in wl)
     if tot <= 1e-9:
-        return [(wl[0][0] if wl else bs[0], 1.0)]
+        return [(wl[0][0] if wl else b0, 1.0)]
     return [(b_, w / tot) for b_, w in wl]
 
 
@@ -57,11 +152,110 @@ def vertex_weights(verts, nb, alias, base=None):
     if base is not None and 0 not in alias:          # 没有有效骨的顶点算到骨 0 上
         if not alias:
             return base
-        keys = set(alias)
         out = list(base)
         for i, v in enumerate(verts):
-            if not keys.isdisjoint(v["wbones"]):
-                out[i] = _weights_of(v, nb, alias)
+            for b in v["wbones"]:
+                if b in alias:
+                    out[i] = _weights_of(v, nb, alias)
+                    break
+        return out
+    if not alias:
+        out = []
+        app = out.append
+        fsum = sum
+        for v in verts:
+            wt = v["wtype"]
+            wb_raw = v["wbones"]
+            if wt == 2 or wt == 4:
+                ww = v["wweights"]
+                if (len(wb_raw) >= 4 and len(ww) >= 4
+                        and 0 <= wb_raw[0] < nb and 0 <= wb_raw[1] < nb
+                        and 0 <= wb_raw[2] < nb and 0 <= wb_raw[3] < nb):
+                    b0, b1, b2, b3 = wb_raw[0], wb_raw[1], wb_raw[2], wb_raw[3]
+                    w0, w1, w2, w3 = ww[0], ww[1], ww[2], ww[3]
+                    if fsum((w0, w1, w2, w3)) <= 1e-9:
+                        app([(b0, 1.0)])
+                        continue
+                    if w0 <= 0.0:
+                        w0 = 0.0
+                    if w1 <= 0.0:
+                        w1 = 0.0
+                    if w2 <= 0.0:
+                        w2 = 0.0
+                    if w3 <= 0.0:
+                        w3 = 0.0
+                    if b0 != b1 and b0 != b2 and b0 != b3 and b1 != b2 and b1 != b3 and b2 != b3:
+                        if w1 > w0:
+                            b0, w0, b1, w1 = b1, w1, b0, w0
+                        if w2 > w1:
+                            b1, w1, b2, w2 = b2, w2, b1, w1
+                            if w1 > w0:
+                                b0, w0, b1, w1 = b1, w1, b0, w0
+                        if w3 > w2:
+                            b2, w2, b3, w3 = b3, w3, b2, w2
+                            if w2 > w1:
+                                b1, w1, b2, w2 = b2, w2, b1, w1
+                                if w1 > w0:
+                                    b0, w0, b1, w1 = b1, w1, b0, w0
+                        tot = fsum((w0, w1, w2, w3))
+                        if tot <= 1e-9:
+                            app([(b0, 1.0)])
+                        else:
+                            app([(b0, w0 / tot), (b1, w1 / tot), (b2, w2 / tot), (b3, w3 / tot)])
+                    else:
+                        acc = {b0: w0}
+                        acc[b1] = acc.get(b1, 0.0) + w1
+                        acc[b2] = acc.get(b2, 0.0) + w2
+                        acc[b3] = acc.get(b3, 0.0) + w3
+                        nacc = len(acc)
+                        if nacc == 1:
+                            app([(b0, 1.0)])
+                        elif nacc == 2:
+                            (ka, va), (kb, vb) = acc.items()
+                            if vb > va:
+                                ka, va, kb, vb = kb, vb, ka, va
+                            tot = va + vb
+                            app([(ka, 1.0)] if tot <= 1e-9 else [(ka, va / tot), (kb, vb / tot)])
+                        else:
+                            (ka, va), (kb, vb), (kc, vc) = acc.items()
+                            if vb > va:
+                                ka, va, kb, vb = kb, vb, ka, va
+                            if vc > vb:
+                                kb, vb, kc, vc = kc, vc, kb, vb
+                                if vb > va:
+                                    ka, va, kb, vb = kb, vb, ka, va
+                            tot = fsum((va, vb, vc))
+                            app([(ka, 1.0)] if tot <= 1e-9 else [(ka, va / tot), (kb, vb / tot), (kc, vc / tot)])
+                else:
+                    app(_weights_of(v, nb, alias))
+            elif wt == 1 or wt == 3:
+                if len(wb_raw) >= 2 and 0 <= wb_raw[0] < nb and 0 <= wb_raw[1] < nb:
+                    a, b = wb_raw[0], wb_raw[1]
+                    ww = v["wweights"]
+                    w0 = ww[0] if ww else 1.0
+                    wa = w0 if w0 > 0.0 else 0.0
+                    wb = 1.0 - w0
+                    if wb <= 0.0:
+                        wb = 0.0
+                    if a == b:
+                        app([(a, 1.0)])
+                    else:
+                        if wb > wa:
+                            a, b, wa, wb = b, a, wb, wa
+                        tot = wa + wb
+                        if tot <= 1e-9:
+                            app([(a, 1.0)])
+                        else:
+                            app([(a, wa / tot), (b, wb / tot)])
+                else:
+                    app(_weights_of(v, nb, alias))
+            elif wt == 0:
+                if wb_raw and 0 <= wb_raw[0] < nb:
+                    app([(wb_raw[0], 1.0)])
+                else:
+                    app(_weights_of(v, nb, alias))
+            else:
+                app(_weights_of(v, nb, alias))
         return out
     return [_weights_of(v, nb, alias) for v in verts]
 
@@ -85,45 +279,164 @@ def mirror_mismatches(verts, raw_weights, vweights, human, min_count=20):
                 part[b] = s[len(side):]
     if not part:
         return []
+    part_get = part.get
+    rnd = round
 
-    def key(x, y, z):
-        return (round(x, 3), round(y, 3), round(z, 3))
-
-    def dom(wl):
-        return max(wl, key=lambda t: t[1])
-
-    def on(wl, p):
-        return sum(w for b, w in wl if part.get(b) == p)
-
-    left = {key(*v["pos"]): i for i, v in enumerate(verts) if v["pos"][0] > 1e-4}
-    groups = {}
+    # 先筛右侧四肢主权重顶点并记录查询键与包围盒，避免对 80% 非四肢顶点做 round()
+    right_cands = []
+    need_keys = set()
+    xmin = ymin = zmin = 1e30
+    xmax = ymax = zmax = -1e30
     for i, v in enumerate(verts):
         x, y, z = v["pos"]
         if x >= -1e-4:
             continue
-        j = left.get(key(-x, y, z))
+        vw = vweights[i]
+        n = len(vw)
+        if n == 1:
+            br, wr = vw[0]
+        elif n == 2:
+            br, wr = vw[0] if vw[0][1] >= vw[1][1] else vw[1]
+        else:
+            br, wr = vw[0]
+            for tb, tw in vw[1:]:
+                if tw > wr:
+                    br, wr = tb, tw
+        if wr < 0.5:
+            continue
+        pr = part_get(br)
+        if not pr:
+            continue
+        mx = -x
+        if mx < xmin:
+            xmin = mx
+        if mx > xmax:
+            xmax = mx
+        if y < ymin:
+            ymin = y
+        if y > ymax:
+            ymax = y
+        if z < zmin:
+            zmin = z
+        if z > zmax:
+            zmax = z
+        k = (rnd(mx, 3), rnd(y, 3), rnd(z, 3))
+        right_cands.append((i, pr, k))
+        need_keys.add(k)
+    if not right_cands:
+        return []
+
+    # 包围盒加 0.002 裕量后只索引命中 need_keys 的左侧顶点（保留与原逻辑一致的最后覆盖语义）
+    xmin -= 0.002
+    xmax += 0.002
+    ymin -= 0.002
+    ymax += 0.002
+    zmin -= 0.002
+    zmax += 0.002
+    left = {}
+    for j, v in enumerate(verts):
+        x, y, z = v["pos"]
+        if x <= 1e-4 or x < xmin or x > xmax or y < ymin or y > ymax or z < zmin or z > zmax:
+            continue
+        k = (rnd(x, 3), rnd(y, 3), rnd(z, 3))
+        if k in need_keys:
+            left[k] = j
+
+    groups = {}
+    left_get = left.get
+    for i, pr, k in right_cands:
+        j = left_get(k)
         if j is None:
             continue
-        (br, wr), (bl, wl) = dom(vweights[i]), dom(vweights[j])
-        pr, pl = part.get(br), part.get(bl)
-        if not pr or not pl or pr == pl or wr < 0.5 or wl < 0.5:
+        vwj = vweights[j]
+        n = len(vwj)
+        if n == 1:
+            bl, wl = vwj[0]
+        elif n == 2:
+            bl, wl = vwj[0] if vwj[0][1] >= vwj[1][1] else vwj[1]
+        else:
+            bl, wl = vwj[0]
+            for tb, tw in vwj[1:]:
+                if tw > wl:
+                    bl, wl = tb, tw
+        if wl < 0.5:
             continue
-        if on(vweights[i], pl) >= 0.2 or on(vweights[j], pr) >= 0.2:
+        pl = part_get(bl)
+        if not pl or pr == pl:
             continue
-        k = (dom(raw_weights[i])[0], pr, dom(raw_weights[j])[0], pl)
-        groups[k] = groups.get(k, 0) + 1
+        # 检查两边是否几乎不挂对面部位（< 0.2）
+        s_i = 0.0
+        for b, w in vweights[i]:
+            if part_get(b) == pl:
+                s_i += w
+        if s_i >= 0.2:
+            continue
+        s_j = 0.0
+        for b, w in vwj:
+            if part_get(b) == pr:
+                s_j += w
+        if s_j >= 0.2:
+            continue
+        rwi = raw_weights[i]
+        nr = len(rwi)
+        if nr == 1:
+            rb = rwi[0][0]
+        elif nr == 2:
+            rb = rwi[0][0] if rwi[0][1] >= rwi[1][1] else rwi[1][0]
+        else:
+            rb, rw = rwi[0]
+            for tb, tw in rwi[1:]:
+                if tw > rw:
+                    rb, rw = tb, tw
+        rwj = raw_weights[j]
+        nl = len(rwj)
+        if nl == 1:
+            lb = rwj[0][0]
+        elif nl == 2:
+            lb = rwj[0][0] if rwj[0][1] >= rwj[1][1] else rwj[1][0]
+        else:
+            lb, lw = rwj[0]
+            for tb, tw in rwj[1:]:
+                if tw > lw:
+                    lb, lw = tb, tw
+        gk = (rb, pr, lb, pl)
+        groups[gk] = groups.get(gk, 0) + 1
     return sorted(((n,) + k for k, n in groups.items() if n >= min_count), reverse=True)
 
 
-def build_primitives(model, xf, xf_dir, vpos, vnrm, vweights, reverse_winding, make_material, skip_mats=None):
+def build_primitives(model, xf, xf_dir, vpos, vnrm, vweights, reverse_winding, make_material,
+                     skip_mats=None, joint_slot=None):
     """按 PMX 材质切网格。make_material(PMX 材质号, 材质) → glTF 材质号（只给有面的材质调用）。
 
     skip_mats：跳过导出的 PMX 材质序号集合（如初始 alpha=0 且无表情控制的死隐藏材质）。
+    joint_slot：可选 {PMX 骨序号: skin.joints 位置}；传入时直接写入重映射后的 JOINTS_0，省去后续 remap_joints 遍历。
     返回 (prims, mat_gidx)：prims 每项含 local（PMX 顶点 → 本 primitive 顶点）、顶点数据、
     索引和 glTF 材质号；mat_gidx：PMX 材质号 → glTF 材质号（0 面或跳过的材质不在里面）。
     """
     verts = model["vertices"]
     faces = model["faces"]
+    sqrt = math.sqrt
+    # 若 xf / xf_dir 为纯对角线性变换（主链路恒成立），提取系数内联乘法以省去数十万次闭包调用
+    _e0 = xf((0.0, 0.0, 0.0))
+    _ex = xf((1.0, 0.0, 0.0))
+    _ey = xf((0.0, 1.0, 0.0))
+    _ez = xf((0.0, 0.0, 1.0))
+    diag_xf = (_e0 == (0.0, 0.0, 0.0)
+               and _ex[1] == 0.0 and _ex[2] == 0.0
+               and _ey[0] == 0.0 and _ey[2] == 0.0
+               and _ez[0] == 0.0 and _ez[1] == 0.0)
+    sx, sy, sz = _ex[0], _ey[1], _ez[2]
+    _d0 = xf_dir((0.0, 0.0, 0.0))
+    _dxv = xf_dir((1.0, 0.0, 0.0))
+    _dyv = xf_dir((0.0, 1.0, 0.0))
+    _dzv = xf_dir((0.0, 0.0, 1.0))
+    diag_dir = (_d0 == (0.0, 0.0, 0.0)
+                and _dxv[1] == 0.0 and _dxv[2] == 0.0
+                and _dyv[0] == 0.0 and _dyv[2] == 0.0
+                and _dzv[0] == 0.0 and _dzv[1] == 0.0)
+    dx, dy, dz = _dxv[0], _dyv[1], _dzv[2]
+    slot_get = joint_slot.get if joint_slot is not None else None
+
     prims = []
     mat_gidx = {}
     cursor = 0
@@ -136,40 +449,107 @@ def build_primitives(model, xf, xf_dir, vpos, vnrm, vweights, reverse_winding, m
         positions, normals, uvs, joints, weights = [], [], [], [], []
         local = {}
         idxs = []
+        loc_get = local.get
+        pos_ext = positions.extend
+        nrm_ext = normals.extend
+        uv_ext = uvs.extend
+        j_ext = joints.extend
+        w_ext = weights.extend
+        idxs_ext = idxs.extend
 
-        def get_local(vi):
-            j = local.get(vi)
-            if j is not None:
-                return j
-            v = verts[vi]
-            p = xf(vpos[vi])
-            n = xf_dir(vnrm[vi])
-            ln = math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]) or 1.0
-            n = (n[0] / ln, n[1] / ln, n[2] / ln)
-            j = len(positions) // 3
+        def add_vert(vi):
+            j = len(local)
             local[vi] = j
-            positions.extend(p)
-            normals.extend(n)
-            uvs.extend(v["uv"])
-            # JOINTS_0 的值是「skin.joints 数组的下标」，不是 glTF 节点号！
-            # 这里先写 PMX 骨索引 b，去掉无用节点后由 remap_joints 换成 joints 里的位置。以前错写成节点号 bone_node(b)，
-            # 拓扑排序一旦重排骨骼（remap 非恒等）权重就整体串位——
-            # 症状是 Blender 里动某根骨头、别处的顶点跟着跑。
-            wl = list(vweights[vi])
-            while len(wl) < 4:
-                wl.append((wl[0][0], 0.0))
-            joints.extend([b for b, _ in wl[:4]])
-            weights.extend([w for _, w in wl[:4]])
+            p = vpos[vi]
+            if diag_xf:
+                pos_ext((p[0] * sx, p[1] * sy, p[2] * sz))
+            else:
+                pos_ext(xf(p))
+            n = vnrm[vi]
+            if diag_dir:
+                nx, ny, nz = n[0] * dx, n[1] * dy, n[2] * dz
+            else:
+                nx, ny, nz = xf_dir(n)
+            ln = sqrt(nx * nx + ny * ny + nz * nz) or 1.0
+            nrm_ext((nx / ln, ny / ln, nz / ln))
+            uv_ext(verts[vi]["uv"])
+            # JOINTS_0 存 skin.joints 数组下标：若调用方已传 joint_slot 则一步映射，
+            # 否则暂存 PMX 骨序号供后续 remap_joints 转换。
+            wl = vweights[vi]
+            nwl = len(wl)
+            b0, w0 = wl[0]
+            if slot_get is not None:
+                s0 = slot_get(b0, 0)
+                if nwl == 1:
+                    j_ext((s0, s0, s0, s0))
+                    w_ext((w0, 0.0, 0.0, 0.0))
+                elif nwl == 2:
+                    b1, w1 = wl[1]
+                    j_ext((s0, slot_get(b1, s0), s0, s0))
+                    w_ext((w0, w1, 0.0, 0.0))
+                elif nwl == 3:
+                    b1, w1 = wl[1]
+                    b2, w2 = wl[2]
+                    j_ext((s0, slot_get(b1, s0), slot_get(b2, s0), s0))
+                    w_ext((w0, w1, w2, 0.0))
+                else:
+                    b1, w1 = wl[1]
+                    b2, w2 = wl[2]
+                    b3, w3 = wl[3]
+                    j_ext((s0, slot_get(b1, s0), slot_get(b2, s0), slot_get(b3, s0)))
+                    w_ext((w0, w1, w2, w3))
+            else:
+                if nwl == 1:
+                    j_ext((b0, b0, b0, b0))
+                    w_ext((w0, 0.0, 0.0, 0.0))
+                elif nwl == 2:
+                    b1, w1 = wl[1]
+                    j_ext((b0, b1, b0, b0))
+                    w_ext((w0, w1, 0.0, 0.0))
+                elif nwl == 3:
+                    b1, w1 = wl[1]
+                    b2, w2 = wl[2]
+                    j_ext((b0, b1, b2, b0))
+                    w_ext((w0, w1, w2, 0.0))
+                else:
+                    b1, w1 = wl[1]
+                    b2, w2 = wl[2]
+                    b3, w3 = wl[3]
+                    j_ext((b0, b1, b2, b3))
+                    w_ext((w0, w1, w2, w3))
             return j
 
-        for t in range(tri_count):
-            a = faces[cursor + t * 3]
-            b = faces[cursor + t * 3 + 1]
-            c = faces[cursor + t * 3 + 2]
-            ia, ib, ic = get_local(a), get_local(b), get_local(c)
-            if reverse_winding:
-                ia, ic = ic, ia
-            idxs.extend([ia, ib, ic])
+        end3 = cursor + tri_count * 3
+        if reverse_winding:
+            for t in range(cursor, end3, 3):
+                a = faces[t]
+                b = faces[t + 1]
+                c = faces[t + 2]
+                ia = loc_get(a)
+                if ia is None:
+                    ia = add_vert(a)
+                ib = loc_get(b)
+                if ib is None:
+                    ib = add_vert(b)
+                ic = loc_get(c)
+                if ic is None:
+                    ic = add_vert(c)
+                idxs_ext((ic, ib, ia))
+        else:
+            for t in range(cursor, end3, 3):
+                a = faces[t]
+                b = faces[t + 1]
+                c = faces[t + 2]
+                ia = loc_get(a)
+                if ia is None:
+                    ia = add_vert(a)
+                ib = loc_get(b)
+                if ib is None:
+                    ib = add_vert(b)
+                ic = loc_get(c)
+                if ic is None:
+                    ic = add_vert(c)
+                idxs_ext((ia, ib, ic))
         cursor += cnt
 
         if not idxs:

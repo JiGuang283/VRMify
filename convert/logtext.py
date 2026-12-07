@@ -3,7 +3,7 @@
 
     logtext.to_en(msg) → 英文；对不上的返回 None（界面照常显示中文）
 
-TEMPLATES 的中文句式和代码里的 log(...) / raise 一一对应（tests/test_logtext.py 扫描源码，漏了会报错），
+TEMPLATES 的中文句式和代码里的 log(...) / raise 一一对应（tests/test_i18n_logtext.py 扫描源码，漏了会报错），
 句式里的 %d / %s / %.1f 匹配成参数。参数是程序生成的中文（「需要反转」「左」、另一条句式）时再翻译，
 模型里的名字（骨骼、材质、文件名）原样保留。英文句式里用 {0} {1} … 引用参数，顺序可以和中文不同。
 """
@@ -15,6 +15,7 @@ TEMPLATES = {
     "· %s": "· {0}",
     "输出目录：%s": "Output folder: {0}",
     "解压出 %d 个文件，其中模型 %d 个：%s": "Extracted {0} files, {1} of them models: {2}",
+    "复用已解压的预览缓存（%d 个模型）": "Reused extracted preview cache ({0} models)",
     "解压内层压缩包 %s": "Extracting the inner archive {0}",
     "压缩包有密码，请输入解压密码后重试（也可先手动解压再拖入文件夹）":
         "This archive is password-protected; enter the password to continue (or extract it first and drop the folder)",

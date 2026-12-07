@@ -13,22 +13,27 @@ from formats import imgio, vrmio
 ALPHA_GRID = 1024     # 统计 UV 覆盖区域的透明度时，贴图 alpha 缩到的最长边（像素）
 
 
+def _alpha_grid_channel(a, resample):
+    """已提取的 alpha 单通道图 → 缩小到 ALPHA_GRID 以内（最近邻，不造出假的中间值）。"""
+    k = ALPHA_GRID / max(a.size)
+    if k < 1:
+        return a.resize((max(1, round(a.width * k)), max(1, round(a.height * k))), resample)
+    return a
+
+
 def _alpha_grid(data):
     """贴图字节 → 缩小的 alpha 通道（Pillow 灰度图；最近邻缩小，不造出假的中间值）。
     没有 alpha、没装 Pillow 或解不开时为 None。"""
     try:
         from PIL import Image
-        im = Image.open(io.BytesIO(data))
-        if im.mode in ("RGBA", "LA", "PA"):
-            a = im.getchannel("A")
-        elif im.mode == "P" and "transparency" in im.info:
-            a = im.convert("RGBA").getchannel("A")
-        else:
-            return None
-        k = ALPHA_GRID / max(a.size)
-        if k < 1:
-            a = a.resize((max(1, round(a.width * k)), max(1, round(a.height * k))), Image.NEAREST)
-        return a
+        with Image.open(io.BytesIO(data)) as im:
+            if im.mode in ("RGBA", "LA", "PA"):
+                a = im.getchannel("A")
+            elif im.mode == "P" and "transparency" in im.info:
+                a = im.convert("RGBA").getchannel("A")
+            else:
+                return None
+        return _alpha_grid_channel(a, Image.NEAREST)
     except Exception:  # noqa: BLE001  解不开就按整张图的统计
         return None
 
@@ -82,6 +87,45 @@ def _toon_column(rows, w, h):
     xs = sorted({0, w // 4, w // 2, (3 * w) // 4, w - 1})
     return [tuple(sum(rows[y][x][k] for x in xs) / (255.0 * len(xs)) for k in range(3))
             for y in range(h)]
+
+
+def _toon_column_bytes(data, max_pixels=4 << 20):
+    """贴图字节 → toon 垂直采样列（与 _toon_column 数值一致）。
+    装了 Pillow 时直接从 RGB 字节抽样 5 列，免构造 w×h 个逐像素元组。"""
+    if not data:
+        return None
+    try:
+        from PIL import Image
+    except ImportError:
+        Image = None
+    if Image is not None:
+        try:
+            with Image.open(io.BytesIO(data)) as im:
+                w, h = im.size
+                if w <= 0 or h <= 0 or w * h > max_pixels:
+                    return None
+                if im.mode == "P" and "transparency" in im.info:
+                    im = im.convert("RGBA")
+                raw = im.convert("RGB").tobytes()
+            xs = sorted({0, w // 4, w // 2, (3 * w) // 4, w - 1})
+            denom = 255.0 * len(xs)
+            stride = w * 3
+            offs = [x * 3 for x in xs]
+            out = []
+            for y in range(h):
+                base = y * stride
+                r = g = b = 0
+                for o in offs:
+                    p = base + o
+                    r += raw[p]
+                    g += raw[p + 1]
+                    b += raw[p + 2]
+                out.append((r / denom, g / denom, b / denom))
+            return out
+        except Exception:  # noqa: BLE001
+            pass
+    img = vrmio.decode_rgba(data, max_pixels=max_pixels)
+    return _toon_column(img[2], img[0], img[1]) if img else None
 
 
 def _toon_shading(col):
@@ -154,10 +198,7 @@ def one_sided_layers(model, samples=300, inward_min=0.7, opposite_min=0.5):
             mat_of[F[t]] = mi
         k += m["faces"]
     cell = r / 4                     # 细网格，由近到远一圈圈找：外壳离下面的表面通常只有零点几毫米
-    grid = {}
-    for vi, v in enumerate(V):
-        p = v["pos"]
-        grid.setdefault((int(p[0] // cell), int(p[1] // cell), int(p[2] // cell)), []).append(vi)
+    grid = None                      # 惰性建格：仅在至少有一个单面材质确实朝里时才构建
 
     def nearest_other(p, mi):
         cx, cy, cz = int(p[0] // cell), int(p[1] // cell), int(p[2] // cell)
@@ -216,6 +257,16 @@ def one_sided_layers(model, samples=300, inward_min=0.7, opposite_min=0.5):
                 inward.append((p, fn, ln))
         if tot < 20 or len(inward) < inward_min * tot:
             continue
+        if grid is None:
+            grid = {}
+            for vi, v in enumerate(V):
+                vp = v["pos"]
+                ck = (int(vp[0] // cell), int(vp[1] // cell), int(vp[2] // cell))
+                bucket = grid.get(ck)
+                if bucket is None:
+                    grid[ck] = [vi]
+                else:
+                    bucket.append(vi)
         opposite = 0
         for p, fn, ln in inward:
             q = nearest_other(p, mi)
@@ -286,77 +337,172 @@ def double_walled_blend(model, targets, pool=None, samples=300, ratio_min=0.5, s
         face_start.append(k)
         k += m["faces"]
 
-    # 同时索引候选用池（所有 BLEND 材质）的三角面心与顶点：
-    # 拓扑一致的双层壳靠面心（大三角面也不会漏检），错位重拓扑的双层壳靠顶点兜底。
-    grid = {}
-    seen_v = set()
-    for mi in pool_set:
-        if not (0 <= mi < len(mats)):
-            continue
-        start = face_start[mi]
-        end = min(start + mats[mi]["faces"], len(F))
-        for t in range(start, end - 2, 3):
-            ia, ib, ic = F[t], F[t + 1], F[t + 2]
-            a, b_, c = V[ia]["pos"], V[ib]["pos"], V[ic]["pos"]
-            u = (b_[0] - a[0], b_[1] - a[1], b_[2] - a[2])
-            w = (c[0] - a[0], c[1] - a[1], c[2] - a[2])
-            fn = (u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0])
-            ln = math.sqrt(fn[0] ** 2 + fn[1] ** 2 + fn[2] ** 2)
-            if ln >= 1e-12:
-                s = w_sign / ln
-                nrm = (fn[0] * s, fn[1] * s, fn[2] * s)
-                p = ((a[0] + b_[0] + c[0]) / 3, (a[1] + b_[1] + c[1]) / 3, (a[2] + b_[2] + c[2]) / 3)
-                grid.setdefault((int(p[0] // cell), int(p[1] // cell), int(p[2] // cell)), []).append(
-                    (p, nrm, (ia, ib, ic)))
-            for vi in (ia, ib, ic):
-                if vi in seen_v:
-                    continue
-                seen_v.add(vi)
-                vn = V[vi].get("normal")
-                if not vn:
-                    continue
-                lv = math.sqrt(vn[0] ** 2 + vn[1] ** 2 + vn[2] ** 2)
-                if lv < 1e-12:
-                    continue
-                vp = V[vi]["pos"]
-                grid.setdefault((int(vp[0] // cell), int(vp[1] // cell), int(vp[2] // cell)), []).append(
-                    (vp, (vn[0] / lv, vn[1] / lv, vn[2] / lv), (vi,)))
-
-    out = {}
+    sqrt = math.sqrt
+    # 先收集目标材质的抽样面与其 27 邻域空间网格集合：pool_set 建格时按包围盒 + need_cells 剪枝，
+    # 不落在任何查询邻域内的候选面/顶点完全跳过法线计算与哈希插入（结果 100% 等价）。
+    sampled_by_mat = []
+    need_cells = set()
+    min_cx = min_cy = min_cz = 1 << 30
+    max_cx = max_cy = max_cz = -(1 << 30)
+    nF = len(F)
     for mi in targets:
         n = mats[mi]["faces"] // 3
         start = face_start[mi]
         step = max(1, n // samples)
-        tot = paired = 0
-        for t in range(start, min(start + n * 3, len(F)) - 2, 3 * step):
+        end = min(start + n * 3, nF) - 2
+        s_faces = []
+        for t in range(start, end, 3 * step):
             ia, ib, ic = F[t], F[t + 1], F[t + 2]
             a, b_, c = V[ia]["pos"], V[ib]["pos"], V[ic]["pos"]
-            u = (b_[0] - a[0], b_[1] - a[1], b_[2] - a[2])
-            w = (c[0] - a[0], c[1] - a[1], c[2] - a[2])
-            fn = (u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0])
-            ln = math.sqrt(fn[0] ** 2 + fn[1] ** 2 + fn[2] ** 2)
+            ux, uy, uz = b_[0] - a[0], b_[1] - a[1], b_[2] - a[2]
+            wx, wy, wz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
+            fnx = uy * wz - uz * wy
+            fny = uz * wx - ux * wz
+            fnz = ux * wy - uy * wx
+            ln = sqrt(fnx * fnx + fny * fny + fnz * fnz)
             if ln < 1e-12:
                 continue
             s = w_sign / ln
-            nrm = (fn[0] * s, fn[1] * s, fn[2] * s)
-            p = ((a[0] + b_[0] + c[0]) / 3, (a[1] + b_[1] + c[1]) / 3, (a[2] + b_[2] + c[2]) / 3)
-            tot += 1
-            tri_v = (ia, ib, ic)
-            cx, cy, cz = int(p[0] // cell), int(p[1] // cell), int(p[2] // cell)
+            px = (a[0] + b_[0] + c[0]) / 3
+            py = (a[1] + b_[1] + c[1]) / 3
+            pz = (a[2] + b_[2] + c[2]) / 3
+            cx, cy, cz = int(px // cell), int(py // cell), int(pz // cell)
+            s_faces.append((px, py, pz, fnx * s, fny * s, fnz * s, ia, ib, ic, cx, cy, cz))
+        if len(s_faces) < 20:
+            continue
+        sampled_by_mat.append((mi, s_faces))
+        for _, _, _, _, _, _, _, _, _, cx, cy, cz in s_faces:
+            if cx < min_cx:
+                min_cx = cx
+            if cx > max_cx:
+                max_cx = cx
+            if cy < min_cy:
+                min_cy = cy
+            if cy > max_cy:
+                max_cy = cy
+            if cz < min_cz:
+                min_cz = cz
+            if cz > max_cz:
+                max_cz = cz
+            for dx in (-1, 0, 1):
+                ncx = cx + dx
+                for dy in (-1, 0, 1):
+                    ncy = cy + dy
+                    need_cells.add((ncx, ncy, cz - 1))
+                    need_cells.add((ncx, ncy, cz))
+                    need_cells.add((ncx, ncy, cz + 1))
+    if not sampled_by_mat:
+        return {}
+
+    bx0 = (min_cx - 1) * cell - 1e-6
+    bx1 = (max_cx + 2) * cell + 1e-6
+    by0 = (min_cy - 1) * cell - 1e-6
+    by1 = (max_cy + 2) * cell + 1e-6
+    bz0 = (min_cz - 1) * cell - 1e-6
+    bz1 = (max_cz + 2) * cell + 1e-6
+
+    # 同时索引候选用池（所有 BLEND 材质）中落在 need_cells 内的三角面心与顶点：
+    # 拓扑一致的双层壳靠面心（大三角面也不会漏检），错位重拓扑的双层壳靠顶点兜底。
+    grid = {}
+    pool_verts = set()
+    for mi in pool_set:
+        if not (0 <= mi < len(mats)):
+            continue
+        start = face_start[mi]
+        end_raw = min(start + mats[mi]["faces"], nF)
+        end = end_raw - 2
+        if end <= start:
+            continue
+        pool_verts.update(F[start:start + ((end_raw - start) // 3) * 3])
+        for t in range(start, end, 3):
+            ia, ib, ic = F[t], F[t + 1], F[t + 2]
+            a, b_, c = V[ia]["pos"], V[ib]["pos"], V[ic]["pos"]
+            px = (a[0] + b_[0] + c[0]) / 3
+            if bx0 <= px <= bx1:
+                py = (a[1] + b_[1] + c[1]) / 3
+                if by0 <= py <= by1:
+                    pz = (a[2] + b_[2] + c[2]) / 3
+                    if bz0 <= pz <= bz1:
+                        ck = (int(px // cell), int(py // cell), int(pz // cell))
+                        if ck in need_cells:
+                            ux, uy, uz = b_[0] - a[0], b_[1] - a[1], b_[2] - a[2]
+                            wx, wy, wz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
+                            fnx = uy * wz - uz * wy
+                            fny = uz * wx - ux * wz
+                            fnz = ux * wy - uy * wx
+                            ln = sqrt(fnx * fnx + fny * fny + fnz * fnz)
+                            if ln >= 1e-12:
+                                s = w_sign / ln
+                                bucket = grid.get(ck)
+                                item = (px, py, pz, fnx * s, fny * s, fnz * s, (ia, ib, ic))
+                                if bucket is None:
+                                    grid[ck] = [item]
+                                else:
+                                    bucket.append(item)
+    for vi in pool_verts:
+        vobj = V[vi]
+        vp = vobj["pos"]
+        vpx = vp[0]
+        if vpx < bx0 or vpx > bx1:
+            continue
+        vpy = vp[1]
+        if vpy < by0 or vpy > by1:
+            continue
+        vpz = vp[2]
+        if vpz < bz0 or vpz > bz1:
+            continue
+        vck = (int(vpx // cell), int(vpy // cell), int(vpz // cell))
+        if vck not in need_cells:
+            continue
+        vn = vobj.get("normal")
+        if not vn:
+            continue
+        vnx, vny, vnz = vn
+        lv = sqrt(vnx * vnx + vny * vny + vnz * vnz)
+        if lv < 1e-12:
+            continue
+        bucket = grid.get(vck)
+        item = (vpx, vpy, vpz, vnx / lv, vny / lv, vnz / lv, (vi,))
+        if bucket is None:
+            grid[vck] = [item]
+        else:
+            bucket.append(item)
+
+    out = {}
+    grid_get = grid.get
+    for mi, s_faces in sampled_by_mat:
+        tot = len(s_faces)
+        paired = 0
+        for px, py, pz, nx, ny, nz, ia, ib, ic, cx, cy, cz in s_faces:
             hit = False
             for dx in (-1, 0, 1):
+                ncx = cx + dx
                 for dy in (-1, 0, 1):
+                    ncy = cy + dy
                     for dz in (-1, 0, 1):
-                        for q, nq, qv in grid.get((cx + dx, cy + dy, cz + dz), ()):
-                            if nrm[0] * nq[0] + nrm[1] * nq[1] + nrm[2] * nq[2] >= -0.7:
+                        bucket = grid_get((ncx, ncy, cz + dz))
+                        if not bucket:
+                            continue
+                        for qx, qy, qz, nqx, nqy, nqz, qv in bucket:
+                            if nx * nqx + ny * nqy + nz * nqz >= -0.7:
                                 continue
-                            if any(v in tri_v for v in qv):
-                                continue
-                            dpx, dpy, dpz = p[0] - q[0], p[1] - q[1], p[2] - q[2]
+                            if len(qv) == 1:
+                                q0 = qv[0]
+                                if q0 == ia or q0 == ib or q0 == ic:
+                                    continue
+                            else:
+                                q0, q1, q2 = qv
+                                if (q0 == ia or q0 == ib or q0 == ic
+                                        or q1 == ia or q1 == ib or q1 == ic
+                                        or q2 == ia or q2 == ib or q2 == ic):
+                                    continue
+                            dpx = px - qx
+                            dpy = py - qy
+                            dpz = pz - qz
                             if dpx * dpx + dpy * dpy + dpz * dpz > r2:
                                 continue
                             # q 必须位于当前面的背面方向（-nrm 方向 → (p - q)·nrm >= 0），排除面对面的单层褶皱
-                            depth = dpx * nrm[0] + dpy * nrm[1] + dpz * nrm[2]
+                            depth = dpx * nx + dpy * ny + dpz * nz
                             if -eps <= depth <= r:
                                 hit = True
                                 break
@@ -368,7 +514,7 @@ def double_walled_blend(model, targets, pool=None, samples=300, ratio_min=0.5, s
                     break
             if hit:
                 paired += 1
-        if tot >= 20 and paired >= ratio_min * tot:
+        if paired >= ratio_min * tot:
             out[mi] = paired / tot
     return out
 
@@ -447,6 +593,7 @@ class MaterialBuilder:
         self.tex_files = tex_files or {}
         self.opaque_tex = set(opaque_tex or ())
         self._pre = {}                   # prefetch 提前读好的贴图：PMX 贴图序号 → _load 的结果
+        self._toon_pre = {}              # prefetch 提前算好的自定义 toon：PMX 贴图序号 → _toon_shading 结果
         self.base_dir = base_dir
         self.finder = vrmio.TextureFinder(base_dir)
         self.tex_moved, self.tex_missing, self.tex_bad = set(), set(), set()   # 贴图路径：日志里汇报
@@ -514,15 +661,62 @@ class MaterialBuilder:
             return None
         if idx in self.opaque_tex:
             data, mime = imgio.strip_alpha_bytes(data, mime)
-            alpha = None
-            grid = None
-        else:
-            # 透明度统计用原图（瘦身后可能已是 JPEG）；只有完全不透明的贴图才会转 JPEG，结论不变
-            key = os.path.normcase(os.path.abspath(c))
-            alpha = self.known_alpha[key] if key in self.known_alpha else vrmio.png_alpha_stats(data)
-            grid = _alpha_grid(data) if alpha and alpha[0] and alpha[1] >= alpha[0] * 0.001 else None
-        slim = self.tex_opt.process(data, mime) if self.tex_opt is not None else (data, mime)
+            slim = self.tex_opt.process(data, mime) if self.tex_opt is not None else (data, mime)
+            return data, mime, None, slim, None
+        # 透明度统计用原图（瘦身后可能已是 JPEG）；单次 Pillow 打开同时复用 alpha 统计、UV alpha 网格与瘦身
+        key = os.path.normcase(os.path.abspath(c))
+        has_known = key in self.known_alpha
+        alpha = self.known_alpha[key] if has_known else None
+        is_png = data[:8] == imgio.PNG_MAGIC
+        need_alpha = not has_known and is_png
+        need_opt = self.tex_opt is not None and self.tex_opt.active
+        known_trans = has_known and bool(alpha and alpha[0] and alpha[1] >= alpha[0] * 0.001)
+        grid = None
+        slim = None
+        pil_ok = False
+        if need_alpha or need_opt or known_trans:
+            try:
+                from PIL import Image
+            except ImportError:
+                Image = None
+            if Image is not None:
+                try:
+                    with Image.open(io.BytesIO(data)) as im:
+                        a_chan = None
+                        if im.mode in ("RGBA", "LA", "PA"):
+                            a_chan = im.getchannel("A")
+                        elif im.mode == "P" and "transparency" in im.info:
+                            a_chan = im.convert("RGBA").getchannel("A")
+                        if need_alpha:
+                            if a_chan is not None:
+                                h = a_chan.histogram()
+                                alpha = (sum(h), sum(h[:250]), sum(h[11:245]))
+                            else:
+                                alpha = None
+                            need_alpha = False
+                        if alpha and alpha[0] and alpha[1] >= alpha[0] * 0.001 and a_chan is not None:
+                            grid = _alpha_grid_channel(a_chan, Image.NEAREST)
+                        if need_opt:
+                            slim = self.tex_opt.process_image(im, data, mime, alpha_chan=a_chan)
+                        pil_ok = True
+                except Exception:  # noqa: BLE001  坏图或 Pillow 异常：回退到原有分步路径
+                    pass
+        if need_alpha:
+            alpha = vrmio.png_alpha_stats(data)
+        if not pil_ok and grid is None and alpha and alpha[0] and alpha[1] >= alpha[0] * 0.001:
+            grid = _alpha_grid(data)
+        if slim is None:
+            slim = self.tex_opt.process(data, mime) if self.tex_opt is not None else (data, mime)
         return data, mime, alpha, slim, grid
+
+    def _load_toon(self, idx):
+        """PMX 自定义 toon 贴图序号 → _toon_shading 结果（无副作用，可并发预取）。"""
+        path = self._find(idx)
+        if not path:
+            return None
+        with open(path, "rb") as f:
+            col = _toon_column_bytes(f.read())
+        return _toon_shading(col) if col else None
 
     def _has_tex_path(self, idx):
         """贴图槽是否有非空路径（或调用方直传路径）；PMX 的空字符串占位槽视同无贴图。"""
@@ -531,20 +725,29 @@ class MaterialBuilder:
         return idx in self.tex_files or bool((self.model["textures"][idx] or "").strip())
 
     def prefetch(self, threads=1):
-        """材质要用的贴图先一起读好（读文件、透明统计、瘦身）：Pillow 解码 / 编码在 C 里跑、不占 GIL，
-        几张图可以同时处理。结果留给 resolve_tex，贴图写进 GLB 的顺序不变。"""
+        """材质要用的贴图（含自定义 toon）先一起读好：Pillow 解码 / 编码在 C 里跑、不占 GIL，
+        几张图可以同时处理。结果留给 resolve_tex / toon_params，贴图写进 GLB 的顺序不变。"""
         want = []
+        want_toon = []
         for mi_, mat in enumerate(self.model["materials"]):
             if mat["faces"] < 3 or mi_ in self.dead_mats:    # 无面或已裁剪的死隐藏材质不加载贴图
                 continue
             for idx in (mat["tex"], mat["sph"] if mat["sph_mode"] == 2 else -1):
                 if self._has_tex_path(idx) and idx not in want:
                     want.append(idx)
-        if threads < 2 or len(want) < 2:
+            if not mat["toon_flag"] and self._has_tex_path(mat["toon"]) and mat["toon"] not in want_toon:
+                want_toon.append(mat["toon"])
+        total = len(want) + len(want_toon)
+        if threads < 2 or total < 2:
             return
         from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(min(threads, len(want))) as ex:
-            self._pre.update(zip(want, ex.map(self._load, want)))
+        with ThreadPoolExecutor(min(threads, total)) as ex:
+            f_tex = [(idx, ex.submit(self._load, idx)) for idx in want]
+            f_toon = [(idx, ex.submit(self._load_toon, idx)) for idx in want_toon]
+            for idx, fut in f_tex:
+                self._pre[idx] = fut.result()
+            for idx, fut in f_toon:
+                self._toon_pre[idx] = fut.result()
 
     def resolve_tex(self, idx):
         """PMX 贴图序号 → glTF texture 序号（-1 = 没有 / 读不了）。"""
@@ -590,12 +793,8 @@ class MaterialBuilder:
                     t, b = [tuple(c / 255.0 for c in x) for x in st]
                     r = _toon_shading([t] * 16 + [b] * 16)
             else:
-                path = self._find(key[1])
-                if path:
-                    with open(path, "rb") as f:
-                        img = vrmio.decode_rgba(f.read())
-                    if img:
-                        r = _toon_shading(_toon_column(img[2], img[0], img[1]))
+                idx = key[1]
+                r = self._toon_pre.pop(idx) if idx in self._toon_pre else self._load_toon(idx)
             self.toon_cache[key] = r
         return self.toon_cache[key]
 
@@ -624,14 +823,20 @@ class MaterialBuilder:
         from PIL import Image, ImageDraw
         w, h = grid.size
         mask = Image.new("L", (w, h), 0)
-        draw = ImageDraw.Draw(mask)
+        draw_poly = ImageDraw.Draw(mask).polygon
         verts, faces = self.model["vertices"], self.model["faces"]
+        floor = math.floor
         s = self.face_start[mi_]
         for t in range(s, s + mat["faces"] - 2, 3):
-            uv = [verts[faces[t + k]]["uv"] for k in range(3)]
+            u0, v0 = verts[faces[t]]["uv"]
+            u1, v1 = verts[faces[t + 1]]["uv"]
+            u2, v2 = verts[faces[t + 2]]["uv"]
             # 平铺（repeat）：整个三角形移到最小角所在的那一格
-            ou, ov = math.floor(min(p[0] for p in uv)), math.floor(min(p[1] for p in uv))
-            draw.polygon([((u - ou) * w, (v - ov) * h) for u, v in uv], fill=255)
+            ou = floor(u0 if (u0 <= u1 and u0 <= u2) else (u1 if u1 <= u2 else u2))
+            ov = floor(v0 if (v0 <= v1 and v0 <= v2) else (v1 if v1 <= v2 else v2))
+            draw_poly((((u0 - ou) * w, (v0 - ov) * h),
+                       ((u1 - ou) * w, (v1 - ov) * h),
+                       ((u2 - ou) * w, (v2 - ov) * h)), fill=255)
         hist = grid.histogram(mask=mask)
         st = (sum(hist), sum(hist[:250]), sum(hist[11:245]))
         # UV 全落在完全透明的地方：靠 UV 表情挪过去才显示的贴片（表情符号）、靠材质表情显示的部件，
@@ -653,17 +858,19 @@ class MaterialBuilder:
           * 比例高（柔和的叠加层、薄纱）→ BLEND
         材质表情会把它隐藏（alpha → 0）的不透明材质用 MASK，才能真的隐藏。
         """
+        da = mat["diffuse"][3]
+        morph_reveal = da <= 0.001 and self.morph_max_alpha.get(mi_, 0.0) > 0.5
+        if da < 0.999 and not morph_reveal:
+            return "BLEND"
         st = self.used_alpha(mi_, mat)
         if self._see_through(self.tex_alpha.get(mat["tex"])) and not self._see_through(st):
             self.alpha_by_uv += 1
-        if mat["diffuse"][3] <= 0.001 and self.morph_max_alpha.get(mi_, 0.0) > 0.5:
+        if morph_reveal:
             # 默认隐藏、靠材质表情显示的部件（FBX 的替换网格：另一种手势 / 张嘴的头）：
             # 用 MASK，显示出来时就是普通的不透明材质，不用 BLEND 的排序
             if self._see_through(st) and st[2] >= (st[0] - st[1] + st[2]) * 0.3:
                 return "BLEND"
             return "MASK"
-        if mat["diffuse"][3] < 0.999:
-            return "BLEND"
         if self._see_through(st):
             n, trans, mid = st
             visible = n - trans + mid

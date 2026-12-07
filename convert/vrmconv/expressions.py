@@ -677,38 +677,93 @@ def build_expressions(flat, prims, mats, mat_gidx, gb, xf, vmat, is1, sparse_mor
     lookup = Lookup(delta_of, deltas=delta_of, panel=panel_of, key_of=lambda n: _key(raw_of[n]))
     recipes = combo_recipes(delta_of, panel_of, lookup, rules=rules) if combo else {}
 
+    # 顶点 → primitive 倒排表：大多数顶点仅属于 1 个 primitive，定长数组直查；极少数跨材质共享顶点落入 v_extra
+    nv = len(mats.model["vertices"])
+    for pr in prims:
+        loc = pr["local"]
+        if loc:
+            mx_vi = max(loc) + 1
+            if mx_vi > nv:
+                nv = mx_vi
+    v_prim = [-1] * nv
+    v_loc = [0] * nv
+    v_extra = {}
+    for pi, pr in enumerate(prims):
+        for vi, j in pr["local"].items():
+            if v_prim[vi] == -1:
+                v_prim[vi] = pi
+                v_loc[vi] = j
+            else:
+                v_extra.setdefault(vi, []).append((pi, j))
+    has_extra = bool(v_extra)
+    # 若 xf 是纯对角线性变换（主链路恒成立），提取三轴系数直接内联乘法，省去几十万次闭包调用
+    _e0 = xf((0.0, 0.0, 0.0))
+    _ex = xf((1.0, 0.0, 0.0))
+    _ey = xf((0.0, 1.0, 0.0))
+    _ez = xf((0.0, 0.0, 1.0))
+    _diag_xf = (_e0 == (0.0, 0.0, 0.0)
+                and _ex[1] == 0.0 and _ex[2] == 0.0
+                and _ey[0] == 0.0 and _ey[2] == 0.0
+                and _ez[0] == 0.0 and _ez[1] == 0.0)
+    _sx, _sy, _sz = _ex[0], _ey[1], _ez[2]
+
     def add_target(name, deltas):
         """一个 morph target → 序号。只写进它动得到的 primitive（pr["tmap"][序号] = accessor），
         其余的在分网格（mesh.group_meshes）后按需补零。"""
         slot = len(target_names)
-        for pr in prims:
-            loc = pr["local"]
-            items = []
+        if deltas:
+            hits = {}
             for vi, d in deltas.items():
-                j = loc.get(vi)
-                if j is None:
+                if vi < 0 or vi >= nv:
                     continue
-                if vmat is not None and vmat[vi] is not None:
-                    d = _m3vec(vmat[vi], d)
+                pi = v_prim[vi]
+                if pi == -1:
+                    continue
+                if vmat is not None:
+                    m = vmat[vi]
+                    if m is not None:
+                        x, y, z = d
+                        d = (m[0] * x + m[1] * y + m[2] * z,
+                             m[3] * x + m[4] * y + m[5] * z,
+                             m[6] * x + m[7] * y + m[8] * z)
                 # 偏移量也要乘缩放（xf 是纯线性变换，正好适用于偏移）。
                 # 以前用 xf_dir 只翻了轴没缩放，偏移大了 1/scale≈12 倍，
                 # 表情一开脸就拉成长刺。
-                items.append((j, xf(d)))
-            if not items:
-                continue
-            if sparse_morphs:
-                # 稀疏存储：一个表情通常只动几百个顶点，密集存储每个表情
-                # 每个 primitive 都要「顶点数 × 12 字节」
-                items.sort()
-                acc = gb.add_sparse_accessor(
-                    pr["vcount"], [j for j, _ in items],
-                    [c for _, d in items for c in d], "VEC3")
-            else:
-                arr = [0.0] * (pr["vcount"] * 3)
-                for j, d in items:
-                    arr[j * 3:j * 3 + 3] = d
-                acc = gb.add_accessor(arr, vrmio.FLOAT, "VEC3", 34962)
-            pr["tmap"][slot] = acc
+                td = (d[0] * _sx, d[1] * _sy, d[2] * _sz) if _diag_xf else xf(d)
+                lst = hits.get(pi)
+                if lst is None:
+                    hits[pi] = [(v_loc[vi], td)]
+                else:
+                    lst.append((v_loc[vi], td))
+                if has_extra and vi in v_extra:
+                    for pi2, j2 in v_extra[vi]:
+                        lst2 = hits.get(pi2)
+                        if lst2 is None:
+                            hits[pi2] = [(j2, td)]
+                        else:
+                            lst2.append((j2, td))
+            # 按 primitive 序号升序写 accessor，保持与原遍历顺序一致
+            for pi in sorted(hits):
+                pr = prims[pi]
+                items = hits[pi]
+                if sparse_morphs:
+                    # 稀疏存储：一个表情通常只动几百个顶点，密集存储每个表情
+                    # 每个 primitive 都要「顶点数 × 12 字节」
+                    items.sort()
+                    vals = []
+                    ext = vals.extend
+                    idxs = []
+                    app = idxs.append
+                    for j, td in items:
+                        app(j)
+                        ext(td)
+                    acc = gb.add_sparse_accessor(pr["vcount"], idxs, vals, "VEC3")
+                else:
+                    arr = [0.0] * (pr["vcount"] * 3)
+                    for j, td in items:
+                        arr[j * 3:j * 3 + 3] = td
+                    acc = gb.add_accessor(arr, vrmio.FLOAT, "VEC3", 34962)
+                pr["tmap"][slot] = acc
         # Unity 的 BlendShape 名在一个网格内必须唯一，重名时 UniVRM 导入直接抛
         # 「Blend shape name already exists」中断（开拓者 PMX 里有两个「手前」）
         target_names.append(uniq_name(name, target_set))

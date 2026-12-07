@@ -97,10 +97,10 @@ class BoneBaker:
         if self._users is None:
             if self._weights is None:
                 self._weights = vertex_weights(self.verts, len(self.bones), {})
-            users = {}
+            users = [[] for _ in range(len(self.bones))]
             for vi, wl in enumerate(self._weights):
                 for b, _ in wl:
-                    users.setdefault(b, []).append(vi)
+                    users[b].append(vi)
             self._users = users
         return self._weights
 
@@ -176,8 +176,9 @@ class BoneBaker:
 
         weights = self._vertex_weights()
         touched = set()
+        users = self._users
         for b in glob:
-            touched.update(self._users.get(b, ()))
+            touched.update(users[b])
         out = {}
         for vi in touched:
             p = self.verts[vi]["pos"]
@@ -218,13 +219,13 @@ def eye_look_range(model, vweights, parents, eyes):
     """
     bones, verts = model["bones"], model["vertices"]
     real = [e for e in eyes if e is not None]
+    if not real:
+        return None, "眼骨上没有瞳孔顶点，使用默认值 10°"
     # 两眼间距：测出来的「瞳孔」比它还宽、或者支点离瞳孔比它还远，就是把别的东西也挂在眼骨上了
     # （整个眼部、脸），这时候算出来的角度不可信
     span = abs(bones[real[0]]["pos"][0] - bones[real[1]]["pos"][0]) if len(real) == 2 else None
-    angles = []
+    subs = []
     for eye in real:
-        if eye is None:
-            continue
         sub = {eye}
         grew = True
         while grew:
@@ -233,8 +234,61 @@ def eye_look_range(model, vweights, parents, eyes):
                 if p in sub and i not in sub:
                     sub.add(i)
                     grew = True
-        pts = [verts[v]["pos"] for v in range(len(verts))
-               if sum(w for b, w in vweights[v] if b in sub) > 0.5]
+        subs.append(sub)
+    # 合并为单趟扫描，并内联跳过不挂在眼骨及其子骨上的绝大多数顶点
+    pts_by_eye = [[] for _ in real]
+    if len(real) == 2:
+        s0, s1 = subs
+        sub_all = s0 | s1
+        p0, p1 = pts_by_eye
+        for v, wl in zip(verts, vweights):
+            if len(wl) == 1:
+                b, w = wl[0]
+                if b in sub_all and w > 0.5:
+                    pos = v["pos"]
+                    if b in s0:
+                        p0.append(pos)
+                    if b in s1:
+                        p1.append(pos)
+            else:
+                for b, _ in wl:
+                    if b in sub_all:
+                        w0 = w1 = 0.0
+                        for b2, w2 in wl:
+                            if b2 in s0:
+                                w0 += w2
+                            if b2 in s1:
+                                w1 += w2
+                        if w0 > 0.5:
+                            p0.append(v["pos"])
+                        if w1 > 0.5:
+                            p1.append(v["pos"])
+                        break
+    elif len(real) == 1:
+        s0 = subs[0]
+        p0 = pts_by_eye[0]
+        for v, wl in zip(verts, vweights):
+            if len(wl) == 1:
+                b, w = wl[0]
+                if b in s0 and w > 0.5:
+                    p0.append(v["pos"])
+            else:
+                tot = 0.0
+                for b, w in wl:
+                    if b in s0:
+                        tot += w
+                if tot > 0.5:
+                    p0.append(v["pos"])
+    else:
+        sub_all = set().union(*subs)
+        for v, wl in zip(verts, vweights):
+            if any(b in sub_all for b, _ in wl):
+                for s, pts in zip(subs, pts_by_eye):
+                    if sum(w for b, w in wl if b in s) > 0.5:
+                        pts.append(v["pos"])
+
+    angles = []
+    for eye, pts in zip(real, pts_by_eye):
         if len(pts) < 8:
             continue
         px, _, pz = bones[eye]["pos"]
@@ -346,7 +400,7 @@ def uv_binds(model, uvs, mat_verts=None, tol=2e-3):
     verts = model["vertices"]
     out, bad = [], 0
     for mi, vs in enumerate(mat_verts):
-        if not vs or not any(v in uvs for v in vs):
+        if not vs or vs.isdisjoint(uvs):
             continue
         fit = []
         for k in (0, 1):

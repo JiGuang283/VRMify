@@ -277,6 +277,8 @@ class Backend:
         self.preview_jobs = set()       # 正在后台转的预览（缓存键）：再点预览不重复转
         self.extract_order = []         # 已解压缓存的容器 fid（LRU，最近用过的在最后）
         self.extract_jobs = {}          # 正在后台解压的 fid → threading.Event
+        self.extract_leases = {}        # fid → 正在复用解压缓存的引用计数（>0 时禁止 LRU 淘汰或误删）
+        self._deferred_rm = {}          # fid → [租约归零后再清理的目录]
         self.passwords = {}             # fid → 加密压缩包密码（仅存当前会话内存，绝不落盘）
         self.busy = False
         self.stop_flag = False
@@ -506,7 +508,11 @@ class Backend:
                     self.passwords.pop(i, None)
                     if i in self.extract_order:
                         self.extract_order.remove(i)
-                    drop.append(os.path.join(self.tmp, i))
+                    d = os.path.join(self.tmp, i)
+                    if self.extract_leases.get(i, 0) > 0:
+                        self._deferred_rm.setdefault(i, []).append(d)
+                    else:
+                        drop.append(d)
         for d in drop:
             shutil.rmtree(d, ignore_errors=True)
         self.emit(type="files")
@@ -519,7 +525,11 @@ class Backend:
                 self.passwords.pop(i, None)
                 if i in self.extract_order:
                     self.extract_order.remove(i)
-                drop.append(os.path.join(self.tmp, i))
+                d = os.path.join(self.tmp, i)
+                if self.extract_leases.get(i, 0) > 0:
+                    self._deferred_rm.setdefault(i, []).append(d)
+                else:
+                    drop.append(d)
         for d in drop:
             shutil.rmtree(d, ignore_errors=True)
         self.emit(type="files")
@@ -618,14 +628,20 @@ class Backend:
         「停止」：已经在转的转完，还没开始的不再开始。"""
         self.emit(type="busy", busy=True, total=len(ids))
         todo = []
+        leased = set()
         for fid in ids:
             with self.lock:
                 f = self.files.get(fid)
                 pwd = self.passwords.get(fid) if f else None
+                ext = self._acquire_extract_locked(f) if f else None
+                size = f["size"] if f else 0
             if f:
-                todo.append((fid, f["path"], f["name"], self._convert_edits(f), self._opts_for(f["path"], opts), pwd))
+                if ext is not None:
+                    leased.add(fid)
+                todo.append((fid, f["path"], f["name"], self._convert_edits(f),
+                             self._opts_for(f["path"], opts), pwd, ext, size))
         total = len(todo)
-        jobs = parallel.jobs_for(total, opts.get("jobs"), [pipeline.memory_estimate(p) for _, p, _, _, _, _ in todo])
+        jobs = parallel.jobs_for(total, opts.get("jobs"), [pipeline.memory_estimate(p) for _, p, _, _, _, _, _, _ in todo])
         st = {"done": 0, "failed": 0, "skipped": 0, "finished": 0}
         running, t0 = {}, {}
 
@@ -634,12 +650,15 @@ class Backend:
 
         def start(fid):
             t0[fid] = time.time()
-            running[fid] = next(n for i, _, n, _, _, _ in todo if i == fid)
+            running[fid] = next(n for i, _, n, _, _, _, _, _ in todo if i == fid)
             self._update(fid, status="running", error=None, need_password=None)
             progress()
 
         def finish(fid, ok, res):
             running.pop(fid, None)
+            if fid in leased:
+                leased.discard(fid)
+                self._release_extract(fid)
             st["finished"] += 1
             if ok and res:
                 self._update(fid, status="done", outputs=self._outputs(res), need_password=None)
@@ -666,24 +685,29 @@ class Backend:
         try:
             if jobs > 1:
                 self.log("并行转换 %d 个文件（共 %d 个）" % (jobs, total), "info")
-                parallel.run([(fid, pipeline.convert_file, (path, fopts), {"edits": edits, "password": pwd})
-                              for fid, path, _, edits, fopts, pwd in todo], jobs,
+                parallel.run([(fid, pipeline.convert_file, (path, fopts),
+                               {"edits": edits, "password": pwd, "extracted": ext})
+                              for fid, path, _, edits, fopts, pwd, ext, _ in todo], jobs,
                              lambda fid: (lambda m, t=None: self.log(m, t, fid)),
-                             start=start, done=finish, should_stop=stopped)
+                             start=start, done=finish, should_stop=stopped,
+                             weights={fid: size for fid, _, _, _, _, _, _, size in todo})
             else:
-                for fid, path, _, edits, fopts, pwd in todo:
+                for fid, path, _, edits, fopts, pwd, ext, _ in todo:
                     if stopped():
                         break
                     start(fid)
                     try:
                         outs = pipeline.convert_file(path, fopts, log=lambda m, t=None, fid=fid: self.log(m, t, fid),
-                                                     edits=edits, password=pwd)
+                                                     edits=edits, password=pwd, extracted=ext)
                         finish(fid, True, outs)
                     except Exception as e:  # noqa: BLE001  一个文件失败不影响其它
                         finish(fid, False, ("%s: %s" % (type(e).__name__, e), traceback.format_exc()))
             if st["finished"] < total:
                 self.log("已停止，%d 个文件未转换" % (total - st["finished"]), "warn")
         finally:
+            for fid in list(leased):
+                self._release_extract(fid)
+            leased.clear()
             with self.lock:
                 self.busy = False
             self.emit(type="busy", busy=False, done=st["done"], failed=st["failed"], skipped=st["skipped"])
@@ -778,6 +802,45 @@ class Backend:
         self.extract_order.append(fid)
         return ext
 
+    def _evict_extracts_locked(self, keep_fid=None):
+        """LRU 淘汰超出 _EXTRACT_KEEP 的未租用预览解压缓存，返回待删除目录列表。需在 self.lock 内调用。"""
+        evicted = []
+        while len(self.extract_order) > _EXTRACT_KEEP:
+            victim = next((oid for oid in self.extract_order
+                           if oid != keep_fid and self.extract_leases.get(oid, 0) == 0), None)
+            if victim is None:
+                break
+            self.extract_order.remove(victim)
+            old_f = self.files.get(victim)
+            if old_f and old_f.get("extract"):
+                evicted.append(old_f.pop("extract")["dir"])
+        return evicted
+
+    def _acquire_extract_locked(self, f):
+        """若容器文件的预览解压缓存有效，则递增租约并返回可跨进程传递的浅拷贝；否则返回 None。需在 self.lock 内调用。"""
+        if not f or f["kind"] not in pipeline.CONTAINERS:
+            return None
+        ext = self._valid_extract(f)
+        if not ext:
+            return None
+        fid = f["id"]
+        self.extract_leases[fid] = self.extract_leases.get(fid, 0) + 1
+        return {"dir": ext["dir"], "members": [dict(m) for m in ext["members"]]}
+
+    def _release_extract(self, fid):
+        """释放容器解压缓存租约；归零后清理延迟删除目录并补做 LRU 淘汰。"""
+        to_rm = []
+        with self.lock:
+            cnt = self.extract_leases.get(fid, 0)
+            if cnt <= 1:
+                self.extract_leases.pop(fid, None)
+                to_rm.extend(self._deferred_rm.pop(fid, ()))
+                to_rm.extend(self._evict_extracts_locked())
+            else:
+                self.extract_leases[fid] = cnt - 1
+        for d in to_rm:
+            shutil.rmtree(d, ignore_errors=True)
+
     def _extract_sync(self, fid):
         """确保容器已解压到临时缓存并返回 ext dict（并发请求合并到同一次解压）。在后台线程里调用。"""
         while True:
@@ -793,13 +856,15 @@ class Backend:
                     ev = self.extract_jobs[fid] = threading.Event()
                     path, kind = f["path"], f["kind"]
                     pwd = self.passwords.get(fid)
+                    leased_now = self.extract_leases.get(fid, 0) > 0
                     break
             ev.wait()
-        dest = os.path.join(self.tmp, fid, "src")
+        dest = os.path.join(self.tmp, fid, ("src_" + uuid.uuid4().hex[:6]) if leased_now else "src")
         evicted = []
         try:
             mtime = os.path.getmtime(path)
-            shutil.rmtree(dest, ignore_errors=True)
+            if not leased_now:
+                shutil.rmtree(dest, ignore_errors=True)
             os.makedirs(dest, exist_ok=True)
             _, members = pipeline.scan_container(path, kind, dest,
                                                  log=lambda m, t=None: self.log(m, t, fid), password=pwd)
@@ -810,6 +875,12 @@ class Backend:
                 if ff is None:
                     evicted.append(dest)
                     return None
+                old_ext = ff.get("extract")
+                if old_ext and old_ext.get("dir") and old_ext["dir"] != dest:
+                    if self.extract_leases.get(fid, 0) > 0:
+                        self._deferred_rm.setdefault(fid, []).append(old_ext["dir"])
+                    else:
+                        evicted.append(old_ext["dir"])
                 ext = {"mtime": mtime, "dir": dest, "members": members}
                 ff["extract"] = ext
                 ff["members"] = pub
@@ -822,14 +893,7 @@ class Backend:
                 if fid in self.extract_order:
                     self.extract_order.remove(fid)
                 self.extract_order.append(fid)
-                while len(self.extract_order) > _EXTRACT_KEEP:
-                    old_id = self.extract_order.pop(0)
-                    if old_id == fid:
-                        self.extract_order.append(old_id)
-                        break
-                    old_f = self.files.get(old_id)
-                    if old_f and old_f.get("extract"):
-                        evicted.append(old_f.pop("extract")["dir"])
+                evicted.extend(self._evict_extracts_locked(keep_fid=fid))
             if file_ev is not None:
                 self.emit(type="file", file=file_ev)
             self.emit(type="members", file=fid, members=pub)

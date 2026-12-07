@@ -208,25 +208,67 @@ def apply_tpose(verts, bones, bs, vweights, tpose, log):
             m, t = glob[i]
             q = _m3vec(m, bones[i]["pos"])
             bpos.append((q[0] + t[0], q[1] + t[1], q[2] + t[2]))
-        vpos, vnrm, vmat = [], [], [None] * len(verts)
-        for vi, v in enumerate(verts):
-            wl = vweights[vi]
-            if all(glob[b_][0] is _I3 for b_, _ in wl):
-                vpos.append(v["pos"])
-                vnrm.append(v["normal"])
-                continue
-            m = [0.0] * 9
-            t = [0.0, 0.0, 0.0]
-            for b_, w in wl:
-                gm, gt = glob[b_]
-                for k in range(9):
-                    m[k] += gm[k] * w
-                for k in range(3):
-                    t[k] += gt[k] * w
-            q = _m3vec(m, v["pos"])
-            vpos.append((q[0] + t[0], q[1] + t[1], q[2] + t[2]))
-            vnrm.append(_m3vec(m, v["normal"]))
-            vmat[vi] = m
+        vmat = [None] * len(verts)
+        moved = {b for b, (m, _) in glob.items() if m is not _I3}
+        if moved:
+            for vi, wl in enumerate(vweights):
+                if len(wl) == 1:
+                    b0, w0 = wl[0]
+                    if b0 not in moved:
+                        continue
+                    gm, gt = glob[b0]
+                    if w0 == 1.0:
+                        m0, m1, m2, m3, m4, m5, m6, m7, m8 = gm
+                        t0, t1, t2 = gt
+                        m = gm
+                    else:
+                        m0 = gm[0] * w0
+                        m1 = gm[1] * w0
+                        m2 = gm[2] * w0
+                        m3 = gm[3] * w0
+                        m4 = gm[4] * w0
+                        m5 = gm[5] * w0
+                        m6 = gm[6] * w0
+                        m7 = gm[7] * w0
+                        m8 = gm[8] * w0
+                        t0 = gt[0] * w0
+                        t1 = gt[1] * w0
+                        t2 = gt[2] * w0
+                        m = (m0, m1, m2, m3, m4, m5, m6, m7, m8)
+                else:
+                    hit = False
+                    for b_, _ in wl:
+                        if b_ in moved:
+                            hit = True
+                            break
+                    if not hit:
+                        continue
+                    m0 = m1 = m2 = m3 = m4 = m5 = m6 = m7 = m8 = 0.0
+                    t0 = t1 = t2 = 0.0
+                    for b_, w in wl:
+                        gm, gt = glob[b_]
+                        m0 += gm[0] * w
+                        m1 += gm[1] * w
+                        m2 += gm[2] * w
+                        m3 += gm[3] * w
+                        m4 += gm[4] * w
+                        m5 += gm[5] * w
+                        m6 += gm[6] * w
+                        m7 += gm[7] * w
+                        m8 += gm[8] * w
+                        t0 += gt[0] * w
+                        t1 += gt[1] * w
+                        t2 += gt[2] * w
+                    m = (m0, m1, m2, m3, m4, m5, m6, m7, m8)
+                px, py, pz = vpos[vi]
+                vpos[vi] = (m0 * px + m1 * py + m2 * pz + t0,
+                            m3 * px + m4 * py + m5 * pz + t1,
+                            m6 * px + m7 * py + m8 * pz + t2)
+                nx, ny, nz = vnrm[vi]
+                vnrm[vi] = (m0 * nx + m1 * ny + m2 * nz,
+                            m3 * nx + m4 * ny + m5 * nz,
+                            m6 * nx + m7 * ny + m8 * nz)
+                vmat[vi] = m
     return glob, bpos, vpos, vnrm, vmat
 
 

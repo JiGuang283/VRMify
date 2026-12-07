@@ -5,7 +5,7 @@
 //   tune.js     tune panel (per-model adjustments written into the VRM)
 //   layout.js   drag handles for the column widths
 import { $, S, api, errText, esc, pick, t, toast } from './core.js';
-import { consumePwRetry, openPwModal, renderFiles } from './files.js';
+import { consumePwRetry, openPwModal, renderFile, renderFiles } from './files.js';
 import { applyOptsToForm, renderOutFolder, setOnOptsChange, syncDependents } from './options.js';
 import { appendLog, relocalizeLog, renderStatus } from './run.js';
 import { applyLayout } from './layout.js';
@@ -23,7 +23,7 @@ function applyLang() {
   $('fileList').dataset.empty = t('empty');
   if ($('pwToggle')) $('pwToggle').textContent = t($('pwInput').type === 'password' ? 'pwShow' : 'pwHide');
   renderModeNote();
-  renderStatus(); renderOutFolder(); syncDependents(); relocalizeLog();
+  renderFiles(); renderStatus(); renderOutFolder(); syncDependents(); relocalizeLog();
   syncPreviewBar();
   fillPreviewPanels(viewer.info);
   if (!$('tunePanel').hidden) renderTune();
@@ -66,7 +66,7 @@ function handleEvent(ev) {
     const i = S.files.findIndex((f) => f.id === ev.file.id);
     const was = i >= 0 ? S.files[i].status : null;
     if (i >= 0) S.files[i] = ev.file; else S.files.push(ev.file);
-    renderFiles();
+    renderFile(ev.file.id);
     // a file just finished converting → open it in the preview: the first one of each run (unless the Tune
     // panel has unsaved changes for the model on screen), and the one already on screen (show the real output)
     if (ev.file.status === 'done' && was === 'running') { consumePwRetry(ev.file.id); queueThumb(ev.file); }
@@ -85,7 +85,7 @@ function handleEvent(ev) {
   } else if (ev.type === 'files') loadState();
   else if (ev.type === 'members') {
     const f = S.files.find((x) => x.id === ev.file);
-    if (f && ev.members) { consumePwRetry(ev.file); f.members = ev.members; renderFiles(); }
+    if (f && ev.members) { consumePwRetry(ev.file); f.members = ev.members; renderFile(ev.file); }
     else if (ev.need_password && ev.file === S.current) { showBusy(null); openPwModal(ev.file, 'preview', ev.need_password === 'wrong'); }
     else if (ev.error && ev.file === S.current) { showBusy(null); toast(t('pvFailed', { err: errText(ev.error, ev.error_en) })); }
   } else if (ev.type === 'busy') {

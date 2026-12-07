@@ -7,10 +7,12 @@
     write_glb    —— 打包成 .vrm/.glb
     to_png / decode_image / save_image —— 贴图处理
 """
+import array
 import io
 import json
 import os
 import struct
+import sys
 import zlib
 
 from . import imgio
@@ -29,6 +31,11 @@ _COMP_FMT = {FLOAT: "<f", UNSIGNED_BYTE: "<B", SHORT: "<h",
              UNSIGNED_SHORT: "<H", UNSIGNED_INT: "<I"}
 _COMP_SIZE = {FLOAT: 4, UNSIGNED_BYTE: 1, SHORT: 2,
               UNSIGNED_SHORT: 2, UNSIGNED_INT: 4}
+_ARR_CODE = {FLOAT: "f", UNSIGNED_BYTE: "B", SHORT: "h",
+             UNSIGNED_SHORT: "H", UNSIGNED_INT: "I"}
+_FAST_ARR = ({ct: code for ct, code in _ARR_CODE.items()
+              if array.array(code).itemsize == _COMP_SIZE[ct]}
+             if sys.byteorder == "little" else {})
 _TYPE_COUNT = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4,
                "MAT4": 16}
 
@@ -60,17 +67,29 @@ class GLBBuilder:
     # -- accessor
     def add_accessor(self, values, comp_type, type_str,
                      target=None, minmax=True):
-        """values: 展平的 python 数字列表。"""
+        """values: 展平的 python 数字列表或匹配的 array.array。"""
         n = _TYPE_COUNT[type_str]
         count = len(values) // n
-        fmt = _COMP_FMT[comp_type]
-        data = struct.pack("<%d%s" % (len(values), fmt[1:]), *values)
-        bv = self.add_bytes(data, target)
+        code = _FAST_ARR.get(comp_type)
+        if code is not None and isinstance(values, array.array) and values.typecode == code:
+            bv = self.add_bytes(memoryview(values).cast("B"), target)
+        else:
+            fmt = _COMP_FMT[comp_type]
+            data = struct.pack("<%d%s" % (len(values), fmt[1:]), *values)
+            bv = self.add_bytes(data, target)
         acc = {"bufferView": bv, "componentType": comp_type,
                "count": count, "type": type_str}
         if minmax and count:
-            lo = [min(values[i::n]) for i in range(n)]
-            hi = [max(values[i::n]) for i in range(n)]
+            if n == 1:
+                lo = [min(values)]
+                hi = [max(values)]
+            else:
+                lo = []
+                hi = []
+                for i in range(n):
+                    col = values[i::n]
+                    lo.append(min(col))
+                    hi.append(max(col))
             if comp_type == UNSIGNED_SHORT:
                 acc["min"] = [int(x) & 0xFFFF for x in lo]
                 acc["max"] = [int(x) & 0xFFFF for x in hi]
@@ -94,8 +113,14 @@ class GLBBuilder:
             indices, values = [0], [0.0] * n
         ib = self.add_bytes(struct.pack("<%dI" % len(indices), *indices))
         vb = self.add_bytes(struct.pack("<%df" % len(values), *values))
-        lo = [min([0.0] + values[i::n]) for i in range(n)]
-        hi = [max([0.0] + values[i::n]) for i in range(n)]
+        lo = []
+        hi = []
+        for i in range(n):
+            col = values[i::n]
+            mn = min(col)
+            mx = max(col)
+            lo.append(mn if mn < 0.0 else 0.0)
+            hi.append(mx if mx > 0.0 else 0.0)
         self.accessors.append({
             "componentType": FLOAT, "count": count, "type": type_str,
             "min": lo, "max": hi,
@@ -649,11 +674,30 @@ def decode_image(data):
 def decode_rgba(data, max_pixels=4 << 20):
     """贴图字节 → (宽, 高, 行列表)，每行是 (r, g, b, a) 元组的列表；失败返回 None。
 
-    纯 Python，给 toon 渐变这类小图取色用（BMP / TGA / DDS 先转成 PNG）。
-    只支持 8 位、非隔行的 PNG；超过 max_pixels 的大图不解（太慢）。
+    给 toon 渐变这类小图取色用。装了 Pillow 时直接用 C 解码，没装或解不开时回退纯 Python
+    （BMP / TGA / DDS 先转成 PNG，只支持 8 位、非隔行的 PNG；超过 max_pixels 的大图不解）。
     """
     if not data:
         return None
+    try:
+        from PIL import Image
+    except ImportError:
+        Image = None
+    if Image is not None:
+        try:
+            im = _bmp_pil(Image, data) if data[:2] == b"BM" else Image.open(io.BytesIO(data))
+            if im is not None:
+                try:
+                    w, h = im.size
+                    if w <= 0 or h <= 0 or w * h > max_pixels:
+                        return None
+                    raw = im.convert("RGBA").tobytes()
+                finally:
+                    im.close()
+                px = list(zip(raw[0::4], raw[1::4], raw[2::4], raw[3::4]))
+                return w, h, [px[y * w:(y + 1) * w] for y in range(h)]
+        except Exception:  # noqa: BLE001  罕见格式或坏图：回退纯 Python 版
+            pass
     if data[:8] != b"\x89PNG\r\n\x1a\n":
         data = decode_image(data)
         if not data or data[:8] != b"\x89PNG\r\n\x1a\n":

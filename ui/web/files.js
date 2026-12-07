@@ -78,95 +78,9 @@ $('pwForm').addEventListener('submit', async (e) => {
   }
 });
 
-export function renderFiles() {
-  const ul = $('fileList');
-  ul.innerHTML = '';
-  for (const f of S.files) {
-    const li = document.createElement('li');
-    li.className = 'file' + (f.id === S.current ? ' current' : '');
-    const btn = (act, icon, key) => `<button class="icon" data-act="${act}" title="${esc(t(key))}" aria-label="${esc(t(key))}">${icon}</button>`;
-    const chipCls = f.need_password && f.status !== 'running' && f.status !== 'done' ? 'locked' : f.status;
-    li.innerHTML = `<div class="row1"><span class="kind">${f.kind}</span>
-      <span class="name" title="${esc(f.path)} · ${fmtSize(f.size)}">${esc(f.name)}</span>
-      ${f.tuned ? `<span class="chip tuned" title="${esc(t('tuned'))}">✎</span>` : ''}<span class="chip ${chipCls}">${t('st_' + chipCls)}</span>
-      ${btn('preview', '👁', 'preview')}${btn('reveal', '📂', 'reveal')}${btn('remove', '✕', 'remove')}</div>`;
+const rowById = new Map();
 
-    const multi = Array.isArray(f.members) && f.members.length >= 2;
-    let extraOuts = f.outputs;
-    if (multi) {
-      const outByName = new Map(f.outputs.map((o) => [modelOf(o.name), o]));
-      const memberNames = new Set(f.members.map((m) => m.name));
-      extraOuts = f.outputs.filter((o) => !memberNames.has(modelOf(o.name)));
-      const baseCounts = {};
-      for (const m of f.members) {
-        const b = m.rel.split('/').pop();
-        baseCounts[b] = (baseCounts[b] || 0) + 1;
-      }
-      const open = f.id in S.expanded ? S.expanded[f.id] : (f.members.length <= 6);
-      const wrap = document.createElement('div'); wrap.className = 'members';
-      wrap.innerHTML = `<div class="members-head" data-act="toggle-members"><span>${open ? '▾' : '▸'}</span><span>${esc(t('archiveModels', { n: f.members.length }))}</span></div>`;
-      if (open) {
-        const list = document.createElement('div'); list.className = 'members-list';
-        for (const m of f.members) {
-          const out = outByName.get(m.name);
-          const base = m.rel.split('/').pop();
-          const label = baseCounts[base] > 1 ? m.rel : base;
-          const active = f.id === S.current && (S.pv.member === m.rel || (!S.pv.member && S.pv.model === m.name));
-          const skipped = f.status === 'done' && !out;
-          const row = document.createElement('div');
-          row.className = 'member' + (active ? ' active' : '') + (skipped ? ' skipped' : '');
-          row.dataset.member = m.rel;
-          row.title = out ? out.path : `${m.rel} · ${fmtSize(m.size)}`;
-          row.innerHTML = (out ? '<span class="m-dot"></span>' : '') +
-            `<span class="m-name">${esc(label)}</span>` +
-            `<span class="m-meta">${skipped ? esc(t('memberSkipped')) : fmtSize(m.size)}</span>`;
-          list.append(row);
-        }
-        wrap.append(list);
-      }
-      li.append(wrap);
-    }
-    if (extraOuts.length) {
-      const d = document.createElement('div'); d.className = 'outs';
-      d.innerHTML = t('outputs') + '：' + extraOuts.map((o) => {
-        const k = f.outputs.indexOf(o);
-        const active = f.id === S.current && (o.url ? o.url === modelUrl : S.pv.model === modelOf(o.name));
-        return `<a data-out="${k}" class="${active ? 'active' : ''}" title="${esc(o.path)}">${esc(o.name)}</a>`;
-      }).join('');
-      li.append(d);
-    }
-    if (f.need_password && f.status !== 'running' && f.status !== 'done') {
-      const row = document.createElement('div'); row.className = 'pw-row';
-      row.innerHTML = `<span class="err">${esc(t(f.need_password === 'wrong' ? 'pwWrong' : 'pwNeed'))}</span>` +
-        `<button class="btn small" data-act="unlock">${esc(t('pwEnterBtn'))}</button>`;
-      li.append(row);
-    } else if (f.error) { const d = document.createElement('div'); d.className = 'err'; d.textContent = pick(f.error, f.error_en); li.append(d); }
-    if (f.status === 'skipped') { const d = document.createElement('div'); d.className = 'note'; d.textContent = t('skippedNote'); li.append(d); }
-    li.addEventListener('click', (e) => {
-      const actEl = e.target.closest('[data-act]');
-      const act = actEl ? actEl.dataset.act : undefined;
-      const memEl = e.target.closest('[data-member]');
-      const outEl = e.target.closest('[data-out]');
-      if (act === 'toggle-members') {
-        const cur = f.id in S.expanded ? S.expanded[f.id] : (f.members.length <= 6);
-        S.expanded[f.id] = !cur; renderFiles();
-      } else if (act === 'unlock') {
-        openPwModal(f.id, f.status === 'error' ? 'convert' : 'preview', f.need_password === 'wrong');
-      } else if (act === 'remove') api('/api/remove', { ids: [f.id] });
-      else if (act === 'reveal') {
-        const activeOut = f.id === S.current && S.pv.model && f.outputs.find((o) => modelOf(o.name) === S.pv.model);
-        const p = activeOut ? activeOut.path : (f.outputs.length ? f.outputs[f.outputs.length - 1].path : f.path);
-        api('/api/open', { path: p });
-      } else if (memEl) {
-        previewFile(f.id, { member: memEl.dataset.member });
-      } else if (outEl) {
-        const k = +outEl.dataset.out, o = f.outputs[k];
-        if (o.previewable || o.url) previewFile(f.id, { output: k });
-        else api('/api/open', { path: o.path });
-      } else previewFile(f.id);
-    });
-    ul.append(li);
-  }
+export function syncStartButton() {
   $('drop').classList.toggle('compact', S.files.length > 0);
   $('drop').firstElementChild.textContent = t(S.files.length ? 'dropHintShort' : 'dropHint');
   const conv = S.files.filter((f) => f.kind !== 'vrm' && f.status !== 'running');
@@ -175,6 +89,126 @@ export function renderFiles() {
   $('startLabel').textContent = t(todo || !n ? 'start' : 'restart');
   $('startCount').textContent = n ? `(${n})` : '';
   $('start').disabled = S.busy || !n;
+}
+
+function buildFileRow(f) {
+  const li = document.createElement('li');
+  li.className = 'file' + (f.id === S.current ? ' current' : '');
+  li.dataset.fid = f.id;
+  const btn = (act, icon, key) => `<button class="icon" data-act="${act}" title="${esc(t(key))}" aria-label="${esc(t(key))}">${icon}</button>`;
+  const chipCls = f.need_password && f.status !== 'running' && f.status !== 'done' ? 'locked' : f.status;
+  li.innerHTML = `<div class="row1"><span class="kind">${f.kind}</span>
+    <span class="name" title="${esc(f.path)} · ${fmtSize(f.size)}">${esc(f.name)}</span>
+    ${f.tuned ? `<span class="chip tuned" title="${esc(t('tuned'))}">✎</span>` : ''}<span class="chip ${chipCls}">${t('st_' + chipCls)}</span>
+    ${btn('preview', '👁', 'preview')}${btn('reveal', '📂', 'reveal')}${btn('remove', '✕', 'remove')}</div>`;
+
+  const multi = Array.isArray(f.members) && f.members.length >= 2;
+  let extraOuts = f.outputs;
+  if (multi) {
+    const outByName = new Map(f.outputs.map((o) => [modelOf(o.name), o]));
+    const memberNames = new Set(f.members.map((m) => m.name));
+    extraOuts = f.outputs.filter((o) => !memberNames.has(modelOf(o.name)));
+    const baseCounts = {};
+    for (const m of f.members) {
+      const b = m.rel.split('/').pop();
+      baseCounts[b] = (baseCounts[b] || 0) + 1;
+    }
+    const open = f.id in S.expanded ? S.expanded[f.id] : (f.members.length <= 6);
+    const wrap = document.createElement('div'); wrap.className = 'members';
+    wrap.innerHTML = `<div class="members-head" data-act="toggle-members"><span>${open ? '▾' : '▸'}</span><span>${esc(t('archiveModels', { n: f.members.length }))}</span></div>`;
+    if (open) {
+      const list = document.createElement('div'); list.className = 'members-list';
+      for (const m of f.members) {
+        const out = outByName.get(m.name);
+        const base = m.rel.split('/').pop();
+        const label = baseCounts[base] > 1 ? m.rel : base;
+        const active = f.id === S.current && (S.pv.member === m.rel || (!S.pv.member && S.pv.model === m.name));
+        const skipped = f.status === 'done' && !out;
+        const row = document.createElement('div');
+        row.className = 'member' + (active ? ' active' : '') + (skipped ? ' skipped' : '');
+        row.dataset.member = m.rel;
+        row.title = out ? out.path : `${m.rel} · ${fmtSize(m.size)}`;
+        row.innerHTML = (out ? '<span class="m-dot"></span>' : '') +
+          `<span class="m-name">${esc(label)}</span>` +
+          `<span class="m-meta">${skipped ? esc(t('memberSkipped')) : fmtSize(m.size)}</span>`;
+        list.append(row);
+      }
+      wrap.append(list);
+    }
+    li.append(wrap);
+  }
+  if (extraOuts.length) {
+    const d = document.createElement('div'); d.className = 'outs';
+    d.innerHTML = t('outputs') + '：' + extraOuts.map((o) => {
+      const k = f.outputs.indexOf(o);
+      const active = f.id === S.current && (o.url ? o.url === modelUrl : S.pv.model === modelOf(o.name));
+      return `<a data-out="${k}" class="${active ? 'active' : ''}" title="${esc(o.path)}">${esc(o.name)}</a>`;
+    }).join('');
+    li.append(d);
+  }
+  if (f.need_password && f.status !== 'running' && f.status !== 'done') {
+    const row = document.createElement('div'); row.className = 'pw-row';
+    row.innerHTML = `<span class="err">${esc(t(f.need_password === 'wrong' ? 'pwWrong' : 'pwNeed'))}</span>` +
+      `<button class="btn small" data-act="unlock">${esc(t('pwEnterBtn'))}</button>`;
+    li.append(row);
+  } else if (f.error) { const d = document.createElement('div'); d.className = 'err'; d.textContent = pick(f.error, f.error_en); li.append(d); }
+  if (f.status === 'skipped') { const d = document.createElement('div'); d.className = 'note'; d.textContent = t('skippedNote'); li.append(d); }
+  li.addEventListener('click', (e) => {
+    const actEl = e.target.closest('[data-act]');
+    const act = actEl ? actEl.dataset.act : undefined;
+    const memEl = e.target.closest('[data-member]');
+    const outEl = e.target.closest('[data-out]');
+    if (act === 'toggle-members') {
+      const cur = f.id in S.expanded ? S.expanded[f.id] : (f.members.length <= 6);
+      S.expanded[f.id] = !cur; renderFile(f.id);
+    } else if (act === 'unlock') {
+      openPwModal(f.id, f.status === 'error' ? 'convert' : 'preview', f.need_password === 'wrong');
+    } else if (act === 'remove') api('/api/remove', { ids: [f.id] });
+    else if (act === 'reveal') {
+      const activeOut = f.id === S.current && S.pv.model && f.outputs.find((o) => modelOf(o.name) === S.pv.model);
+      const p = activeOut ? activeOut.path : (f.outputs.length ? f.outputs[f.outputs.length - 1].path : f.path);
+      api('/api/open', { path: p });
+    } else if (memEl) {
+      previewFile(f.id, { member: memEl.dataset.member });
+    } else if (outEl) {
+      const k = +outEl.dataset.out, o = f.outputs[k];
+      if (o.previewable || o.url) previewFile(f.id, { output: k });
+      else api('/api/open', { path: o.path });
+    } else previewFile(f.id);
+  });
+  return li;
+}
+
+export function renderFile(fid) {
+  const ul = $('fileList');
+  const f = S.files.find((x) => x.id === fid);
+  const oldLi = rowById.get(fid);
+  if (!f) {
+    if (oldLi) { oldLi.remove(); rowById.delete(fid); }
+    syncStartButton();
+    return;
+  }
+  const li = buildFileRow(f);
+  if (oldLi && oldLi.parentNode === ul) {
+    oldLi.replaceWith(li);
+  } else {
+    ul.append(li);
+  }
+  rowById.set(fid, li);
+  syncStartButton();
+}
+
+export function renderFiles() {
+  const ul = $('fileList');
+  rowById.clear();
+  const frag = document.createDocumentFragment();
+  for (const f of S.files) {
+    const li = buildFileRow(f);
+    rowById.set(f.id, li);
+    frag.append(li);
+  }
+  ul.replaceChildren(frag);
+  syncStartButton();
 }
 
 // In the pywebview window files come with their paths: the native dialog (/api/pick) and the backend's own drop

@@ -120,6 +120,65 @@ _IDX = {1: "b", 2: "h", 4: "i"}                 # 索引宽度 → struct 格式
 _ARR = {1: "B", 2: "H", 4: "I"}                 # 无符号索引宽度 → array.array 类型码
 
 
+def read_pmx_textures(path):
+    """仅读取 PMX 的模型名与贴图路径列表，跳过顶点 / 面及后续段落，返回 (name, textures)。
+
+    专用于 ZIP 文件名编码校正等只需贴图表与模型名的场景，零顶点对象分配。
+    """
+    with open(path, "rb") as f:
+        d = f.read()
+    if d[:4] != b"PMX ":
+        raise ValueError("不是 PMX 文件：%s" % path)
+    r = _R(d)
+    r.p = 8
+    gc = r.u8()
+    g = [r.u8() for _ in range(gc)]
+    while len(g) < 8:
+        g.append(1)
+    enc, add_uv, vi, _ti, _mi, bi, _moi, _ri = g[:8]
+    r.enc = enc
+    name = r.text()
+    r.text()                                         # name_en
+    r.text()                                         # comment
+    r.text()                                         # comment_en
+
+    # 仅按权重类型累加顶点字节跨度，不解包浮点、不建 dict
+    r.sec = "顶点"
+    nvert = r.i32("vertex count")
+    dlen = len(d)
+    if nvert < 0:
+        r._need(dlen + 1, "vertex count")
+    head_size = (8 + 4 * add_uv) * 4
+    s0 = head_size + 1 + bi + 4                      # BDEF1 (+ 默认回退)
+    s1 = head_size + 1 + 2 * bi + 8                  # BDEF2
+    s2 = head_size + 1 + 4 * bi + 20                 # BDEF4 / QDEF
+    s3 = head_size + 1 + 2 * bi + 44                 # SDEF
+    steps = (s0, s1, s2, s3, s2)
+    p = r.p
+    for _ in range(nvert):
+        wp = p + head_size
+        if wp >= dlen:
+            r.p = p
+            r._need(head_size + 1, "vertex")
+        wt = d[wp]
+        p += steps[wt] if wt < 5 else s0
+    if p > dlen:
+        r.p = p
+        r._need(0, "vertex")
+    r.p = p
+
+    r.sec = "面"
+    nface = r.i32("face count")
+    if nface < 0:
+        r._need(dlen + 1, "faces")
+    r._need(nface * vi, "faces")
+    r.p += nface * vi
+
+    r.sec = "贴图"
+    textures = [r.text() for _ in range(r.i32("texture count"))]
+    return name, textures
+
+
 def read_pmx(path):
     with open(path, "rb") as f:
         d = f.read()
@@ -141,51 +200,141 @@ def read_pmx(path):
     m["comment"] = r.text()
     m["comment_en"] = r.text()
 
-    # ---- vertices：每个顶点按固定布局批量解（逐个字段 struct.unpack 是读大模型时最慢的一段）
+    # ---- vertices：每个顶点按固定布局合并单次 Struct 批量解（兼容 add_uv == 0 与 add_uv > 0）
     r.sec = "顶点"
+    nvert = r.i32("vertex count")
     verts = []
-    head = struct.Struct("<%df" % (8 + 4 * add_uv))           # 位置、法线、UV、追加 UV
-    bone_st = {n: struct.Struct("<%d%s" % (n, _IDX[bi])) for n in (1, 2, 4)}
-    float_st = {n: struct.Struct("<%df" % n) for n in (1, 4, 9)}
-    for vi_ in range(r.i32("vertex count")):
+    v_append = verts.append
+    bfmt = _IDX[bi]
+    p = r.p
+    dlen = len(d)
+    vi_ = 0
+    nf_h = 8 + 4 * add_uv
+    wt_off = nf_h * 4
+    st0 = struct.Struct("<%dfx%sf" % (nf_h, bfmt))
+    st1 = struct.Struct("<%dfx2%s2f" % (nf_h, bfmt))
+    st2 = struct.Struct("<%dfx4%s5f" % (nf_h, bfmt))
+    st3 = struct.Struct("<%dfx2%s11f" % (nf_h, bfmt))
+    u0, sz0 = st0.unpack_from, st0.size
+    u1, sz1 = st1.unpack_from, st1.size
+    u2, sz2 = st2.unpack_from, st2.size
+    u3, sz3 = st3.unpack_from, st3.size
+    try:
+        if add_uv == 0:
+            for vi_ in range(nvert):
+                wt = d[p + 32]
+                if wt == 1:
+                    v = u1(d, p)
+                    p += sz1
+                    v_append({"pos": v[0:3], "normal": v[3:6], "uv": v[6:8], "add_uv": [],
+                              "wtype": 1, "wbones": [v[8], v[9]], "wweights": [v[10]],
+                              "sdef": None, "edge": v[11]})
+                elif wt == 2 or wt == 4:
+                    v = u2(d, p)
+                    p += sz2
+                    v_append({"pos": v[0:3], "normal": v[3:6], "uv": v[6:8], "add_uv": [],
+                              "wtype": wt, "wbones": [v[8], v[9], v[10], v[11]],
+                              "wweights": [v[12], v[13], v[14], v[15]],
+                              "sdef": None, "edge": v[16]})
+                elif wt == 0:
+                    v = u0(d, p)
+                    p += sz0
+                    v_append({"pos": v[0:3], "normal": v[3:6], "uv": v[6:8], "add_uv": [],
+                              "wtype": 0, "wbones": [v[8]], "wweights": [],
+                              "sdef": None, "edge": v[9]})
+                elif wt == 3:
+                    v = u3(d, p)
+                    p += sz3
+                    v_append({"pos": v[0:3], "normal": v[3:6], "uv": v[6:8], "add_uv": [],
+                              "wtype": 3, "wbones": [v[8], v[9]], "wweights": [v[10]],
+                              "sdef": (v[11:14], v[14:17], v[17:20]), "edge": v[20]})
+                else:
+                    v = u0(d, p)
+                    p += sz0
+                    v_append({"pos": v[0:3], "normal": v[3:6], "uv": v[6:8], "add_uv": [],
+                              "wtype": wt, "wbones": [v[8]], "wweights": [],
+                              "sdef": None, "edge": v[9]})
+        else:
+            k0 = nf_h
+            k1, k2, k3, k4 = k0 + 1, k0 + 2, k0 + 3, k0 + 4
+            k5, k6, k7, k8 = k0 + 5, k0 + 6, k0 + 7, k0 + 8
+            k9, k12 = k0 + 9, k0 + 12
+            au_ranges = tuple((8 + 4 * k, 12 + 4 * k) for k in range(add_uv)) if add_uv > 4 else ()
+            for vi_ in range(nvert):
+                wt = d[p + wt_off]
+                if wt == 2 or wt == 4:
+                    v = u2(d, p)
+                    p += sz2
+                    wb = [v[k0], v[k1], v[k2], v[k3]]
+                    ww = [v[k4], v[k5], v[k6], v[k7]]
+                    sdef = None
+                    edge = v[k8]
+                elif wt == 1:
+                    v = u1(d, p)
+                    p += sz1
+                    wb = [v[k0], v[k1]]
+                    ww = [v[k2]]
+                    sdef = None
+                    edge = v[k3]
+                elif wt == 0:
+                    v = u0(d, p)
+                    p += sz0
+                    wb = [v[k0]]
+                    ww = []
+                    sdef = None
+                    edge = v[k1]
+                elif wt == 3:
+                    v = u3(d, p)
+                    p += sz3
+                    wb = [v[k0], v[k1]]
+                    ww = [v[k2]]
+                    sdef = (v[k3:k6], v[k6:k9], v[k9:k12])
+                    edge = v[k12]
+                else:
+                    v = u0(d, p)
+                    p += sz0
+                    wb = [v[k0]]
+                    ww = []
+                    sdef = None
+                    edge = v[k1]
+                if add_uv == 1:
+                    au = [v[8:12]]
+                elif add_uv == 2:
+                    au = [v[8:12], v[12:16]]
+                elif add_uv == 3:
+                    au = [v[8:12], v[12:16], v[16:20]]
+                elif add_uv == 4:
+                    au = [v[8:12], v[12:16], v[16:20], v[20:24]]
+                else:
+                    au = [v[a:b] for a, b in au_ranges]
+                v_append({"pos": v[0:3], "normal": v[3:6], "uv": v[6:8], "add_uv": au,
+                          "wtype": wt, "wbones": wb, "wweights": ww,
+                          "sdef": sdef, "edge": edge})
+    except (IndexError, struct.error):
         r.sec = "顶点[%d]" % vi_
-        r._need(head.size + 1, "vertex")
-        v = head.unpack_from(d, r.p)
-        r.p += head.size
-        pos, nrm, uv = v[0:3], v[3:6], v[6:8]
-        au = [v[8 + 4 * k:12 + 4 * k] for k in range(add_uv)]
-        wt = d[r.p]
-        r.p += 1
-        nb = WEIGHT_BONES.get(wt, 1)
-        nf = WEIGHT_FLOATS.get(wt, 0)
-        st = bone_st[nb]
-        r._need(st.size, "weight bones")
-        bs = list(st.unpack_from(d, r.p))
-        r.p += st.size
-        ws = []
-        if nf:
-            st = float_st[nf]
-            r._need(st.size, "weights")
-            ws = list(st.unpack_from(d, r.p))
-            r.p += st.size
-        sdef = None
-        if wt == 3:
-            st = float_st[9]
-            r._need(st.size, "SDEF")
-            c = st.unpack_from(d, r.p)
-            r.p += st.size
-            sdef = (c[0:3], c[3:6], c[6:9])
-        edge = r.f32()
-        verts.append({"pos": pos, "normal": nrm, "uv": uv, "add_uv": au,
-                      "wtype": wt, "wbones": bs, "wweights": ws,
-                      "sdef": sdef, "edge": edge})
+        r.p = p
+        r._need(dlen + 1, "vertex")
+    r.p = p
     m["vertices"] = verts
 
-    # ---- faces（一次解完）
+    # ---- faces（小端用 array.array 直接解，免构造中间大 tuple）
     r.sec = "面"
     nface = r.i32("face count")
+    if nface < 0:
+        r._need(dlen + 1, "faces")
     r._need(nface * vi, "faces")
-    m["faces"] = list(struct.unpack_from("<%d%s" % (nface, _IDX[vi].upper()), d, r.p))
+    mv = memoryview(d)
+    if nface == 0:
+        m["faces"] = []
+    elif sys.byteorder == "little":
+        arr = array.array(_ARR[vi])
+        if arr.itemsize == vi:
+            arr.frombytes(mv[r.p:r.p + nface * vi])
+            m["faces"] = arr.tolist()
+        else:
+            m["faces"] = list(struct.unpack_from("<%d%s" % (nface, _IDX[vi].upper()), d, r.p))
+    else:
+        m["faces"] = list(struct.unpack_from("<%d%s" % (nface, _IDX[vi].upper()), d, r.p))
     r.p += nface * vi
 
     # ---- textures
@@ -311,7 +460,10 @@ def read_pmx(path):
             st = vert_st if kind == 1 else uv_st
             size = max(n, 0) * st.size
             r._need(size, "morph offsets")
-            offs =[(o[0], o[1:]) for o in st.iter_unpack(d[r.p:r.p + size])]
+            if kind == 1:
+                offs = [(o0, (o1, o2, o3)) for o0, o1, o2, o3 in st.iter_unpack(mv[r.p:r.p + size])]
+            else:
+                offs = [(o0, (o1, o2, o3, o4)) for o0, o1, o2, o3, o4 in st.iter_unpack(mv[r.p:r.p + size])]
             r.p += size
             n = 0
         for _ in range(n):
@@ -848,12 +1000,14 @@ def write_pmx(model, path):
 
 
 # ------------------------------------------------------- 缠绕顺序自动判定 --
-def detect_winding(positions, normals, faces, sample=4000):
+def detect_winding(positions, normals, faces, sample=4000, axis_sign=(1.0, 1.0, 1.0), scale=1.0):
     """判断三角形的缠绕方向是否与法线一致。
 
     positions: [(x,y,z), ...]
     normals  : [(x,y,z), ...]  与 positions 一一对应
     faces    : [i0,i1,i2, ...] 展平的索引
+    axis_sign: 可选三轴镜像符号 (sx, sy, sz)，仅对抽样面应用，避免先全量变换所有顶点
+    scale    : 可选统一缩放系数（与 axis_sign 一起还原 xf 后的退化面判定阈值）
 
     返回 (need_flip, agree, disagree)：
       need_flip=True 表示按现在的顺序算出来的几何法线与顶点法线相反，
@@ -868,30 +1022,45 @@ def detect_winding(positions, normals, faces, sample=4000):
     表现就是大面积镂空 + 轮廓线糊成一片黑。
     """
     n_tri = len(faces) // 3
-    if n_tri == 0 or not normals or len(normals) < len(positions):
+    n_pos = len(positions)
+    if n_tri == 0 or not normals or len(normals) < n_pos:
         return False, 0, 0
     step = 1 if n_tri <= sample else (n_tri + sample - 1) // sample
+    sx, sy, sz = axis_sign
+    px, py, pz = sx * scale, sy * scale, sz * scale
+    use_xf = (px != 1.0 or py != 1.0 or pz != 1.0 or sx != 1.0 or sy != 1.0 or sz != 1.0)
     agree = disagree = 0
     for t in range(0, n_tri, step):
-        a = faces[t * 3]
-        b = faces[t * 3 + 1]
-        c = faces[t * 3 + 2]
-        if a >= len(positions) or b >= len(positions) or c >= len(positions):
+        i3 = t * 3
+        a = faces[i3]
+        b = faces[i3 + 1]
+        c = faces[i3 + 2]
+        if a >= n_pos or b >= n_pos or c >= n_pos:
             continue
         pa, pb, pc = positions[a], positions[b], positions[c]
-        e1 = (pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2])
-        e2 = (pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2])
-        gn = (e1[1] * e2[2] - e1[2] * e2[1],
-              e1[2] * e2[0] - e1[0] * e2[2],
-              e1[0] * e2[1] - e1[1] * e2[0])
-        if abs(gn[0]) + abs(gn[1]) + abs(gn[2]) < 1e-12:
+        if use_xf:
+            pax, pay, paz = pa[0] * px, pa[1] * py, pa[2] * pz
+            e1x, e1y, e1z = pb[0] * px - pax, pb[1] * py - pay, pb[2] * pz - paz
+            e2x, e2y, e2z = pc[0] * px - pax, pc[1] * py - pay, pc[2] * pz - paz
+        else:
+            pax, pay, paz = pa[0], pa[1], pa[2]
+            e1x, e1y, e1z = pb[0] - pax, pb[1] - pay, pb[2] - paz
+            e2x, e2y, e2z = pc[0] - pax, pc[1] - pay, pc[2] - paz
+        gnx = e1y * e2z - e1z * e2y
+        gny = e1z * e2x - e1x * e2z
+        gnz = e1x * e2y - e1y * e2x
+        if abs(gnx) + abs(gny) + abs(gnz) < 1e-12:
             continue
-        na = normals[a]
-        nb = normals[b]
-        nc = normals[c]
-        vn = (na[0] + nb[0] + nc[0], na[1] + nb[1] + nc[1],
-              na[2] + nb[2] + nc[2])
-        d = gn[0] * vn[0] + gn[1] * vn[1] + gn[2] * vn[2]
+        na, nb, nc = normals[a], normals[b], normals[c]
+        if use_xf:
+            vnx = (na[0] + nb[0] + nc[0]) * sx
+            vny = (na[1] + nb[1] + nc[1]) * sy
+            vnz = (na[2] + nb[2] + nc[2]) * sz
+        else:
+            vnx = na[0] + nb[0] + nc[0]
+            vny = na[1] + nb[1] + nc[1]
+            vnz = na[2] + nb[2] + nc[2]
+        d = gnx * vnx + gny * vny + gnz * vnz
         if d > 0:
             agree += 1
         elif d < 0:

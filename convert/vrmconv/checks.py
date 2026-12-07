@@ -64,10 +64,21 @@ def follow(bones, bs, raw_weights, vweights, tol=0.3):
         if any(abs(r - (1.0 if h in got else 0.0)) >= tol for h, r in want.items()) or \
                 any(h not in want for h in got):
             odd.add(b)
+    if not odd:
+        return []
     found = {}
     for vi, wl in enumerate(raw_weights):
-        if odd.isdisjoint(b for b, _ in wl):
-            continue
+        if len(wl) == 1:
+            if wl[0][0] not in odd:
+                continue
+        else:
+            hit = False
+            for b, _ in wl:
+                if b in odd:
+                    hit = True
+                    break
+            if not hit:
+                continue
         want = {}
         for b, w in wl:
             for h, r in memo_m[b].items():
@@ -96,7 +107,7 @@ def _depth(parents, i):
     return d
 
 
-def odd_bones(bs, bpos, vpos, far=0.1, seg=0.35, side=0.02):
+def odd_bones(bs, bpos, vpos, far=0.1, seg=0.35, side=0.02, _height=None):
     """→ [(humanoid 骨位, 骨, 原因, 数值)]：位置明显不对的 humanoid 骨（PMX 坐标、T-pose 后，角色左边是 +X）。
 
     多半是模型外面的控制骨（调整用的「肩調整」之类）被当成了 humanoid 骨，动作时肩膀、手臂会被拉过去：
@@ -107,13 +118,16 @@ def odd_bones(bs, bpos, vpos, far=0.1, seg=0.35, side=0.02):
     """
     if not vpos or not bs.human_b:
         return []
-    ys = [p[1] for p in vpos]
-    h = max(ys) - min(ys)
+    if _height is None:
+        ys = [p[1] for p in vpos]
+        h = max(ys) - min(ys)
+    else:
+        h = _height
     if h <= 1e-6:
         return []
     cell = h * far / 2
-    occ = {(int(p[0] // cell), int(p[1] // cell), int(p[2] // cell)) for p in vpos}
     out = []
+    need_far = []
     for slot_, i in bs.human_b.items():
         p = bpos[i]
         if (slot_.startswith("left") and p[0] < -side * h) or (slot_.startswith("right") and p[0] > side * h):
@@ -123,11 +137,31 @@ def odd_bones(bs, bpos, vpos, far=0.1, seg=0.35, side=0.02):
         if par and math.dist(p, bpos[bs.human_b[par]]) > seg * h:
             out.append((slot_, i, "seg", (par, math.dist(p, bpos[bs.human_b[par]]) / h)))
             continue
-        x, y, z = (int(c // cell) for c in p)
-        if not any((x + dx, y + dy, z + dz) in occ
-                   for dx in (-2, -1, 0, 1, 2) for dy in (-2, -1, 0, 1, 2) for dz in (-2, -1, 0, 1, 2)):
-            out.append((slot_, i, "far", far))
-    return out
+        need_far.append((len(out), slot_, i, int(p[0] // cell), int(p[1] // cell), int(p[2] // cell)))
+        out.append(None)
+    if need_far:
+        # 先用 1/16 粗采样验证，绝大多数正常人形骨可立即命中；仅对未命中的极少数骨骼在对应包围盒内全量精确复核
+        occ = {(int(p[0] // cell), int(p[1] // cell), int(p[2] // cell)) for p in vpos[::16]}
+        miss = []
+        for pos_idx, slot_, i, x, y, z in need_far:
+            if not any((x + dx, y + dy, z + dz) in occ
+                       for dx in (-2, -1, 0, 1, 2) for dy in (-2, -1, 0, 1, 2) for dz in (-2, -1, 0, 1, 2)):
+                miss.append((pos_idx, slot_, i, x, y, z))
+        if miss:
+            bx0 = (min(m[3] for m in miss) - 2) * cell - 1e-6
+            bx1 = (max(m[3] for m in miss) + 3) * cell + 1e-6
+            by0 = (min(m[4] for m in miss) - 2) * cell - 1e-6
+            by1 = (max(m[4] for m in miss) + 3) * cell + 1e-6
+            bz0 = (min(m[5] for m in miss) - 2) * cell - 1e-6
+            bz1 = (max(m[5] for m in miss) + 3) * cell + 1e-6
+            occ_box = {(int(px // cell), int(py // cell), int(pz // cell))
+                       for px, py, pz in vpos
+                       if bx0 <= px <= bx1 and by0 <= py <= by1 and bz0 <= pz <= bz1}
+            for pos_idx, slot_, i, x, y, z in miss:
+                if not any((x + dx, y + dy, z + dz) in occ_box
+                           for dx in (-2, -1, 0, 1, 2) for dy in (-2, -1, 0, 1, 2) for dz in (-2, -1, 0, 1, 2)):
+                    out[pos_idx] = (slot_, i, "far", far)
+    return [item for item in out if item is not None]
 
 
 def report(bones, bs, raw_weights, vweights, bpos, vpos, scale, log):
@@ -136,8 +170,9 @@ def report(bones, bs, raw_weights, vweights, bpos, vpos, scale, log):
         log("自检：%d 个顶点主要挂在 %s 上，MMD 里跟着 %s 转 %d%%，VRM 里只跟 %d%%，动作时这部分会变形"
             % (c, bones[b]["name"], h, round(want * 100), round(got * 100)), "warn")
     ys = [p[1] for p in vpos] or [0.0]
-    cm = (max(ys) - min(ys)) * scale * 100
-    for h, i, why, v in odd_bones(bs, bpos, vpos)[:6]:
+    height = max(ys) - min(ys)
+    cm = height * scale * 100
+    for h, i, why, v in odd_bones(bs, bpos, vpos, _height=height)[:6]:
         name = bones[i]["name"]
         if why == "side":
             log("自检：humanoid 骨 %s（%s）在身体的另一侧，可能对应错了骨骼，动作时这部分会被拉开" % (h, name), "warn")

@@ -901,6 +901,7 @@ def convert(path, out_path, scale_mode="fixed", lod_index=0, log=None,
     """
     _l = log or _log_default
     out_dir = os.path.dirname(os.path.abspath(out_path))
+    os.makedirs(out_dir, exist_ok=True)
     tex_dir = os.path.join(out_dir, "textures")
     model, meta = build_model(
         path, scale_mode=scale_mode, lod_index=lod_index, log=_l, name=name,

@@ -7,17 +7,26 @@ import { getOpt } from './options.js';
 import { viewer } from './preview.js';
 import { modelOf } from './tune.js';
 
-let tv = null, running = false;
+const IDLE_MS = 5000;
+let tv = null, tvBox = null, idleTimer = 0, running = false;
 const queue = [];
 export let onThumb = null;                      // (file id) → called after a thumbnail was written
 export function setOnThumb(fn) { onThumb = fn; }
 
+function disposeThumbViewer() {
+  if (idleTimer) { clearTimeout(idleTimer); idleTimer = 0; }
+  if (tv) { tv.dispose(); tv = null; }
+  if (tvBox) { tvBox.remove(); tvBox = null; }
+}
+
 function thumbViewer() {
+  if (idleTimer) { clearTimeout(idleTimer); idleTimer = 0; }
   if (!tv) {
     const box = document.createElement('div');
     box.style.cssText = 'position:fixed;left:-20000px;top:0;width:1024px;height:1024px;pointer-events:none';
     box.setAttribute('aria-hidden', 'true');
     document.body.append(box);
+    tvBox = box;
     tv = new Viewer(box, { loop: false, pixelRatio: 1 });
   }
   return tv;
@@ -51,4 +60,8 @@ async function run() {
     } catch (e) { console.warn('auto thumbnail failed', job.name, e); }
   }
   running = false;
+  if (tv && !queue.length) {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => { if (!running && !queue.length) disposeThumbViewer(); }, IDLE_MS);
+  }
 }

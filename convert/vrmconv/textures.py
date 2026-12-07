@@ -45,6 +45,15 @@ class Optimizer:
                 pass
         return data, mime
 
+    def process_image(self, im, data, mime, alpha_chan=None):
+        """复用已打开的 Pillow Image 执行瘦身（免重复解码），失败时返回原数据。"""
+        if self.active:
+            try:
+                return self._process_im(im, data, mime, alpha_chan=alpha_chan)
+            except Exception:  # noqa: BLE001  坏图 / 不支持的格式：原样用
+                pass
+        return data, mime
+
     def account(self, data, out):
         """把一张贴图 data → out（process 的结果）记进统计，返回 out。"""
         self.before += len(data)
@@ -54,7 +63,10 @@ class Optimizer:
         return out
 
     def _process(self, data, mime):
-        im = Image.open(io.BytesIO(data))
+        with Image.open(io.BytesIO(data)) as im:
+            return self._process_im(im, data, mime)
+
+    def _process_im(self, im, data, mime, alpha_chan=None):
         im.load()
         w, h = im.size
         resized = False
@@ -66,8 +78,11 @@ class Optimizer:
             resized = True
         opaque = True
         if im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info):
-            a = im.convert("RGBA").getchannel("A")
-            opaque = a.getextrema()[0] >= 255
+            if not resized and alpha_chan is not None:
+                opaque = alpha_chan.getextrema()[0] >= 255
+            else:
+                a = im.getchannel("A") if im.mode in ("RGBA", "LA", "PA") else im.convert("RGBA").getchannel("A")
+                opaque = a.getextrema()[0] >= 255
         if self.jpeg and opaque:
             buf = io.BytesIO()
             # 4:4:4 不做色度抽样：二次元贴图的细线和色块边缘抽样后会发糊、渗色

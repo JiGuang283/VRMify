@@ -163,7 +163,7 @@ def convert(pmx_path, vrm_path, spec="1.0", scale_mode="auto",
     # 老 bug 是「没有反射时硬编码反转」。
     if reverse_winding in ("auto", None, ""):
         flip, ag, dis = pmxio.detect_winding(
-            [xf(p) for p in vpos], [xf_dir(n) for n in vnrm], faces)
+            vpos, vnrm, faces, axis_sign=(mx, 1.0, mz), scale=scale)
         reverse_winding = bool(flip)
         _log("绕序自动判定（手性修正后）：与法线同向 %d 面 / 反向 %d 面 → %s"
              % (ag, dis, "需要反转" if flip else "保持不变"))
@@ -238,12 +238,13 @@ def convert(pmx_path, vrm_path, spec="1.0", scale_mode="auto",
                            tex_opt=textures.Optimizer(tex_max, tex_jpeg), known_alpha=tex_alpha,
                            tex_files=tex_files, opaque_tex=opaque_tex, scale=scale, rules=rs)
     mats.prefetch(threads)
-    prims, mat_gidx = mesh.build_primitives(model, xf, xf_dir, vpos, vnrm, vweights,
-                                            reverse_winding, mats.make, skip_mats=mats.dead_mats)
-    mats.finalize()
-    # skin.joints 只放留下的骨；JOINTS_0 从 PMX 骨序号换成在 joints 里的位置
+    # skin.joints 只放留下的骨；在 build_primitives 写入 JOINTS_0 时一步映射，省去 remap_joints 整趟遍历
     joint_bones = [i for i in range(len(bones)) if tree.bone_node(i) is not None]
-    mesh.remap_joints(prims, {b: k for k, b in enumerate(joint_bones)})
+    joint_slot = {b: k for k, b in enumerate(joint_bones)}
+    prims, mat_gidx = mesh.build_primitives(model, xf, xf_dir, vpos, vnrm, vweights,
+                                            reverse_winding, mats.make, skip_mats=mats.dead_mats,
+                                            joint_slot=joint_slot)
+    mats.finalize()
     _log("网格：按材质分为 %d 个部分" % len(prims))
     mats.log_summary(_log)
     if not prims:
@@ -359,10 +360,14 @@ def _prune_nodes(tree, bones, vweights, human, spring_ext, collapse, log):
     if not bones:
         return human
     core = set(human.values())
+    used_bones = set()
+    add_b = used_bones.add
     for wl in vweights:
         for b, w in wl:
             if w > 0:
-                core.add(tree.bone_node(b))
+                add_b(b)
+    for b in used_bones:
+        core.add(tree.bone_node(b))
     refs = []
     if spring_ext:
         refs = [j for sp in spring_ext["springs"] for j in sp["joints"]] + spring_ext.get("colliders", [])
