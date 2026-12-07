@@ -631,13 +631,29 @@ class _ClothNormals:
         want = {b for ch in chains if ch.kind == "skirt" for b in ch.bones}
         if not want:
             return cls(cov)
-        for n, wl in zip(vnrm, vweights):
-            for b, w in wl:
-                if b in want and w > 0.3:
-                    x, y, z = xf_dir(n)
-                    c = cov.setdefault(b, [0.0] * 6)
-                    for k, v in enumerate((x * x, y * y, z * z, x * y, x * z, y * z)):
-                        c[k] += w * v
+        if getattr(vnrm, "is_vec3view", False):
+            pnu = vnrm.pnu
+            off = vnrm.offset
+            ov_get = vnrm.overrides.get
+            for vi, wl in enumerate(vweights):
+                for b, w in wl:
+                    if b in want and w > 0.3:
+                        n = ov_get(vi)
+                        if n is None:
+                            o = vi * 8 + off
+                            n = (pnu[o], pnu[o + 1], pnu[o + 2])
+                        x, y, z = xf_dir(n)
+                        c = cov.setdefault(b, [0.0] * 6)
+                        for k, v in enumerate((x * x, y * y, z * z, x * y, x * z, y * z)):
+                            c[k] += w * v
+        else:
+            for n, wl in zip(vnrm, vweights):
+                for b, w in wl:
+                    if b in want and w > 0.3:
+                        x, y, z = xf_dir(n)
+                        c = cov.setdefault(b, [0.0] * 6)
+                        for k, v in enumerate((x * x, y * y, z * z, x * y, x * z, y * z)):
+                            c[k] += w * v
         return cls(cov)
 
     def __bool__(self):

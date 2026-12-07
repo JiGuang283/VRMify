@@ -66,14 +66,14 @@ class FormatOptsAndParallelTest(TempDirMixin, unittest.TestCase):
         pmx = os.path.join(d, "a.pmx")
         with open(pmx, "wb") as f:
             f.write(b"\0" * (4 << 20))
-        self.assertAlmostEqual(pipeline.memory_estimate(pmx), 0.15 + 4 * 35 / 1024)
+        self.assertAlmostEqual(pipeline.memory_estimate(pmx), 0.10 + 4 * 18 / 1024)
 
         z = os.path.join(d, "a.zip")
         with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as zf:
             zf.writestr("m/body.pmx", b"\0" * (16 << 20))
             zf.writestr("m/prop.pmx", b"\0" * 1000)
             zf.writestr("m/tex.png", b"\0" * (64 << 20))
-        self.assertAlmostEqual(pipeline.memory_estimate(z), 0.15 + 16 * 35 / 1024)
+        self.assertAlmostEqual(pipeline.memory_estimate(z), 0.10 + 16 * 18 / 1024)
 
         with zipfile.ZipFile(z, "w") as zf:
             zf.writestr("m/a.unitypackage", b"x")

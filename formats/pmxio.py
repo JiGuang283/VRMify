@@ -120,6 +120,82 @@ _IDX = {1: "b", 2: "h", 4: "i"}                 # 索引宽度 → struct 格式
 _ARR = {1: "B", 2: "H", 4: "I"}                 # 无符号索引宽度 → array.array 类型码
 
 
+class VertexTable:
+    """PMX 顶点的紧凑列式只读/转正存储（供 pmx2vrm 转换链路使用，节省 ~97% 顶点内存）。
+
+    内部以连续缓冲区存 pos/normal/uv（交错 float32，步长 8）、wtype（uint8）、
+    wbones（按原 PMX 骨索引宽度 bi 存有符号 4 槽）、wweights（float32 4 槽）；
+    不保存 VRM 转换不消费的 add_uv / sdef / edge 字段。
+    同时实现完整序列协议与按需字典视图，兼容所有传统 list[dict] 冷路径消费者。
+    """
+
+    __slots__ = ("count", "bi", "pnu", "wtype", "wbones", "wweights", "__weakref__")
+    is_compact = True
+
+    def __init__(self, count, bi, pnu, wtype, wbones, wweights):
+        self.count = count
+        self.bi = bi
+        self.pnu = pnu
+        self.wtype = wtype
+        self.wbones = wbones
+        self.wweights = wweights
+
+    def __len__(self):
+        return self.count
+
+    def __bool__(self):
+        return self.count > 0
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return [self[k] for k in range(*i.indices(self.count))]
+        if i < 0:
+            i += self.count
+        if i < 0 or i >= self.count:
+            raise IndexError(i)
+        o = i * 8
+        pnu = self.pnu
+        wt = self.wtype[i]
+        w4 = i * 4
+        wb = self.wbones
+        ww = self.wweights
+        if wt == 2 or wt == 4:
+            wbs = [wb[w4], wb[w4 + 1], wb[w4 + 2], wb[w4 + 3]]
+            wws = [ww[w4], ww[w4 + 1], ww[w4 + 2], ww[w4 + 3]]
+        elif wt == 1 or wt == 3:
+            wbs = [wb[w4], wb[w4 + 1]]
+            wws = [ww[w4]]
+        else:
+            wbs = [wb[w4]]
+            wws = []
+        return {
+            "pos": (pnu[o], pnu[o + 1], pnu[o + 2]),
+            "normal": (pnu[o + 3], pnu[o + 4], pnu[o + 5]),
+            "uv": (pnu[o + 6], pnu[o + 7]),
+            "add_uv": [],
+            "wtype": wt,
+            "wbones": wbs,
+            "wweights": wws,
+            "sdef": None,
+            "edge": 0.0,
+        }
+
+    def __iter__(self):
+        for i in range(self.count):
+            yield self[i]
+
+    def rotate_y_90(self, c, s):
+        """绕 Y 轴原地旋转 90° 倍数（c, s ∈ {-1, 0, 1}），同步更新 pos 与 normal。"""
+        pnu = self.pnu
+        for o in range(0, self.count * 8, 8):
+            x, z = pnu[o], pnu[o + 2]
+            pnu[o] = x * c + z * s
+            pnu[o + 2] = -x * s + z * c
+            nx, nz = pnu[o + 3], pnu[o + 5]
+            pnu[o + 3] = nx * c + nz * s
+            pnu[o + 5] = -nx * s + nz * c
+
+
 def read_pmx_textures(path):
     """仅读取 PMX 的模型名与贴图路径列表，跳过顶点 / 面及后续段落，返回 (name, textures)。
 
@@ -179,7 +255,147 @@ def read_pmx_textures(path):
     return name, textures
 
 
-def read_pmx(path):
+def _read_vertices_compact(d, p, nvert, add_uv, bi, r):
+    """compact=True 顶点段解析：小端走原始字节块直拷（零浮点装箱），大端回退 struct 解包。"""
+    dlen = len(d)
+    bfmt = _IDX[bi]
+    vi_ = 0
+    head_skip = 32 + 16 * add_uv
+    if nvert < 0:
+        r.sec = "顶点"
+        r.p = p
+        r._need(dlen + 1, "vertex")
+    if nvert == 0:
+        pnu = memoryview(bytearray(0)).cast("f")
+        wt_buf = bytearray(0)
+        wb = memoryview(bytearray(0)).cast(bfmt)
+        ww = memoryview(bytearray(0)).cast("f")
+        return VertexTable(0, bi, pnu, wt_buf, wb, ww), p
+    # 预分配前先校验文件剩余字节数能容纳最短顶点记录（BDEF1），避免损坏的超大 nvert 触发 OOM
+    min_rec = head_skip + 1 + bi + 4
+    if nvert * min_rec > dlen - p:
+        r.sec = "顶点"
+        r.p = p
+        r._need(nvert * min_rec, "vertex")
+    try:
+        if sys.byteorder == "little":
+            pnu_buf = bytearray(nvert * 32)
+            wt_buf = bytearray(nvert)
+            wb_buf = bytearray(nvert * 4 * bi)
+            ww_buf = bytearray(nvert * 16)
+            pnu_mv = memoryview(pnu_buf)
+            wb_mv = memoryview(wb_buf)
+            ww_mv = memoryview(ww_buf)
+            mv = memoryview(d)
+            b1, b2, b4 = bi, 2 * bi, 4 * bi
+            sz0 = bi + 4
+            sz1 = 2 * bi + 8
+            sz2 = 4 * bi + 20
+            sz3 = 2 * bi + 44
+            o32 = owb = oww = 0
+            for vi_ in range(nvert):
+                pnu_mv[o32:o32 + 32] = mv[p:p + 32]
+                p += head_skip
+                wt = d[p]
+                wt_buf[vi_] = wt
+                p += 1
+                if wt == 2 or wt == 4:
+                    wb_mv[owb:owb + b4] = mv[p:p + b4]
+                    ww_mv[oww:oww + 16] = mv[p + b4:p + b4 + 16]
+                    p += sz2
+                elif wt == 1:
+                    wb_mv[owb:owb + b2] = mv[p:p + b2]
+                    ww_mv[oww:oww + 4] = mv[p + b2:p + b2 + 4]
+                    p += sz1
+                elif wt == 0:
+                    wb_mv[owb:owb + b1] = mv[p:p + b1]
+                    p += sz0
+                elif wt == 3:
+                    wb_mv[owb:owb + b2] = mv[p:p + b2]
+                    ww_mv[oww:oww + 4] = mv[p + b2:p + b2 + 4]
+                    p += sz3
+                else:
+                    wb_mv[owb:owb + b1] = mv[p:p + b1]
+                    p += sz0
+                if p > dlen:
+                    raise IndexError
+                o32 += 32
+                owb += b4
+                oww += 16
+            pnu = pnu_mv.cast("f")
+            wb = wb_mv.cast(bfmt)
+            ww = ww_mv.cast("f")
+            return VertexTable(nvert, bi, pnu, wt_buf, wb, ww), p
+        # 大端平台回退：struct 解包写入本机字节序 array.array
+        pnu_arr = array.array("f", [0.0]) * (nvert * 8)
+        wt_buf = bytearray(nvert)
+        wb_arr = array.array(bfmt, [0]) * (nvert * 4)
+        ww_arr = array.array("f", [0.0]) * (nvert * 4)
+        u_head = struct.Struct("<8f").unpack_from
+        st0 = struct.Struct("<%sf" % bfmt)
+        st1 = struct.Struct("<2%s2f" % bfmt)
+        st2 = struct.Struct("<4%s5f" % bfmt)
+        st3 = struct.Struct("<2%s11f" % bfmt)
+        u0, sz0 = st0.unpack_from, st0.size
+        u1, sz1 = st1.unpack_from, st1.size
+        u2, sz2 = st2.unpack_from, st2.size
+        u3, sz3 = st3.unpack_from, st3.size
+        o8 = o4 = 0
+        for vi_ in range(nvert):
+            h = u_head(d, p)
+            pnu_arr[o8] = h[0]
+            pnu_arr[o8 + 1] = h[1]
+            pnu_arr[o8 + 2] = h[2]
+            pnu_arr[o8 + 3] = h[3]
+            pnu_arr[o8 + 4] = h[4]
+            pnu_arr[o8 + 5] = h[5]
+            pnu_arr[o8 + 6] = h[6]
+            pnu_arr[o8 + 7] = h[7]
+            p += head_skip
+            wt = d[p]
+            wt_buf[vi_] = wt
+            p += 1
+            if wt == 2 or wt == 4:
+                v = u2(d, p)
+                p += sz2
+                wb_arr[o4] = v[0]
+                wb_arr[o4 + 1] = v[1]
+                wb_arr[o4 + 2] = v[2]
+                wb_arr[o4 + 3] = v[3]
+                ww_arr[o4] = v[4]
+                ww_arr[o4 + 1] = v[5]
+                ww_arr[o4 + 2] = v[6]
+                ww_arr[o4 + 3] = v[7]
+            elif wt == 1:
+                v = u1(d, p)
+                p += sz1
+                wb_arr[o4] = v[0]
+                wb_arr[o4 + 1] = v[1]
+                ww_arr[o4] = v[2]
+            elif wt == 0:
+                v = u0(d, p)
+                p += sz0
+                wb_arr[o4] = v[0]
+            elif wt == 3:
+                v = u3(d, p)
+                p += sz3
+                wb_arr[o4] = v[0]
+                wb_arr[o4 + 1] = v[1]
+                ww_arr[o4] = v[2]
+            else:
+                v = u0(d, p)
+                p += sz0
+                wb_arr[o4] = v[0]
+            o8 += 8
+            o4 += 4
+        return VertexTable(nvert, bi, pnu_arr, wt_buf, wb_arr, ww_arr), p
+    except (IndexError, ValueError, struct.error):
+        r.sec = "顶点[%d]" % vi_
+        r.p = p
+        r._need(dlen + 1, "vertex")
+
+
+def read_pmx(path, compact=False):
     with open(path, "rb") as f:
         d = f.read()
     if d[:4] != b"PMX ":
@@ -200,124 +416,127 @@ def read_pmx(path):
     m["comment"] = r.text()
     m["comment_en"] = r.text()
 
-    # ---- vertices：每个顶点按固定布局合并单次 Struct 批量解（兼容 add_uv == 0 与 add_uv > 0）
+    # ---- vertices
     r.sec = "顶点"
     nvert = r.i32("vertex count")
-    verts = []
-    v_append = verts.append
-    bfmt = _IDX[bi]
-    p = r.p
     dlen = len(d)
-    vi_ = 0
-    nf_h = 8 + 4 * add_uv
-    wt_off = nf_h * 4
-    st0 = struct.Struct("<%dfx%sf" % (nf_h, bfmt))
-    st1 = struct.Struct("<%dfx2%s2f" % (nf_h, bfmt))
-    st2 = struct.Struct("<%dfx4%s5f" % (nf_h, bfmt))
-    st3 = struct.Struct("<%dfx2%s11f" % (nf_h, bfmt))
-    u0, sz0 = st0.unpack_from, st0.size
-    u1, sz1 = st1.unpack_from, st1.size
-    u2, sz2 = st2.unpack_from, st2.size
-    u3, sz3 = st3.unpack_from, st3.size
-    try:
-        if add_uv == 0:
-            for vi_ in range(nvert):
-                wt = d[p + 32]
-                if wt == 1:
-                    v = u1(d, p)
-                    p += sz1
-                    v_append({"pos": v[0:3], "normal": v[3:6], "uv": v[6:8], "add_uv": [],
-                              "wtype": 1, "wbones": [v[8], v[9]], "wweights": [v[10]],
-                              "sdef": None, "edge": v[11]})
-                elif wt == 2 or wt == 4:
-                    v = u2(d, p)
-                    p += sz2
-                    v_append({"pos": v[0:3], "normal": v[3:6], "uv": v[6:8], "add_uv": [],
-                              "wtype": wt, "wbones": [v[8], v[9], v[10], v[11]],
-                              "wweights": [v[12], v[13], v[14], v[15]],
-                              "sdef": None, "edge": v[16]})
-                elif wt == 0:
-                    v = u0(d, p)
-                    p += sz0
-                    v_append({"pos": v[0:3], "normal": v[3:6], "uv": v[6:8], "add_uv": [],
-                              "wtype": 0, "wbones": [v[8]], "wweights": [],
-                              "sdef": None, "edge": v[9]})
-                elif wt == 3:
-                    v = u3(d, p)
-                    p += sz3
-                    v_append({"pos": v[0:3], "normal": v[3:6], "uv": v[6:8], "add_uv": [],
-                              "wtype": 3, "wbones": [v[8], v[9]], "wweights": [v[10]],
-                              "sdef": (v[11:14], v[14:17], v[17:20]), "edge": v[20]})
-                else:
-                    v = u0(d, p)
-                    p += sz0
-                    v_append({"pos": v[0:3], "normal": v[3:6], "uv": v[6:8], "add_uv": [],
-                              "wtype": wt, "wbones": [v[8]], "wweights": [],
-                              "sdef": None, "edge": v[9]})
-        else:
-            k0 = nf_h
-            k1, k2, k3, k4 = k0 + 1, k0 + 2, k0 + 3, k0 + 4
-            k5, k6, k7, k8 = k0 + 5, k0 + 6, k0 + 7, k0 + 8
-            k9, k12 = k0 + 9, k0 + 12
-            au_ranges = tuple((8 + 4 * k, 12 + 4 * k) for k in range(add_uv)) if add_uv > 4 else ()
-            for vi_ in range(nvert):
-                wt = d[p + wt_off]
-                if wt == 2 or wt == 4:
-                    v = u2(d, p)
-                    p += sz2
-                    wb = [v[k0], v[k1], v[k2], v[k3]]
-                    ww = [v[k4], v[k5], v[k6], v[k7]]
-                    sdef = None
-                    edge = v[k8]
-                elif wt == 1:
-                    v = u1(d, p)
-                    p += sz1
-                    wb = [v[k0], v[k1]]
-                    ww = [v[k2]]
-                    sdef = None
-                    edge = v[k3]
-                elif wt == 0:
-                    v = u0(d, p)
-                    p += sz0
-                    wb = [v[k0]]
-                    ww = []
-                    sdef = None
-                    edge = v[k1]
-                elif wt == 3:
-                    v = u3(d, p)
-                    p += sz3
-                    wb = [v[k0], v[k1]]
-                    ww = [v[k2]]
-                    sdef = (v[k3:k6], v[k6:k9], v[k9:k12])
-                    edge = v[k12]
-                else:
-                    v = u0(d, p)
-                    p += sz0
-                    wb = [v[k0]]
-                    ww = []
-                    sdef = None
-                    edge = v[k1]
-                if add_uv == 1:
-                    au = [v[8:12]]
-                elif add_uv == 2:
-                    au = [v[8:12], v[12:16]]
-                elif add_uv == 3:
-                    au = [v[8:12], v[12:16], v[16:20]]
-                elif add_uv == 4:
-                    au = [v[8:12], v[12:16], v[16:20], v[20:24]]
-                else:
-                    au = [v[a:b] for a, b in au_ranges]
-                v_append({"pos": v[0:3], "normal": v[3:6], "uv": v[6:8], "add_uv": au,
-                          "wtype": wt, "wbones": wb, "wweights": ww,
-                          "sdef": sdef, "edge": edge})
-    except (IndexError, struct.error):
-        r.sec = "顶点[%d]" % vi_
+    if compact:
+        m["vertices"], r.p = _read_vertices_compact(d, r.p, nvert, add_uv, bi, r)
+    else:
+        verts = []
+        v_append = verts.append
+        bfmt = _IDX[bi]
+        p = r.p
+        vi_ = 0
+        nf_h = 8 + 4 * add_uv
+        wt_off = nf_h * 4
+        st0 = struct.Struct("<%dfx%sf" % (nf_h, bfmt))
+        st1 = struct.Struct("<%dfx2%s2f" % (nf_h, bfmt))
+        st2 = struct.Struct("<%dfx4%s5f" % (nf_h, bfmt))
+        st3 = struct.Struct("<%dfx2%s11f" % (nf_h, bfmt))
+        u0, sz0 = st0.unpack_from, st0.size
+        u1, sz1 = st1.unpack_from, st1.size
+        u2, sz2 = st2.unpack_from, st2.size
+        u3, sz3 = st3.unpack_from, st3.size
+        try:
+            if add_uv == 0:
+                for vi_ in range(nvert):
+                    wt = d[p + 32]
+                    if wt == 1:
+                        v = u1(d, p)
+                        p += sz1
+                        v_append({"pos": v[0:3], "normal": v[3:6], "uv": v[6:8], "add_uv": [],
+                                  "wtype": 1, "wbones": [v[8], v[9]], "wweights": [v[10]],
+                                  "sdef": None, "edge": v[11]})
+                    elif wt == 2 or wt == 4:
+                        v = u2(d, p)
+                        p += sz2
+                        v_append({"pos": v[0:3], "normal": v[3:6], "uv": v[6:8], "add_uv": [],
+                                  "wtype": wt, "wbones": [v[8], v[9], v[10], v[11]],
+                                  "wweights": [v[12], v[13], v[14], v[15]],
+                                  "sdef": None, "edge": v[16]})
+                    elif wt == 0:
+                        v = u0(d, p)
+                        p += sz0
+                        v_append({"pos": v[0:3], "normal": v[3:6], "uv": v[6:8], "add_uv": [],
+                                  "wtype": 0, "wbones": [v[8]], "wweights": [],
+                                  "sdef": None, "edge": v[9]})
+                    elif wt == 3:
+                        v = u3(d, p)
+                        p += sz3
+                        v_append({"pos": v[0:3], "normal": v[3:6], "uv": v[6:8], "add_uv": [],
+                                  "wtype": 3, "wbones": [v[8], v[9]], "wweights": [v[10]],
+                                  "sdef": (v[11:14], v[14:17], v[17:20]), "edge": v[20]})
+                    else:
+                        v = u0(d, p)
+                        p += sz0
+                        v_append({"pos": v[0:3], "normal": v[3:6], "uv": v[6:8], "add_uv": [],
+                                  "wtype": wt, "wbones": [v[8]], "wweights": [],
+                                  "sdef": None, "edge": v[9]})
+            else:
+                k0 = nf_h
+                k1, k2, k3, k4 = k0 + 1, k0 + 2, k0 + 3, k0 + 4
+                k5, k6, k7, k8 = k0 + 5, k0 + 6, k0 + 7, k0 + 8
+                k9, k12 = k0 + 9, k0 + 12
+                au_ranges = tuple((8 + 4 * k, 12 + 4 * k) for k in range(add_uv)) if add_uv > 4 else ()
+                for vi_ in range(nvert):
+                    wt = d[p + wt_off]
+                    if wt == 2 or wt == 4:
+                        v = u2(d, p)
+                        p += sz2
+                        wb = [v[k0], v[k1], v[k2], v[k3]]
+                        ww = [v[k4], v[k5], v[k6], v[k7]]
+                        sdef = None
+                        edge = v[k8]
+                    elif wt == 1:
+                        v = u1(d, p)
+                        p += sz1
+                        wb = [v[k0], v[k1]]
+                        ww = [v[k2]]
+                        sdef = None
+                        edge = v[k3]
+                    elif wt == 0:
+                        v = u0(d, p)
+                        p += sz0
+                        wb = [v[k0]]
+                        ww = []
+                        sdef = None
+                        edge = v[k1]
+                    elif wt == 3:
+                        v = u3(d, p)
+                        p += sz3
+                        wb = [v[k0], v[k1]]
+                        ww = [v[k2]]
+                        sdef = (v[k3:k6], v[k6:k9], v[k9:k12])
+                        edge = v[k12]
+                    else:
+                        v = u0(d, p)
+                        p += sz0
+                        wb = [v[k0]]
+                        ww = []
+                        sdef = None
+                        edge = v[k1]
+                    if add_uv == 1:
+                        au = [v[8:12]]
+                    elif add_uv == 2:
+                        au = [v[8:12], v[12:16]]
+                    elif add_uv == 3:
+                        au = [v[8:12], v[12:16], v[16:20]]
+                    elif add_uv == 4:
+                        au = [v[8:12], v[12:16], v[16:20], v[20:24]]
+                    else:
+                        au = [v[a:b] for a, b in au_ranges]
+                    v_append({"pos": v[0:3], "normal": v[3:6], "uv": v[6:8], "add_uv": au,
+                              "wtype": wt, "wbones": wb, "wweights": ww,
+                              "sdef": sdef, "edge": edge})
+        except (IndexError, struct.error):
+            r.sec = "顶点[%d]" % vi_
+            r.p = p
+            r._need(dlen + 1, "vertex")
         r.p = p
-        r._need(dlen + 1, "vertex")
-    r.p = p
-    m["vertices"] = verts
+        m["vertices"] = verts
 
-    # ---- faces（小端用 array.array 直接解，免构造中间大 tuple）
+    # ---- faces（小端用 array.array 直接解，免构造中间大 tuple；compact=True 直接保留 array.array）
     r.sec = "面"
     nface = r.i32("face count")
     if nface < 0:
@@ -325,16 +544,18 @@ def read_pmx(path):
     r._need(nface * vi, "faces")
     mv = memoryview(d)
     if nface == 0:
-        m["faces"] = []
+        m["faces"] = array.array(_ARR[vi]) if compact else []
     elif sys.byteorder == "little":
         arr = array.array(_ARR[vi])
         if arr.itemsize == vi:
             arr.frombytes(mv[r.p:r.p + nface * vi])
-            m["faces"] = arr.tolist()
+            m["faces"] = arr if compact else arr.tolist()
         else:
-            m["faces"] = list(struct.unpack_from("<%d%s" % (nface, _IDX[vi].upper()), d, r.p))
+            vals = struct.unpack_from("<%d%s" % (nface, _IDX[vi].upper()), d, r.p)
+            m["faces"] = array.array(_ARR[vi], vals) if compact else list(vals)
     else:
-        m["faces"] = list(struct.unpack_from("<%d%s" % (nface, _IDX[vi].upper()), d, r.p))
+        vals = struct.unpack_from("<%d%s" % (nface, _IDX[vi].upper()), d, r.p)
+        m["faces"] = array.array(_ARR[vi], vals) if compact else list(vals)
     r.p += nface * vi
 
     # ---- textures

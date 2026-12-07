@@ -484,7 +484,7 @@ def _to_vrm(pmx, out_dir, opts, log, name=None, edits=None, model=None, step=Non
         from formats import pmxio
         from convert.vrmconv import mesh
         if model is None:
-            model = pmxio.read_pmx(pmx)
+            model = pmxio.read_pmx(pmx, compact=True)
         weights = mesh.vertex_weights(model["vertices"], len(model["bones"]), {})
         why = not_an_avatar(model, weights, rules=opts.get("rules"))
         if why:
@@ -492,9 +492,11 @@ def _to_vrm(pmx, out_dir, opts, log, name=None, edits=None, model=None, step=Non
                 % (name or os.path.splitext(os.path.basename(pmx))[0], why), "warn")
             return []
         known["raw_weights"] = weights
+        del weights
     if step:
         log(step, "info")
-    return [pmx_to_vrm(pmx, out_dir, opts, log, name=name, edits=edits, model=model, **known)]
+    return [pmx_to_vrm(pmx, out_dir, opts, log, name=name, edits=edits, model=model,
+                       raw_weights=known.pop("raw_weights", None), **known)]
 
 
 def _fbxs_to_vrm(fbxs, out_dir, opts, log, edits=None, name=None):
@@ -514,9 +516,10 @@ UNKNOWN_GB = 1.0           # 看不到里面的包（unitypackage / 7z / rar / t
 
 def _model_gb(size):
     """一个模型文件（PMX / FBX / …，size 字节）转换时的进程内存峰值估计（GB）。
-    实测 VRM 1.0（主要花在 PMX 读进来的逐顶点字典上）：PMX 约 0.09 GB + 文件大小 × 28
-    （爱弥斯 16 MB → 0.51 GB，开拓者 2.2 MB → 0.15 GB）；FBX 更省（12 MB → 0.14 GB）。按 × 35 估、留余量。"""
-    return min(parallel.GB_PER_JOB, 0.15 + size * 35 / 1024 ** 3)
+    Phase 4 紧凑 PMX 架构实测 Peak RSS（含 4 进程/瘦身并发峰值）：
+      开拓者 2.2 MB → 0.08 GB、奥黛塔 7.3 MB（33 贴图）→ 0.17 GB、爱弥斯 15.8 MB → 0.22～0.26 GB。
+    按 0.10 GB + 文件大小 × 18 估算（留 ~1.4× 安全裕量，兼顾多贴图瘦身峰值）。"""
+    return min(parallel.GB_PER_JOB, 0.10 + size * 18 / 1024 ** 3)
 
 
 def memory_estimate(path):
@@ -600,7 +603,7 @@ def pmx_to_vrm(pmx, out_dir, opts, log, name=None, edits=None, **known):
                     auto_spring=bool(o.get("auto_spring", True)), gaze=bool(o.get("gaze", True)),
                     combo_expr=bool(o.get("combo_expr", True)), extra_expr=bool(o.get("extra_expr", True)),
                     collapse_bones=bool(o.get("collapse_bones", True)), threads=parallel.threads(),
-                    rules=opts.get("rules"), **known)
+                    rules=opts.get("rules"), raw_weights=known.pop("raw_weights", None), **known)
     if edits:
         from convert import vrm_edit
         if not vrm_edit.is_empty(edits):
@@ -789,7 +792,7 @@ def not_an_avatar(model, weights=None, rules=None):
     from convert import rules as rules_mod
     from convert.vrmconv import mesh
     from convert.vrmconv.humanoid import _map_humanoid
-    m = model if isinstance(model, dict) else pmxio.read_pmx(model)
+    m = model if isinstance(model, dict) else pmxio.read_pmx(model, compact=True)
     rs = rules_mod.resolve(rules, model=m) if rules else None
     human = _map_humanoid(m["bones"], True, {}, rules=rs)
     parents = [b["parent"] for b in m["bones"]]

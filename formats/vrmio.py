@@ -45,20 +45,41 @@ class GLBBuilder:
     """边填数据边生成 bufferViews / accessors / images。"""
 
     def __init__(self):
-        self.bin = bytearray()
+        self._chunks = []
+        self._bin_len = 0
         self.bufferViews = []
         self.accessors = []
         self.images = []            # (mime, bytes) 占位，稍后统一写入
         self.samplers = []
         self.textures = []
 
+    @property
+    def bin_length(self):
+        return self._bin_len
+
+    @property
+    def bin(self):
+        """兼容视图：按需合并全部二进制分片为连续 bytearray（热路径优先直接传 _chunks 给 write_glb）。"""
+        out = bytearray(self._bin_len)
+        pos = 0
+        for c in self._chunks:
+            n = len(c)
+            out[pos:pos + n] = c
+            pos += n
+        return out
+
     # -- raw
     def add_bytes(self, data, target=None):
-        while len(self.bin) % 4:
-            self.bin.append(0)
-        off = len(self.bin)
-        self.bin += data
-        bv = {"buffer": 0, "byteOffset": off, "byteLength": len(data)}
+        pad = -self._bin_len % 4
+        if pad:
+            self._chunks.append(b"\x00" * pad)
+            self._bin_len += pad
+        off = self._bin_len
+        n = len(data)
+        if n:
+            self._chunks.append(data)
+            self._bin_len += n
+        bv = {"buffer": 0, "byteOffset": off, "byteLength": n}
         if target:
             bv["target"] = target
         self.bufferViews.append(bv)
@@ -66,8 +87,9 @@ class GLBBuilder:
 
     # -- accessor
     def add_accessor(self, values, comp_type, type_str,
-                     target=None, minmax=True):
-        """values: 展平的 python 数字列表或匹配的 array.array。"""
+                     target=None, minmax=True, bounds=None):
+        """values: 展平的 python 数字列表或匹配的 array.array。
+        bounds: 可选 (lo, hi) 预计算极值（用于 float32 array 保留精确 float64 JSON min/max 并跳过切片扫描）。"""
         n = _TYPE_COUNT[type_str]
         count = len(values) // n
         code = _FAST_ARR.get(comp_type)
@@ -80,7 +102,9 @@ class GLBBuilder:
         acc = {"bufferView": bv, "componentType": comp_type,
                "count": count, "type": type_str}
         if minmax and count:
-            if n == 1:
+            if bounds is not None:
+                lo, hi = bounds
+            elif n == 1:
                 lo = [min(values)]
                 hi = [max(values)]
             else:
@@ -147,10 +171,11 @@ def default_sampler():
 
 
 def write_glb(gltf, bin_bytes, path):
-    """bin_bytes：bytes / bytearray / memoryview 都行，直接写进文件、不复制（大模型的二进制块有几十 MB）。"""
+    """bin_bytes：bytes / bytearray / memoryview 或分片列表都行，直接顺序写盘、不做整块拷贝。"""
     js = json.dumps(gltf, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     js += b" " * (-len(js) % 4)
-    n = len(bin_bytes)
+    is_chunks = isinstance(bin_bytes, (list, tuple))
+    n = sum(len(c) for c in bin_bytes) if is_chunks else len(bin_bytes)
     pad = -n % 4
     total = 12 + 8 + len(js) + (8 + n + pad if n else 0)
     with open(path, "wb") as f:
@@ -159,8 +184,14 @@ def write_glb(gltf, bin_bytes, path):
         f.write(js)
         if n:
             f.write(struct.pack("<II", n + pad, CHUNK_BIN))
-            f.write(bin_bytes)
-            f.write(b"\x00" * pad)
+            if is_chunks:
+                for c in bin_bytes:
+                    if c:
+                        f.write(c)
+            else:
+                f.write(bin_bytes)
+            if pad:
+                f.write(b"\x00" * pad)
     return total
 
 

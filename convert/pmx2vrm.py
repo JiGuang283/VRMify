@@ -93,7 +93,7 @@ def convert(pmx_path, vrm_path, spec="1.0", scale_mode="auto",
                 log(msg)
 
     if model is None:
-        model = pmxio.read_pmx(pmx_path)
+        model = pmxio.read_pmx(pmx_path, compact=True)
     rs = rules_mod.resolve(rules, model=model, log=_log)
     skeleton.fix_facing(model, _log, rules=rs)
     base_dir = os.path.dirname(os.path.abspath(pmx_path)) if pmx_path else ""
@@ -105,8 +105,15 @@ def convert(pmx_path, vrm_path, spec="1.0", scale_mode="auto",
 
     # ---- 缩放
     if scale_mode in ("auto", "mmd", None, ""):
-        ys = [v["pos"][1] for v in verts] or [0.0]
-        height = max(ys) - min(ys)
+        if getattr(verts, "is_compact", False):
+            if verts.count:
+                ys = verts.pnu[1::8]
+                height = max(ys) - min(ys)
+            else:
+                height = 0.0
+        else:
+            ys = [v["pos"][1] for v in verts] or [0.0]
+            height = max(ys) - min(ys)
         scale = (1.6 / height) if height > 1e-6 else 0.08
     else:
         scale = float(scale_mode)
@@ -226,6 +233,7 @@ def convert(pmx_path, vrm_path, spec="1.0", scale_mode="auto",
     flat_panels = []
     flat = expressions._flatten_morphs(model["morphs"], model, gaze_extra, weights=raw_weights,
                                        human_b=bs.human_b, alias=bs.alias, out_panels=flat_panels, log=_log)
+    raw_weights = None                               # 后续不再使用，赶在 mats.prefetch 峰值前释放
     gaze_split = morphbake.split_gaze(flat, {n for n, _ in gaze_extra})
     while len(flat_panels) < len(flat):
         flat_panels.append(4)
@@ -244,12 +252,14 @@ def convert(pmx_path, vrm_path, spec="1.0", scale_mode="auto",
     prims, mat_gidx = mesh.build_primitives(model, xf, xf_dir, vpos, vnrm, vweights,
                                             reverse_winding, mats.make, skip_mats=mats.dead_mats,
                                             joint_slot=joint_slot)
+    vweights = None                                  # 几何与贴图均已抽取完毕，赶在 finalize 建格前释放
+    vpos = vnrm = None
     mats.finalize()
     _log("网格：按材质分为 %d 个部分" % len(prims))
     mats.log_summary(_log)
     if not prims:
         raise RuntimeError("此 PMX 没有可用的面数据")
-    mesh.write_accessors(gb, prims)
+    mesh.write_accessors(gb, prims, release=True)
 
     # ---- 表情 → morph target + VRM expression
     expr = expressions.build_expressions(flat, prims, mats, mat_gidx, gb, xf, vmat,
@@ -258,6 +268,8 @@ def convert(pmx_path, vrm_path, spec="1.0", scale_mode="auto",
                                          flat_panels=flat_panels, rules=rs)
     target_names = expr["target_names"]
     _gaze_binds(expr, gaze_split, look, is1)
+    flat = None
+    vmat = None
 
     # ---- 按表情分网格（每个网格只带动得到它的 morph target）
     groups = mesh.group_meshes(prims, len(target_names))
@@ -305,7 +317,7 @@ def convert(pmx_path, vrm_path, spec="1.0", scale_mode="auto",
         "materials": mats.materials,
         "accessors": gb.accessors,
         "bufferViews": gb.bufferViews,
-        "buffers": [{"byteLength": len(gb.bin)}],
+        "buffers": [{"byteLength": gb.bin_length}],
     }
     if gb.images:
         gltf["images"] = gb.images
@@ -340,7 +352,7 @@ def convert(pmx_path, vrm_path, spec="1.0", scale_mode="auto",
                                                         mats.props_0x, look, len(gltf_meshes),
                                                         secondary)}
 
-    size = vrmio.write_glb(gltf, gb.bin, vrm_path)
+    size = vrmio.write_glb(gltf, gb._chunks, vrm_path)
     n_expr = (len(expr["preset"]) + len(expr["custom"])) if is1 else len(expr["blend_groups"])
     _log("已写出 %s（%.2f MB）· 节点 %d · morph target %d · 表情 %d"
          % (os.path.basename(vrm_path), size / 1048576.0, len(nodes),

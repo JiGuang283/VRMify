@@ -246,6 +246,8 @@ def _wink_sides_idx(flat, vertices):
     九成以上位移在一边才算（不受对侧脸颊 1e-5 浮点噪声顶点干扰）。
     """
     out = {}
+    v_compact = getattr(vertices, "is_compact", False)
+    pnu = vertices.pnu if v_compact else None
     for i, (n, d, _, _) in enumerate(flat):
         rank = _wink_rank(n)
         if not d or rank is None:
@@ -254,7 +256,7 @@ def _wink_sides_idx(flat, vertices):
         for v, off in d.items():
             mag = abs(off[0]) + abs(off[1]) + abs(off[2])
             total += mag
-            if vertices[v]["pos"][0] > 0:
+            if (pnu[v * 8] if v_compact else vertices[v]["pos"][0]) > 0:
                 left += mag
         if total <= 1e-12:
             continue
@@ -360,12 +362,23 @@ def _collapse_morph(model, mats):
         if owner.get(vi):
             groups.setdefault(find(vi), []).append(vi)
     verts = model["vertices"]
+    v_compact = getattr(verts, "is_compact", False)
+    pnu = verts.pnu if v_compact else None
     offsets = []
     for vs in groups.values():
-        c = [sum(verts[v]["pos"][j] for v in vs) / len(vs) for j in range(3)]
-        for v in vs:
-            p = verts[v]["pos"]
-            offsets.append((v, (c[0] - p[0], c[1] - p[1], c[2] - p[2])))
+        if v_compact:
+            n_vs = len(vs)
+            cx = sum(pnu[v * 8] for v in vs) / n_vs
+            cy = sum(pnu[v * 8 + 1] for v in vs) / n_vs
+            cz = sum(pnu[v * 8 + 2] for v in vs) / n_vs
+            for v in vs:
+                vo = v * 8
+                offsets.append((v, (cx - pnu[vo], cy - pnu[vo + 1], cz - pnu[vo + 2])))
+        else:
+            c = [sum(verts[v]["pos"][j] for v in vs) / len(vs) for j in range(3)]
+            for v in vs:
+                p = verts[v]["pos"]
+                offsets.append((v, (c[0] - p[0], c[1] - p[1], c[2] - p[2])))
     return offsets
 
 
@@ -576,6 +589,10 @@ def _flatten_morphs(morphs, model=None, extra_bone=None, weights=None,
         names = [morphs[i]["name"] or ("morph%d" % i) for i in sorted(pose_skip)]
         log("表情：跳过 %d 个调姿骨骼表情（%s），避免污染身体网格"
             % (len(names), "、".join(names[:6]) + ("…" if len(names) > 6 else "")))
+    # 打破递归闭包 resolve 的自引用循环，立即释放 baker._weights / baker._users / cache
+    resolve = None
+    baker = None
+    cache = None
     return out
 
 

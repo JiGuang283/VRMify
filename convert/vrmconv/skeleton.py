@@ -44,11 +44,15 @@ def fix_facing(model, log, rules=None):
     def rot(v):                       # 把「左」方向转到 +X：x' = x·c + z·s，z' = −x·s + z·c
         return (v[0] * c + v[2] * s, v[1], -v[0] * s + v[2] * c)
 
-    for v in model.get("vertices") or []:
-        v["pos"] = rot(v["pos"])
-        v["normal"] = rot(v["normal"])
-        if v.get("sdef"):
-            v["sdef"] = [rot(p) for p in v["sdef"]]
+    verts = model.get("vertices")
+    if getattr(verts, "is_compact", False):
+        verts.rotate_y_90(c, s)
+    else:
+        for v in verts or []:
+            v["pos"] = rot(v["pos"])
+            v["normal"] = rot(v["normal"])
+            if v.get("sdef"):
+                v["sdef"] = [rot(p) for p in v["sdef"]]
     for b in bones:
         b["pos"] = rot(b["pos"])
         if b.get("tail_kind") == 0 and b.get("tail") is not None and not isinstance(b["tail"], int):
@@ -189,6 +193,63 @@ def split_partial(bones, bs, vweights, rigid_bodies, log):
     return out
 
 
+class Vec3View:
+    """基于 VertexTable.pnu 的只读/稀疏 float64 覆盖 3D 向量视图（未动顶点零拷贝，变动顶点保留 float64）。"""
+
+    __slots__ = ("pnu", "offset", "count", "overrides", "__weakref__")
+    is_vec3view = True
+
+    def __init__(self, pnu, offset, count, overrides=None):
+        self.pnu = pnu
+        self.offset = offset
+        self.count = count
+        self.overrides = overrides if overrides is not None else {}
+
+    def __len__(self):
+        return self.count
+
+    def __bool__(self):
+        return self.count > 0
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            pnu = self.pnu
+            off = self.offset
+            ov = self.overrides
+            if ov:
+                return [ov[k] if k in ov else (pnu[k * 8 + off], pnu[k * 8 + off + 1], pnu[k * 8 + off + 2])
+                        for k in range(*i.indices(self.count))]
+            return [(pnu[k * 8 + off], pnu[k * 8 + off + 1], pnu[k * 8 + off + 2])
+                    for k in range(*i.indices(self.count))]
+        if i < 0:
+            i += self.count
+        if i < 0 or i >= self.count:
+            raise IndexError(i)
+        hit = self.overrides.get(i)
+        if hit is not None:
+            return hit
+        o = i * 8 + self.offset
+        pnu = self.pnu
+        return (pnu[o], pnu[o + 1], pnu[o + 2])
+
+    def __iter__(self):
+        pnu = self.pnu
+        off = self.offset
+        ov = self.overrides
+        if ov:
+            ov_get = ov.get
+            for k in range(self.count):
+                hit = ov_get(k)
+                if hit is not None:
+                    yield hit
+                else:
+                    o = k * 8 + off
+                    yield (pnu[o], pnu[o + 1], pnu[o + 2])
+        else:
+            for o in range(off, self.count * 8 + off, 8):
+                yield (pnu[o], pnu[o + 1], pnu[o + 2])
+
+
 def apply_tpose(verts, bones, bs, vweights, tpose, log):
     """A-pose → T-pose（线性混合蒙皮），返回 (glob, bpos, vpos, vnrm, vmat)。
 
@@ -196,12 +257,87 @@ def apply_tpose(verts, bones, bs, vweights, tpose, log):
     表情偏移要跟着转（没动的顶点为 None）。都是 PMX 坐标。
     """
     nb = len(bones)
-    vpos = [v["pos"] for v in verts]
-    vnrm = [v["normal"] for v in verts]
     vmat = None
     bpos = [b["pos"] for b in bones]
     glob = _tpose_globals(bones, bs.parents, bs.order, bs.human_b, log) \
         if (tpose and nb) else None
+    if getattr(verts, "is_compact", False):
+        pnu = verts.pnu
+        nvert = verts.count
+        ov_pos = {}
+        ov_nrm = {}
+        if glob:
+            bpos = []
+            for i in range(nb):
+                m, t = glob[i]
+                q = _m3vec(m, bones[i]["pos"])
+                bpos.append((q[0] + t[0], q[1] + t[1], q[2] + t[2]))
+            vmat = [None] * nvert
+            moved = {b for b, (m, _) in glob.items() if m is not _I3}
+            if moved:
+                for vi, wl in enumerate(vweights):
+                    if len(wl) == 1:
+                        b0, w0 = wl[0]
+                        if b0 not in moved:
+                            continue
+                        gm, gt = glob[b0]
+                        if w0 == 1.0:
+                            m0, m1, m2, m3, m4, m5, m6, m7, m8 = gm
+                            t0, t1, t2 = gt
+                            m = gm
+                        else:
+                            m0 = gm[0] * w0
+                            m1 = gm[1] * w0
+                            m2 = gm[2] * w0
+                            m3 = gm[3] * w0
+                            m4 = gm[4] * w0
+                            m5 = gm[5] * w0
+                            m6 = gm[6] * w0
+                            m7 = gm[7] * w0
+                            m8 = gm[8] * w0
+                            t0 = gt[0] * w0
+                            t1 = gt[1] * w0
+                            t2 = gt[2] * w0
+                            m = (m0, m1, m2, m3, m4, m5, m6, m7, m8)
+                    else:
+                        hit = False
+                        for b_, _ in wl:
+                            if b_ in moved:
+                                hit = True
+                                break
+                        if not hit:
+                            continue
+                        m0 = m1 = m2 = m3 = m4 = m5 = m6 = m7 = m8 = 0.0
+                        t0 = t1 = t2 = 0.0
+                        for b_, w in wl:
+                            gm, gt = glob[b_]
+                            m0 += gm[0] * w
+                            m1 += gm[1] * w
+                            m2 += gm[2] * w
+                            m3 += gm[3] * w
+                            m4 += gm[4] * w
+                            m5 += gm[5] * w
+                            m6 += gm[6] * w
+                            m7 += gm[7] * w
+                            m8 += gm[8] * w
+                            t0 += gt[0] * w
+                            t1 += gt[1] * w
+                            t2 += gt[2] * w
+                        m = (m0, m1, m2, m3, m4, m5, m6, m7, m8)
+                    o = vi * 8
+                    px, py, pz = pnu[o], pnu[o + 1], pnu[o + 2]
+                    ov_pos[vi] = (m0 * px + m1 * py + m2 * pz + t0,
+                                  m3 * px + m4 * py + m5 * pz + t1,
+                                  m6 * px + m7 * py + m8 * pz + t2)
+                    nx, ny, nz = pnu[o + 3], pnu[o + 4], pnu[o + 5]
+                    ov_nrm[vi] = (m0 * nx + m1 * ny + m2 * nz,
+                                  m3 * nx + m4 * ny + m5 * nz,
+                                  m6 * nx + m7 * ny + m8 * nz)
+                    vmat[vi] = m
+        return glob, bpos, Vec3View(pnu, 0, nvert, ov_pos), Vec3View(pnu, 3, nvert, ov_nrm), vmat
+
+    vpos = [v["pos"] for v in verts]
+    vnrm = [v["normal"] for v in verts]
     if glob:
         bpos = []
         for i in range(nb):

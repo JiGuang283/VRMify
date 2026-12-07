@@ -107,6 +107,49 @@ def _depth(parents, i):
     return d
 
 
+def _vpos_height(vpos):
+    """计算 vpos 的 Y 轴跨度（兼容 Vec3View 零分配快路与普通序列）。"""
+    if not vpos:
+        return 0.0
+    if getattr(vpos, "is_vec3view", False):
+        pnu = vpos.pnu
+        ys = pnu[vpos.offset + 1::8]
+        lo = min(ys)
+        hi = max(ys)
+        ov = vpos.overrides
+        if not ov:
+            return hi - lo
+        # 若原极值顶点恰好被 T-pose 覆盖，回退精确扫全表；绝大多数情况（T-pose 只抬手）极值仍在头顶/脚底
+        yoff = vpos.offset + 1
+        touched = False
+        for vi in ov:
+            orig_y = pnu[vi * 8 + yoff]
+            if orig_y <= lo or orig_y >= hi:
+                touched = True
+                break
+        if not touched:
+            for p in ov.values():
+                py = p[1]
+                if py < lo:
+                    lo = py
+                if py > hi:
+                    hi = py
+            return hi - lo
+        lo = 1e30
+        hi = -1e30
+        ov_get = ov.get
+        for k in range(vpos.count):
+            hit = ov_get(k)
+            py = hit[1] if hit is not None else pnu[k * 8 + yoff]
+            if py < lo:
+                lo = py
+            if py > hi:
+                hi = py
+        return hi - lo
+    ys = [p[1] for p in vpos]
+    return max(ys) - min(ys)
+
+
 def odd_bones(bs, bpos, vpos, far=0.1, seg=0.35, side=0.02, _height=None):
     """→ [(humanoid 骨位, 骨, 原因, 数值)]：位置明显不对的 humanoid 骨（PMX 坐标、T-pose 后，角色左边是 +X）。
 
@@ -118,11 +161,7 @@ def odd_bones(bs, bpos, vpos, far=0.1, seg=0.35, side=0.02, _height=None):
     """
     if not vpos or not bs.human_b:
         return []
-    if _height is None:
-        ys = [p[1] for p in vpos]
-        h = max(ys) - min(ys)
-    else:
-        h = _height
+    h = _vpos_height(vpos) if _height is None else _height
     if h <= 1e-6:
         return []
     cell = h * far / 2
@@ -169,8 +208,7 @@ def report(bones, bs, raw_weights, vweights, bpos, vpos, scale, log):
     for c, b, h, want, got in follow(bones, bs, raw_weights, vweights)[:6]:
         log("自检：%d 个顶点主要挂在 %s 上，MMD 里跟着 %s 转 %d%%，VRM 里只跟 %d%%，动作时这部分会变形"
             % (c, bones[b]["name"], h, round(want * 100), round(got * 100)), "warn")
-    ys = [p[1] for p in vpos] or [0.0]
-    height = max(ys) - min(ys)
+    height = _vpos_height(vpos)
     cm = height * scale * 100
     for h, i, why, v in odd_bones(bs, bpos, vpos, _height=height)[:6]:
         name = bones[i]["name"]

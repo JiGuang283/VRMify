@@ -171,6 +171,7 @@ class BoneBaker:
                     q = _m3vec(pm, lt)
                     glob[b] = (_m3mul(pm, r), (q[0] + pt[0], q[1] + pt[1], q[2] + pt[2]))
                 state[b] = True
+        local = None
         if not glob:
             return {}
 
@@ -180,8 +181,14 @@ class BoneBaker:
         for b in glob:
             touched.update(users[b])
         out = {}
+        v_compact = getattr(self.verts, "is_compact", False)
+        pnu = self.verts.pnu if v_compact else None
         for vi in touched:
-            p = self.verts[vi]["pos"]
+            if v_compact:
+                o = vi * 8
+                p = (pnu[o], pnu[o + 1], pnu[o + 2])
+            else:
+                p = self.verts[vi]["pos"]
             x = y = z = 0.0
             for b, w in weights[vi]:
                 g = glob.get(b)
@@ -237,7 +244,67 @@ def eye_look_range(model, vweights, parents, eyes):
         subs.append(sub)
     # 合并为单趟扫描，并内联跳过不挂在眼骨及其子骨上的绝大多数顶点
     pts_by_eye = [[] for _ in real]
-    if len(real) == 2:
+    v_compact = getattr(verts, "is_compact", False)
+    if v_compact:
+        pnu = verts.pnu
+        if len(real) == 2:
+            s0, s1 = subs
+            sub_all = s0 | s1
+            p0, p1 = pts_by_eye
+            for vi, wl in enumerate(vweights):
+                if len(wl) == 1:
+                    b, w = wl[0]
+                    if b in sub_all and w > 0.5:
+                        o = vi * 8
+                        pos = (pnu[o], pnu[o + 1], pnu[o + 2])
+                        if b in s0:
+                            p0.append(pos)
+                        if b in s1:
+                            p1.append(pos)
+                else:
+                    for b, _ in wl:
+                        if b in sub_all:
+                            w0 = w1 = 0.0
+                            for b2, w2 in wl:
+                                if b2 in s0:
+                                    w0 += w2
+                                if b2 in s1:
+                                    w1 += w2
+                            if w0 > 0.5 or w1 > 0.5:
+                                o = vi * 8
+                                pos = (pnu[o], pnu[o + 1], pnu[o + 2])
+                                if w0 > 0.5:
+                                    p0.append(pos)
+                                if w1 > 0.5:
+                                    p1.append(pos)
+                            break
+        elif len(real) == 1:
+            s0 = subs[0]
+            p0 = pts_by_eye[0]
+            for vi, wl in enumerate(vweights):
+                if len(wl) == 1:
+                    b, w = wl[0]
+                    if b in s0 and w > 0.5:
+                        o = vi * 8
+                        p0.append((pnu[o], pnu[o + 1], pnu[o + 2]))
+                else:
+                    tot = 0.0
+                    for b, w in wl:
+                        if b in s0:
+                            tot += w
+                    if tot > 0.5:
+                        o = vi * 8
+                        p0.append((pnu[o], pnu[o + 1], pnu[o + 2]))
+        else:
+            sub_all = set().union(*subs)
+            for vi, wl in enumerate(vweights):
+                if any(b in sub_all for b, _ in wl):
+                    o = vi * 8
+                    pos = (pnu[o], pnu[o + 1], pnu[o + 2])
+                    for s, pts in zip(subs, pts_by_eye):
+                        if sum(w for b, w in wl if b in s) > 0.5:
+                            pts.append(pos)
+    elif len(real) == 2:
         s0, s1 = subs
         sub_all = s0 | s1
         p0, p1 = pts_by_eye
@@ -398,13 +465,15 @@ def uv_binds(model, uvs, mat_verts=None, tol=2e-3):
         return [], 0
     mat_verts = mat_verts if mat_verts is not None else material_vertices(model)
     verts = model["vertices"]
+    v_compact = getattr(verts, "is_compact", False)
+    pnu = verts.pnu if v_compact else None
     out, bad = [], 0
     for mi, vs in enumerate(mat_verts):
         if not vs or vs.isdisjoint(uvs):
             continue
         fit = []
         for k in (0, 1):
-            xs = [verts[v]["uv"][k] for v in vs]
+            xs = [pnu[v * 8 + 6 + k] for v in vs] if v_compact else [verts[v]["uv"][k] for v in vs]
             ys = [xs[i] + uvs.get(v, (0.0, 0.0))[k] for i, v in enumerate(vs)]
             n = len(xs)
             mx, my = sum(xs) / n, sum(ys) / n

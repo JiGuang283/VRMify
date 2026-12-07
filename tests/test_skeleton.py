@@ -563,6 +563,40 @@ class HandTPoseTest(ConvertBase):
         self.assertAlmostEqual(tree_mmd.wpos[0][1], 0.85 + 0.43 * 0.20, places=6)
         self.assertTrue(logs_mmd)
 
+    def test_fix_facing_rotates_side_and_back_models_and_skips_with_rigid_bodies(self):
+        """skeleton.fix_facing：无物理的侧身(±90°)/背对(180°)模型绕 Y 转正；有刚体或已朝前返回 0。"""
+        base = pmxio.read_pmx(self.pmx)
+        # 带刚体的原生 PMX 不动
+        self.assertEqual(skeleton.fix_facing(copy.deepcopy(base), None), 0)
+        # 去掉刚体，正朝前返回 0
+        base["rigid_bodies"], base["joints"] = [], []
+        self.assertEqual(skeleton.fix_facing(copy.deepcopy(base), None), 0)
+
+        for q, want_deg in ((1, 90), (2, 180), (3, 270)):
+            m = copy.deepcopy(base)
+            t = -q * math.pi / 2
+            c, s = round(math.cos(t)), round(math.sin(t))
+            rot = lambda v: (v[0] * c + v[2] * s, v[1], -v[0] * s + v[2] * c)
+            for v in m["vertices"]:
+                v["pos"] = rot(v["pos"])
+                v["normal"] = rot(v["normal"])
+            for b in m["bones"]:
+                b["pos"] = rot(b["pos"])
+            for mo in m["morphs"]:
+                if mo["kind"] == 1:
+                    mo["offsets"] = [(i, rot(o)) for i, o in mo["offsets"]]
+            logs = []
+            deg = skeleton.fix_facing(m, lambda msg, tag=None: logs.append(msg))
+            self.assertEqual(deg, want_deg, q)
+            self.assertTrue(logs)
+            for va, vb in zip(m["vertices"], base["vertices"]):
+                for k in range(3):
+                    self.assertAlmostEqual(va["pos"][k], vb["pos"][k], places=4)
+                    self.assertAlmostEqual(va["normal"][k], vb["normal"][k], places=4)
+            for ba, bb in zip(m["bones"], base["bones"]):
+                for k in range(3):
+                    self.assertAlmostEqual(ba["pos"][k], bb["pos"][k], places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -179,7 +179,15 @@ def one_sided_layers(model, samples=300, inward_min=0.7, opposite_min=0.5):
     mats = model["materials"]
     if not V or not B or not any(m["faces"] >= 3 and not (m["flag"] & 0x01) for m in mats):
         return {}
-    ys = [v["pos"][1] for v in V]
+    v_compact = getattr(V, "is_compact", False)
+    if v_compact:
+        pnu = V.pnu
+        wtype = V.wtype
+        wb_arr = V.wbones
+        ww_arr = V.wweights
+        ys = pnu[1::8]
+    else:
+        ys = [v["pos"][1] for v in V]
     h = (max(ys) - min(ys)) or 1.0
     r, eps = 0.03 * h, 0.0003 * h
     tails = []
@@ -214,16 +222,32 @@ def one_sided_layers(model, samples=300, inward_min=0.7, opposite_min=0.5):
                             continue
                         for vi in grid.get((cx + dx, cy + dy, cz + dz), ()):
                             if mat_of[vi] != mi:
-                                q = V[vi]["pos"]
-                                dd = math.sqrt((p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2 + (p[2] - q[2]) ** 2)
+                                if v_compact:
+                                    vo = vi * 8
+                                    dd = math.sqrt((p[0] - pnu[vo]) ** 2 + (p[1] - pnu[vo + 1]) ** 2 + (p[2] - pnu[vo + 2]) ** 2)
+                                else:
+                                    q = V[vi]["pos"]
+                                    dd = math.sqrt((p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2 + (p[2] - q[2]) ** 2)
                                 if eps < dd < bd:
                                     best, bd = vi, dd
         return best
 
-    def bone_of(v):
+    nb = len(B)
+
+    def bone_of(vi):
+        if v_compact:
+            wt = wtype[vi]
+            w4 = vi * 4
+            if wt == 2 or wt == 4:
+                bi = max((ww_arr[w4], wb_arr[w4]), (ww_arr[w4 + 1], wb_arr[w4 + 1]),
+                         (ww_arr[w4 + 2], wb_arr[w4 + 2]), (ww_arr[w4 + 3], wb_arr[w4 + 3]))[1]
+            else:
+                bi = wb_arr[w4]
+            return bi if 0 <= bi < nb else -1
+        v = V[vi]
         ws = list(v["wweights"]) or [1.0]
         bi = max(zip(ws, v["wbones"]))[1] if v["wbones"] else -1
-        return bi if 0 <= bi < len(B) else -1
+        return bi if 0 <= bi < nb else -1
 
     out, k = {}, 0
     for mi, m in enumerate(mats):
@@ -236,12 +260,19 @@ def one_sided_layers(model, samples=300, inward_min=0.7, opposite_min=0.5):
         for t in range(start, start + n * 3, 3 * step):
             if t + 2 >= len(F):
                 break
-            a, b_, c = (V[F[t + j]]["pos"] for j in range(3))
+            f0, f1, f2 = F[t], F[t + 1], F[t + 2]
+            if v_compact:
+                o0, o1, o2 = f0 * 8, f1 * 8, f2 * 8
+                a = (pnu[o0], pnu[o0 + 1], pnu[o0 + 2])
+                b_ = (pnu[o1], pnu[o1 + 1], pnu[o1 + 2])
+                c = (pnu[o2], pnu[o2 + 1], pnu[o2 + 2])
+            else:
+                a, b_, c = V[f0]["pos"], V[f1]["pos"], V[f2]["pos"]
             u = (b_[0] - a[0], b_[1] - a[1], b_[2] - a[2])
             w = (c[0] - a[0], c[1] - a[1], c[2] - a[2])
             fn = (u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0])
             ln = math.sqrt(fn[0] ** 2 + fn[1] ** 2 + fn[2] ** 2)
-            bi = bone_of(V[F[t]])
+            bi = bone_of(f0)
             if ln < 1e-12 or bi < 0:
                 continue
             p = ((a[0] + b_[0] + c[0]) / 3, (a[1] + b_[1] + c[1]) / 3, (a[2] + b_[2] + c[2]) / 3)
@@ -259,19 +290,33 @@ def one_sided_layers(model, samples=300, inward_min=0.7, opposite_min=0.5):
             continue
         if grid is None:
             grid = {}
-            for vi, v in enumerate(V):
-                vp = v["pos"]
-                ck = (int(vp[0] // cell), int(vp[1] // cell), int(vp[2] // cell))
-                bucket = grid.get(ck)
-                if bucket is None:
-                    grid[ck] = [vi]
-                else:
-                    bucket.append(vi)
+            if v_compact:
+                for vi in range(V.count):
+                    vo = vi * 8
+                    ck = (int(pnu[vo] // cell), int(pnu[vo + 1] // cell), int(pnu[vo + 2] // cell))
+                    bucket = grid.get(ck)
+                    if bucket is None:
+                        grid[ck] = [vi]
+                    else:
+                        bucket.append(vi)
+            else:
+                for vi, v in enumerate(V):
+                    vp = v["pos"]
+                    ck = (int(vp[0] // cell), int(vp[1] // cell), int(vp[2] // cell))
+                    bucket = grid.get(ck)
+                    if bucket is None:
+                        grid[ck] = [vi]
+                    else:
+                        bucket.append(vi)
         opposite = 0
         for p, fn, ln in inward:
             q = nearest_other(p, mi)
             if q >= 0:
-                nq = V[q]["normal"]
+                if v_compact:
+                    qo = q * 8
+                    nq = (pnu[qo + 3], pnu[qo + 4], pnu[qo + 5])
+                else:
+                    nq = V[q]["normal"]
                 lq = math.sqrt(nq[0] ** 2 + nq[1] ** 2 + nq[2] ** 2) or 1.0
                 if (fn[0] * nq[0] + fn[1] * nq[1] + fn[2] * nq[2]) / (ln * lq) < -0.5:
                     opposite += 1
@@ -289,6 +334,27 @@ def _winding_sign(V, F, samples=200):
         return 1.0
     step = max(1, nf // samples)
     ag = dis = 0
+    if getattr(V, "is_compact", False):
+        pnu = V.pnu
+        for ti in range(0, nf, step):
+            t = ti * 3
+            oa, ob, oc = F[t] * 8, F[t + 1] * 8, F[t + 2] * 8
+            ax, ay, az = pnu[oa], pnu[oa + 1], pnu[oa + 2]
+            ux, uy, uz = pnu[ob] - ax, pnu[ob + 1] - ay, pnu[ob + 2] - az
+            wx, wy, wz = pnu[oc] - ax, pnu[oc + 1] - ay, pnu[oc + 2] - az
+            fnx = uy * wz - uz * wy
+            fny = uz * wx - ux * wz
+            fnz = ux * wy - uy * wx
+            if fnx * fnx + fny * fny + fnz * fnz < 1e-12:
+                continue
+            vnx = pnu[oa + 3] + pnu[ob + 3] + pnu[oc + 3]
+            vny = pnu[oa + 4] + pnu[ob + 4] + pnu[oc + 4]
+            vnz = pnu[oa + 5] + pnu[ob + 5] + pnu[oc + 5]
+            if fnx * vnx + fny * vny + fnz * vnz >= 0:
+                ag += 1
+            else:
+                dis += 1
+        return -1.0 if dis > ag else 1.0
     for ti in range(0, nf, step):
         t = ti * 3
         va, vb, vc = V[F[t]], V[F[t + 1]], V[F[t + 2]]
@@ -322,7 +388,9 @@ def double_walled_blend(model, targets, pool=None, samples=300, ratio_min=0.5, s
     if not V or not targets:
         return {}
     pool_set = set(targets) if pool is None else (set(pool) | set(targets))
-    ys = [v["pos"][1] for v in V]
+    v_compact = getattr(V, "is_compact", False)
+    pnu = V.pnu if v_compact else None
+    ys = pnu[1::8] if v_compact else [v["pos"][1] for v in V]
     h = (max(ys) - min(ys)) or 1.0
     # 布料双层厚度上限：取 0.8% 身高与 1.0 cm（已知换算比例时）的较小值，防止超长鱼尾/翅膀拉大搜索半径
     r = min(0.008 * h, 0.01 / scale) if (scale and scale > 0) else 0.008 * h
@@ -351,23 +419,45 @@ def double_walled_blend(model, targets, pool=None, samples=300, ratio_min=0.5, s
         step = max(1, n // samples)
         end = min(start + n * 3, nF) - 2
         s_faces = []
-        for t in range(start, end, 3 * step):
-            ia, ib, ic = F[t], F[t + 1], F[t + 2]
-            a, b_, c = V[ia]["pos"], V[ib]["pos"], V[ic]["pos"]
-            ux, uy, uz = b_[0] - a[0], b_[1] - a[1], b_[2] - a[2]
-            wx, wy, wz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
-            fnx = uy * wz - uz * wy
-            fny = uz * wx - ux * wz
-            fnz = ux * wy - uy * wx
-            ln = sqrt(fnx * fnx + fny * fny + fnz * fnz)
-            if ln < 1e-12:
-                continue
-            s = w_sign / ln
-            px = (a[0] + b_[0] + c[0]) / 3
-            py = (a[1] + b_[1] + c[1]) / 3
-            pz = (a[2] + b_[2] + c[2]) / 3
-            cx, cy, cz = int(px // cell), int(py // cell), int(pz // cell)
-            s_faces.append((px, py, pz, fnx * s, fny * s, fnz * s, ia, ib, ic, cx, cy, cz))
+        if v_compact:
+            for t in range(start, end, 3 * step):
+                ia, ib, ic = F[t], F[t + 1], F[t + 2]
+                oa, ob, oc = ia * 8, ib * 8, ic * 8
+                ax, ay, az = pnu[oa], pnu[oa + 1], pnu[oa + 2]
+                bx, by, bz = pnu[ob], pnu[ob + 1], pnu[ob + 2]
+                cx_, cy_, cz_ = pnu[oc], pnu[oc + 1], pnu[oc + 2]
+                ux, uy, uz = bx - ax, by - ay, bz - az
+                wx, wy, wz = cx_ - ax, cy_ - ay, cz_ - az
+                fnx = uy * wz - uz * wy
+                fny = uz * wx - ux * wz
+                fnz = ux * wy - uy * wx
+                ln = sqrt(fnx * fnx + fny * fny + fnz * fnz)
+                if ln < 1e-12:
+                    continue
+                s = w_sign / ln
+                px = (ax + bx + cx_) / 3
+                py = (ay + by + cy_) / 3
+                pz = (az + bz + cz_) / 3
+                cx, cy, cz = int(px // cell), int(py // cell), int(pz // cell)
+                s_faces.append((px, py, pz, fnx * s, fny * s, fnz * s, ia, ib, ic, cx, cy, cz))
+        else:
+            for t in range(start, end, 3 * step):
+                ia, ib, ic = F[t], F[t + 1], F[t + 2]
+                a, b_, c = V[ia]["pos"], V[ib]["pos"], V[ic]["pos"]
+                ux, uy, uz = b_[0] - a[0], b_[1] - a[1], b_[2] - a[2]
+                wx, wy, wz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
+                fnx = uy * wz - uz * wy
+                fny = uz * wx - ux * wz
+                fnz = ux * wy - uy * wx
+                ln = sqrt(fnx * fnx + fny * fny + fnz * fnz)
+                if ln < 1e-12:
+                    continue
+                s = w_sign / ln
+                px = (a[0] + b_[0] + c[0]) / 3
+                py = (a[1] + b_[1] + c[1]) / 3
+                pz = (a[2] + b_[2] + c[2]) / 3
+                cx, cy, cz = int(px // cell), int(py // cell), int(pz // cell)
+                s_faces.append((px, py, pz, fnx * s, fny * s, fnz * s, ia, ib, ic, cx, cy, cz))
         if len(s_faces) < 20:
             continue
         sampled_by_mat.append((mi, s_faces))
@@ -414,59 +504,115 @@ def double_walled_blend(model, targets, pool=None, samples=300, ratio_min=0.5, s
         if end <= start:
             continue
         pool_verts.update(F[start:start + ((end_raw - start) // 3) * 3])
-        for t in range(start, end, 3):
-            ia, ib, ic = F[t], F[t + 1], F[t + 2]
-            a, b_, c = V[ia]["pos"], V[ib]["pos"], V[ic]["pos"]
-            px = (a[0] + b_[0] + c[0]) / 3
-            if bx0 <= px <= bx1:
-                py = (a[1] + b_[1] + c[1]) / 3
-                if by0 <= py <= by1:
-                    pz = (a[2] + b_[2] + c[2]) / 3
-                    if bz0 <= pz <= bz1:
-                        ck = (int(px // cell), int(py // cell), int(pz // cell))
-                        if ck in need_cells:
-                            ux, uy, uz = b_[0] - a[0], b_[1] - a[1], b_[2] - a[2]
-                            wx, wy, wz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
-                            fnx = uy * wz - uz * wy
-                            fny = uz * wx - ux * wz
-                            fnz = ux * wy - uy * wx
-                            ln = sqrt(fnx * fnx + fny * fny + fnz * fnz)
-                            if ln >= 1e-12:
-                                s = w_sign / ln
-                                bucket = grid.get(ck)
-                                item = (px, py, pz, fnx * s, fny * s, fnz * s, (ia, ib, ic))
-                                if bucket is None:
-                                    grid[ck] = [item]
-                                else:
-                                    bucket.append(item)
-    for vi in pool_verts:
-        vobj = V[vi]
-        vp = vobj["pos"]
-        vpx = vp[0]
-        if vpx < bx0 or vpx > bx1:
-            continue
-        vpy = vp[1]
-        if vpy < by0 or vpy > by1:
-            continue
-        vpz = vp[2]
-        if vpz < bz0 or vpz > bz1:
-            continue
-        vck = (int(vpx // cell), int(vpy // cell), int(vpz // cell))
-        if vck not in need_cells:
-            continue
-        vn = vobj.get("normal")
-        if not vn:
-            continue
-        vnx, vny, vnz = vn
-        lv = sqrt(vnx * vnx + vny * vny + vnz * vnz)
-        if lv < 1e-12:
-            continue
-        bucket = grid.get(vck)
-        item = (vpx, vpy, vpz, vnx / lv, vny / lv, vnz / lv, (vi,))
-        if bucket is None:
-            grid[vck] = [item]
+        if v_compact:
+            for t in range(start, end, 3):
+                ia, ib, ic = F[t], F[t + 1], F[t + 2]
+                oa, ob, oc = ia * 8, ib * 8, ic * 8
+                ax, bx, cx_ = pnu[oa], pnu[ob], pnu[oc]
+                px = (ax + bx + cx_) / 3
+                if bx0 <= px <= bx1:
+                    ay, by, cy_ = pnu[oa + 1], pnu[ob + 1], pnu[oc + 1]
+                    py = (ay + by + cy_) / 3
+                    if by0 <= py <= by1:
+                        az, bz, cz_ = pnu[oa + 2], pnu[ob + 2], pnu[oc + 2]
+                        pz = (az + bz + cz_) / 3
+                        if bz0 <= pz <= bz1:
+                            ck = (int(px // cell), int(py // cell), int(pz // cell))
+                            if ck in need_cells:
+                                ux, uy, uz = bx - ax, by - ay, bz - az
+                                wx, wy, wz = cx_ - ax, cy_ - ay, cz_ - az
+                                fnx = uy * wz - uz * wy
+                                fny = uz * wx - ux * wz
+                                fnz = ux * wy - uy * wx
+                                ln = sqrt(fnx * fnx + fny * fny + fnz * fnz)
+                                if ln >= 1e-12:
+                                    s = w_sign / ln
+                                    bucket = grid.get(ck)
+                                    item = (px, py, pz, fnx * s, fny * s, fnz * s, (ia, ib, ic))
+                                    if bucket is None:
+                                        grid[ck] = [item]
+                                    else:
+                                        bucket.append(item)
         else:
-            bucket.append(item)
+            for t in range(start, end, 3):
+                ia, ib, ic = F[t], F[t + 1], F[t + 2]
+                a, b_, c = V[ia]["pos"], V[ib]["pos"], V[ic]["pos"]
+                px = (a[0] + b_[0] + c[0]) / 3
+                if bx0 <= px <= bx1:
+                    py = (a[1] + b_[1] + c[1]) / 3
+                    if by0 <= py <= by1:
+                        pz = (a[2] + b_[2] + c[2]) / 3
+                        if bz0 <= pz <= bz1:
+                            ck = (int(px // cell), int(py // cell), int(pz // cell))
+                            if ck in need_cells:
+                                ux, uy, uz = b_[0] - a[0], b_[1] - a[1], b_[2] - a[2]
+                                wx, wy, wz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
+                                fnx = uy * wz - uz * wy
+                                fny = uz * wx - ux * wz
+                                fnz = ux * wy - uy * wx
+                                ln = sqrt(fnx * fnx + fny * fny + fnz * fnz)
+                                if ln >= 1e-12:
+                                    s = w_sign / ln
+                                    bucket = grid.get(ck)
+                                    item = (px, py, pz, fnx * s, fny * s, fnz * s, (ia, ib, ic))
+                                    if bucket is None:
+                                        grid[ck] = [item]
+                                    else:
+                                        bucket.append(item)
+    if v_compact:
+        for vi in pool_verts:
+            vo = vi * 8
+            vpx = pnu[vo]
+            if vpx < bx0 or vpx > bx1:
+                continue
+            vpy = pnu[vo + 1]
+            if vpy < by0 or vpy > by1:
+                continue
+            vpz = pnu[vo + 2]
+            if vpz < bz0 or vpz > bz1:
+                continue
+            vck = (int(vpx // cell), int(vpy // cell), int(vpz // cell))
+            if vck not in need_cells:
+                continue
+            vnx, vny, vnz = pnu[vo + 3], pnu[vo + 4], pnu[vo + 5]
+            lv = sqrt(vnx * vnx + vny * vny + vnz * vnz)
+            if lv < 1e-12:
+                continue
+            bucket = grid.get(vck)
+            item = (vpx, vpy, vpz, vnx / lv, vny / lv, vnz / lv, (vi,))
+            if bucket is None:
+                grid[vck] = [item]
+            else:
+                bucket.append(item)
+    else:
+        for vi in pool_verts:
+            vobj = V[vi]
+            vp = vobj["pos"]
+            vpx = vp[0]
+            if vpx < bx0 or vpx > bx1:
+                continue
+            vpy = vp[1]
+            if vpy < by0 or vpy > by1:
+                continue
+            vpz = vp[2]
+            if vpz < bz0 or vpz > bz1:
+                continue
+            vck = (int(vpx // cell), int(vpy // cell), int(vpz // cell))
+            if vck not in need_cells:
+                continue
+            vn = vobj.get("normal")
+            if not vn:
+                continue
+            vnx, vny, vnz = vn
+            lv = sqrt(vnx * vnx + vny * vny + vnz * vnz)
+            if lv < 1e-12:
+                continue
+            bucket = grid.get(vck)
+            item = (vpx, vpy, vpz, vnx / lv, vny / lv, vnz / lv, (vi,))
+            if bucket is None:
+                grid[vck] = [item]
+            else:
+                bucket.append(item)
 
     out = {}
     grid_get = grid.get
@@ -827,16 +973,31 @@ class MaterialBuilder:
         verts, faces = self.model["vertices"], self.model["faces"]
         floor = math.floor
         s = self.face_start[mi_]
-        for t in range(s, s + mat["faces"] - 2, 3):
-            u0, v0 = verts[faces[t]]["uv"]
-            u1, v1 = verts[faces[t + 1]]["uv"]
-            u2, v2 = verts[faces[t + 2]]["uv"]
-            # 平铺（repeat）：整个三角形移到最小角所在的那一格
-            ou = floor(u0 if (u0 <= u1 and u0 <= u2) else (u1 if u1 <= u2 else u2))
-            ov = floor(v0 if (v0 <= v1 and v0 <= v2) else (v1 if v1 <= v2 else v2))
-            draw_poly((((u0 - ou) * w, (v0 - ov) * h),
-                       ((u1 - ou) * w, (v1 - ov) * h),
-                       ((u2 - ou) * w, (v2 - ov) * h)), fill=255)
+        if getattr(verts, "is_compact", False):
+            pnu = verts.pnu
+            for t in range(s, s + mat["faces"] - 2, 3):
+                o0 = faces[t] * 8
+                o1 = faces[t + 1] * 8
+                o2 = faces[t + 2] * 8
+                u0, v0 = pnu[o0 + 6], pnu[o0 + 7]
+                u1, v1 = pnu[o1 + 6], pnu[o1 + 7]
+                u2, v2 = pnu[o2 + 6], pnu[o2 + 7]
+                ou = floor(u0 if (u0 <= u1 and u0 <= u2) else (u1 if u1 <= u2 else u2))
+                ov = floor(v0 if (v0 <= v1 and v0 <= v2) else (v1 if v1 <= v2 else v2))
+                draw_poly((((u0 - ou) * w, (v0 - ov) * h),
+                           ((u1 - ou) * w, (v1 - ov) * h),
+                           ((u2 - ou) * w, (v2 - ov) * h)), fill=255)
+        else:
+            for t in range(s, s + mat["faces"] - 2, 3):
+                u0, v0 = verts[faces[t]]["uv"]
+                u1, v1 = verts[faces[t + 1]]["uv"]
+                u2, v2 = verts[faces[t + 2]]["uv"]
+                # 平铺（repeat）：整个三角形移到最小角所在的那一格
+                ou = floor(u0 if (u0 <= u1 and u0 <= u2) else (u1 if u1 <= u2 else u2))
+                ov = floor(v0 if (v0 <= v1 and v0 <= v2) else (v1 if v1 <= v2 else v2))
+                draw_poly((((u0 - ou) * w, (v0 - ov) * h),
+                           ((u1 - ou) * w, (v1 - ov) * h),
+                           ((u2 - ou) * w, (v2 - ov) * h)), fill=255)
         hist = grid.histogram(mask=mask)
         st = (sum(hist), sum(hist[:250]), sum(hist[11:245]))
         # UV 全落在完全透明的地方：靠 UV 表情挪过去才显示的贴片（表情符号）、靠材质表情显示的部件，
@@ -1018,14 +1179,16 @@ class MaterialBuilder:
     def finalize(self):
         """所有材质建完后收尾：检测自带内外双层表面的双面 BLEND 材质并关闭双面，避免内层盖住外层。"""
         targets = [mi for mi, gi in self.blend_mats.items() if self.materials[gi]["doubleSided"]]
-        if not targets:
-            return
-        self.double_walled = double_walled_blend(self.model, targets, pool=set(self.blend_mats), scale=self.scale)
-        for mi in self.double_walled:
-            gi = self.blend_mats[mi]
-            self.materials[gi]["doubleSided"] = False
-            if not self.is1 and gi < len(self.props_0x):
-                self.props_0x[gi]["floatProperties"]["_CullMode"] = 2.0
+        if targets:
+            self.double_walled = double_walled_blend(self.model, targets, pool=set(self.blend_mats), scale=self.scale)
+            for mi in self.double_walled:
+                gi = self.blend_mats[mi]
+                self.materials[gi]["doubleSided"] = False
+                if not self.is1 and gi < len(self.props_0x):
+                    self.props_0x[gi]["floatProperties"]["_CullMode"] = 2.0
+        self._pre.clear()
+        self._toon_pre.clear()
+        self.tex_grid.clear()
 
     def log_summary(self, log):
         modes = [m["alphaMode"] for m in self.materials]

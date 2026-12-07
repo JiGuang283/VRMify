@@ -1,9 +1,22 @@
 # -*- coding: utf-8 -*-
 """网格：顶点权重整理、按材质切成 glTF primitive、写 accessor、按表情分成几个网格。"""
+import array
 import heapq
 import math
+import struct
+import sys
 
 from formats import vrmio
+
+_PACK2F = struct.Struct("<2f").pack_into
+_PACK3F = struct.Struct("<3f").pack_into
+_PACK4F = struct.Struct("<4f").pack_into
+_PACK4H = struct.Struct("<4H").pack_into
+_UNPACK8F = struct.Struct("<8f").unpack_from
+_COMPACT_PRIM_OK = (sys.byteorder == "little"
+                    and array.array("f").itemsize == 4
+                    and array.array("H").itemsize == 2
+                    and array.array("I").itemsize == 4)
 
 
 def _weights_of(v, nb, alias):
@@ -141,6 +154,133 @@ def _weights_of(v, nb, alias):
     return [(b_, w / tot) for b_, w in wl]
 
 
+def _weights_of_compact(wt, wb, ww, o4, nb, alias):
+    """VertexTable 单顶点 [(PMX 骨, 权重)]，与 _weights_of 语义逐比特等价。"""
+    if wt == 0:
+        b0 = wb[o4]
+        if not (0 <= b0 < nb):
+            b0 = 0
+        if alias:
+            b0 = alias.get(b0, b0)
+        return [(b0, 1.0)]
+    if wt == 1 or wt == 3:
+        b0, b1 = wb[o4], wb[o4 + 1]
+        if 0 <= b0 < nb and 0 <= b1 < nb:
+            a, b = b0, b1
+        elif 0 <= b0 < nb:
+            a = b = b0
+        elif 0 <= b1 < nb:
+            a = b = b1
+        else:
+            a = b = 0
+        if alias:
+            a = alias.get(a, a)
+            b = alias.get(b, b)
+        w0 = ww[o4]
+        wa = w0 if w0 > 0.0 else 0.0
+        wb_ = 1.0 - w0
+        if wb_ <= 0.0:
+            wb_ = 0.0
+        if a == b:
+            return [(a, 1.0)]
+        if wb_ > wa:
+            a, b, wa, wb_ = b, a, wb_, wa
+        tot = wa + wb_
+        if tot <= 1e-9:
+            return [(a, 1.0)]
+        return [(a, wa / tot), (b, wb_ / tot)]
+    if wt == 2 or wt == 4:
+        b0, b1, b2, b3 = wb[o4], wb[o4 + 1], wb[o4 + 2], wb[o4 + 3]
+        w0, w1, w2, w3 = ww[o4], ww[o4 + 1], ww[o4 + 2], ww[o4 + 3]
+        if 0 <= b0 < nb and 0 <= b1 < nb and 0 <= b2 < nb and 0 <= b3 < nb:
+            if sum((w0, w1, w2, w3)) <= 1e-9:
+                if alias:
+                    b0 = alias.get(b0, b0)
+                return [(b0, 1.0)]
+            if alias:
+                ag = alias.get
+                b0 = ag(b0, b0)
+                b1 = ag(b1, b1)
+                b2 = ag(b2, b2)
+                b3 = ag(b3, b3)
+            if w0 <= 0.0:
+                w0 = 0.0
+            if w1 <= 0.0:
+                w1 = 0.0
+            if w2 <= 0.0:
+                w2 = 0.0
+            if w3 <= 0.0:
+                w3 = 0.0
+            if b0 != b1 and b0 != b2 and b0 != b3 and b1 != b2 and b1 != b3 and b2 != b3:
+                if w1 > w0:
+                    b0, w0, b1, w1 = b1, w1, b0, w0
+                if w2 > w1:
+                    b1, w1, b2, w2 = b2, w2, b1, w1
+                    if w1 > w0:
+                        b0, w0, b1, w1 = b1, w1, b0, w0
+                if w3 > w2:
+                    b2, w2, b3, w3 = b3, w3, b2, w2
+                    if w2 > w1:
+                        b1, w1, b2, w2 = b2, w2, b1, w1
+                        if w1 > w0:
+                            b0, w0, b1, w1 = b1, w1, b0, w0
+                tot = sum((w0, w1, w2, w3))
+                if tot <= 1e-9:
+                    return [(b0, 1.0)]
+                return [(b0, w0 / tot), (b1, w1 / tot), (b2, w2 / tot), (b3, w3 / tot)]
+            acc = {b0: w0}
+            acc[b1] = acc.get(b1, 0.0) + w1
+            acc[b2] = acc.get(b2, 0.0) + w2
+            acc[b3] = acc.get(b3, 0.0) + w3
+            nacc = len(acc)
+            if nacc == 1:
+                return [(b0, 1.0)]
+            if nacc == 2:
+                (ka, va), (kb, vb) = acc.items()
+                if vb > va:
+                    ka, va, kb, vb = kb, vb, ka, va
+                tot = va + vb
+                return [(ka, 1.0)] if tot <= 1e-9 else [(ka, va / tot), (kb, vb / tot)]
+            (ka, va), (kb, vb), (kc, vc) = acc.items()
+            if vb > va:
+                ka, va, kb, vb = kb, vb, ka, va
+            if vc > vb:
+                kb, vb, kc, vc = kc, vc, kb, vb
+                if vb > va:
+                    ka, va, kb, vb = kb, vb, ka, va
+            tot = sum((va, vb, vc))
+            return [(ka, 1.0)] if tot <= 1e-9 else [(ka, va / tot), (kb, vb / tot), (kc, vc / tot)]
+        bs = [x for x in (b0, b1, b2, b3) if 0 <= x < nb]
+        if not bs:
+            bs = [0]
+        nbs = len(bs)
+        wl = [(bs[0], w0), (bs[1] if 1 < nbs else bs[0], w1),
+              (bs[2] if 2 < nbs else bs[0], w2), (bs[3] if 3 < nbs else bs[0], w3)]
+        if w0 + w1 + w2 + w3 <= 1e-9:
+            wl = [(bs[0], 1.0)]
+        acc = {}
+        if alias:
+            ag = alias.get
+            for b_, w in wl:
+                b_ = ag(b_, b_)
+                acc[b_] = acc.get(b_, 0.0) + (w if w > 0.0 else 0.0)
+        else:
+            for b_, w in wl:
+                acc[b_] = acc.get(b_, 0.0) + (w if w > 0.0 else 0.0)
+        wl = sorted(acc.items(), key=lambda x: -x[1])[:4]
+        tot = sum(w for _, w in wl)
+        if tot <= 1e-9:
+            return [(wl[0][0] if wl else bs[0], 1.0)]
+        return [(b_, w / tot) for b_, w in wl]
+    # 未知 wtype（legacy 读为 wbones=[b0], wweights=[] → 归一化为 [(b0, 1.0)]）
+    b0 = wb[o4]
+    if not (0 <= b0 < nb):
+        b0 = 0
+    if alias:
+        b0 = alias.get(b0, b0)
+    return [(b0, 1.0)]
+
+
 def vertex_weights(verts, nb, alias, base=None):
     """逐顶点 [(PMX 骨, 权重)]：已归一、已按付与别名合并、最多 4 个。
 
@@ -148,7 +288,122 @@ def vertex_weights(verts, nb, alias, base=None):
     骨骼表情烘焙要不带的，两份不用各从头算一遍。
     """
     if not nb:
-        return [[(0, 1.0)] for _ in verts]
+        return [[(0, 1.0)] for _ in range(len(verts))]
+    if getattr(verts, "is_compact", False):
+        nvert = verts.count
+        wtype = verts.wtype
+        wb = verts.wbones
+        ww = verts.wweights
+        if base is not None and 0 not in alias:
+            if not alias:
+                return base
+            out = list(base)
+            for i in range(nvert):
+                wt = wtype[i]
+                o4 = i * 4
+                if wt == 2 or wt == 4:
+                    hit = (wb[o4] in alias or wb[o4 + 1] in alias
+                           or wb[o4 + 2] in alias or wb[o4 + 3] in alias)
+                elif wt == 1 or wt == 3:
+                    hit = wb[o4] in alias or wb[o4 + 1] in alias
+                else:
+                    hit = wb[o4] in alias
+                if hit:
+                    out[i] = _weights_of_compact(wt, wb, ww, o4, nb, alias)
+            return out
+        if not alias:
+            out = []
+            app = out.append
+            fsum = sum
+            for i in range(nvert):
+                wt = wtype[i]
+                o4 = i * 4
+                if wt == 2 or wt == 4:
+                    b0, b1, b2, b3 = wb[o4], wb[o4 + 1], wb[o4 + 2], wb[o4 + 3]
+                    if 0 <= b0 < nb and 0 <= b1 < nb and 0 <= b2 < nb and 0 <= b3 < nb:
+                        w0, w1, w2, w3 = ww[o4], ww[o4 + 1], ww[o4 + 2], ww[o4 + 3]
+                        if fsum((w0, w1, w2, w3)) <= 1e-9:
+                            app([(b0, 1.0)])
+                            continue
+                        if w0 <= 0.0:
+                            w0 = 0.0
+                        if w1 <= 0.0:
+                            w1 = 0.0
+                        if w2 <= 0.0:
+                            w2 = 0.0
+                        if w3 <= 0.0:
+                            w3 = 0.0
+                        if b0 != b1 and b0 != b2 and b0 != b3 and b1 != b2 and b1 != b3 and b2 != b3:
+                            if w1 > w0:
+                                b0, w0, b1, w1 = b1, w1, b0, w0
+                            if w2 > w1:
+                                b1, w1, b2, w2 = b2, w2, b1, w1
+                                if w1 > w0:
+                                    b0, w0, b1, w1 = b1, w1, b0, w0
+                            if w3 > w2:
+                                b2, w2, b3, w3 = b3, w3, b2, w2
+                                if w2 > w1:
+                                    b1, w1, b2, w2 = b2, w2, b1, w1
+                                    if w1 > w0:
+                                        b0, w0, b1, w1 = b1, w1, b0, w0
+                            tot = fsum((w0, w1, w2, w3))
+                            if tot <= 1e-9:
+                                app([(b0, 1.0)])
+                            else:
+                                app([(b0, w0 / tot), (b1, w1 / tot), (b2, w2 / tot), (b3, w3 / tot)])
+                        else:
+                            acc = {b0: w0}
+                            acc[b1] = acc.get(b1, 0.0) + w1
+                            acc[b2] = acc.get(b2, 0.0) + w2
+                            acc[b3] = acc.get(b3, 0.0) + w3
+                            nacc = len(acc)
+                            if nacc == 1:
+                                app([(b0, 1.0)])
+                            elif nacc == 2:
+                                (ka, va), (kb, vb) = acc.items()
+                                if vb > va:
+                                    ka, va, kb, vb = kb, vb, ka, va
+                                tot = va + vb
+                                app([(ka, 1.0)] if tot <= 1e-9 else [(ka, va / tot), (kb, vb / tot)])
+                            else:
+                                (ka, va), (kb, vb), (kc, vc) = acc.items()
+                                if vb > va:
+                                    ka, va, kb, vb = kb, vb, ka, va
+                                if vc > vb:
+                                    kb, vb, kc, vc = kc, vc, kb, vb
+                                    if vb > va:
+                                        ka, va, kb, vb = kb, vb, ka, va
+                                tot = fsum((va, vb, vc))
+                                app([(ka, 1.0)] if tot <= 1e-9 else [(ka, va / tot), (kb, vb / tot), (kc, vc / tot)])
+                    else:
+                        app(_weights_of_compact(wt, wb, ww, o4, nb, alias))
+                elif wt == 1 or wt == 3:
+                    a, b = wb[o4], wb[o4 + 1]
+                    if 0 <= a < nb and 0 <= b < nb:
+                        w0 = ww[o4]
+                        wa = w0 if w0 > 0.0 else 0.0
+                        wb_ = 1.0 - w0
+                        if wb_ <= 0.0:
+                            wb_ = 0.0
+                        if a == b:
+                            app([(a, 1.0)])
+                        else:
+                            if wb_ > wa:
+                                a, b, wa, wb_ = b, a, wb_, wa
+                            tot = wa + wb_
+                            if tot <= 1e-9:
+                                app([(a, 1.0)])
+                            else:
+                                app([(a, wa / tot), (b, wb_ / tot)])
+                    else:
+                        app(_weights_of_compact(wt, wb, ww, o4, nb, alias))
+                elif wt == 0:
+                    b0 = wb[o4]
+                    app([(b0 if 0 <= b0 < nb else 0, 1.0)])
+                else:
+                    app(_weights_of_compact(wt, wb, ww, o4, nb, alias))
+            return out
+        return [_weights_of_compact(wtype[i], wb, ww, i * 4, nb, alias) for i in range(nvert)]
     if base is not None and 0 not in alias:          # 没有有效骨的顶点算到骨 0 上
         if not alias:
             return base
@@ -287,42 +542,85 @@ def mirror_mismatches(verts, raw_weights, vweights, human, min_count=20):
     need_keys = set()
     xmin = ymin = zmin = 1e30
     xmax = ymax = zmax = -1e30
-    for i, v in enumerate(verts):
-        x, y, z = v["pos"]
-        if x >= -1e-4:
-            continue
-        vw = vweights[i]
-        n = len(vw)
-        if n == 1:
-            br, wr = vw[0]
-        elif n == 2:
-            br, wr = vw[0] if vw[0][1] >= vw[1][1] else vw[1]
-        else:
-            br, wr = vw[0]
-            for tb, tw in vw[1:]:
-                if tw > wr:
-                    br, wr = tb, tw
-        if wr < 0.5:
-            continue
-        pr = part_get(br)
-        if not pr:
-            continue
-        mx = -x
-        if mx < xmin:
-            xmin = mx
-        if mx > xmax:
-            xmax = mx
-        if y < ymin:
-            ymin = y
-        if y > ymax:
-            ymax = y
-        if z < zmin:
-            zmin = z
-        if z > zmax:
-            zmax = z
-        k = (rnd(mx, 3), rnd(y, 3), rnd(z, 3))
-        right_cands.append((i, pr, k))
-        need_keys.add(k)
+    v_compact = getattr(verts, "is_compact", False)
+    if v_compact:
+        pnu = verts.pnu
+        nvert = verts.count
+        for i in range(nvert):
+            o = i * 8
+            x = pnu[o]
+            if x >= -1e-4:
+                continue
+            vw = vweights[i]
+            n = len(vw)
+            if n == 1:
+                br, wr = vw[0]
+            elif n == 2:
+                br, wr = vw[0] if vw[0][1] >= vw[1][1] else vw[1]
+            else:
+                br, wr = vw[0]
+                for tb, tw in vw[1:]:
+                    if tw > wr:
+                        br, wr = tb, tw
+            if wr < 0.5:
+                continue
+            pr = part_get(br)
+            if not pr:
+                continue
+            y, z = pnu[o + 1], pnu[o + 2]
+            mx = -x
+            if mx < xmin:
+                xmin = mx
+            if mx > xmax:
+                xmax = mx
+            if y < ymin:
+                ymin = y
+            if y > ymax:
+                ymax = y
+            if z < zmin:
+                zmin = z
+            if z > zmax:
+                zmax = z
+            k = (rnd(mx, 3), rnd(y, 3), rnd(z, 3))
+            right_cands.append((i, pr, k))
+            need_keys.add(k)
+    else:
+        for i, v in enumerate(verts):
+            x, y, z = v["pos"]
+            if x >= -1e-4:
+                continue
+            vw = vweights[i]
+            n = len(vw)
+            if n == 1:
+                br, wr = vw[0]
+            elif n == 2:
+                br, wr = vw[0] if vw[0][1] >= vw[1][1] else vw[1]
+            else:
+                br, wr = vw[0]
+                for tb, tw in vw[1:]:
+                    if tw > wr:
+                        br, wr = tb, tw
+            if wr < 0.5:
+                continue
+            pr = part_get(br)
+            if not pr:
+                continue
+            mx = -x
+            if mx < xmin:
+                xmin = mx
+            if mx > xmax:
+                xmax = mx
+            if y < ymin:
+                ymin = y
+            if y > ymax:
+                ymax = y
+            if z < zmin:
+                zmin = z
+            if z > zmax:
+                zmax = z
+            k = (rnd(mx, 3), rnd(y, 3), rnd(z, 3))
+            right_cands.append((i, pr, k))
+            need_keys.add(k)
     if not right_cands:
         return []
 
@@ -334,13 +632,29 @@ def mirror_mismatches(verts, raw_weights, vweights, human, min_count=20):
     zmin -= 0.002
     zmax += 0.002
     left = {}
-    for j, v in enumerate(verts):
-        x, y, z = v["pos"]
-        if x <= 1e-4 or x < xmin or x > xmax or y < ymin or y > ymax or z < zmin or z > zmax:
-            continue
-        k = (rnd(x, 3), rnd(y, 3), rnd(z, 3))
-        if k in need_keys:
-            left[k] = j
+    if v_compact:
+        for j in range(nvert):
+            o = j * 8
+            x = pnu[o]
+            if x <= 1e-4 or x < xmin or x > xmax:
+                continue
+            y = pnu[o + 1]
+            if y < ymin or y > ymax:
+                continue
+            z = pnu[o + 2]
+            if z < zmin or z > zmax:
+                continue
+            k = (rnd(x, 3), rnd(y, 3), rnd(z, 3))
+            if k in need_keys:
+                left[k] = j
+    else:
+        for j, v in enumerate(verts):
+            x, y, z = v["pos"]
+            if x <= 1e-4 or x < xmin or x > xmax or y < ymin or y > ymax or z < zmin or z > zmax:
+                continue
+            k = (rnd(x, 3), rnd(y, 3), rnd(z, 3))
+            if k in need_keys:
+                left[k] = j
 
     groups = {}
     left_get = left.get
@@ -415,6 +729,16 @@ def build_primitives(model, xf, xf_dir, vpos, vnrm, vweights, reverse_winding, m
     """
     verts = model["vertices"]
     faces = model["faces"]
+    v_compact = getattr(verts, "is_compact", False)
+    v_pnu = verts.pnu if v_compact else None
+    p_view = getattr(vpos, "is_vec3view", False)
+    p_pnu = vpos.pnu if p_view else None
+    p_off = vpos.offset if p_view else 0
+    p_ov_get = vpos.overrides.get if p_view else None
+    n_view = getattr(vnrm, "is_vec3view", False)
+    n_pnu = vnrm.pnu if n_view else None
+    n_off = vnrm.offset if n_view else 0
+    n_ov_get = vnrm.overrides.get if n_view else None
     sqrt = math.sqrt
     # 若 xf / xf_dir 为纯对角线性变换（主链路恒成立），提取系数内联乘法以省去数十万次闭包调用
     _e0 = xf((0.0, 0.0, 0.0))
@@ -436,6 +760,15 @@ def build_primitives(model, xf, xf_dir, vpos, vnrm, vweights, reverse_winding, m
                 and _dzv[0] == 0.0 and _dzv[1] == 0.0)
     dx, dy, dz = _dxv[0], _dyv[1], _dzv[2]
     slot_get = joint_slot.get if joint_slot is not None else None
+    use_compact_arr = _COMPACT_PRIM_OK and sys.byteorder == "little"
+    # VertexTable + Vec3View 共用同一块小端 float32 pnu 时，用单次 Struct("<8f").unpack_from 替代 8 次 memoryview 索引
+    shared_pnu_raw = None
+    if (use_compact_arr and v_compact and p_view and n_view
+            and p_pnu is v_pnu and n_pnu is v_pnu and p_off == 0 and n_off == 3):
+        try:
+            shared_pnu_raw = memoryview(v_pnu).cast("B")
+        except TypeError:
+            shared_pnu_raw = None
 
     prims = []
     mat_gidx = {}
@@ -446,6 +779,219 @@ def build_primitives(model, xf, xf_dir, vpos, vnrm, vweights, reverse_winding, m
             cursor += cnt
             continue
         tri_count = cnt // 3
+        end3 = cursor + tri_count * 3
+        cursor += cnt
+        if tri_count <= 0:
+            continue
+
+        if use_compact_arr:
+            mat_faces = faces[cursor - cnt:end3]
+            if not mat_faces:
+                continue
+            # dict.fromkeys 在 C 侧严格保持首次出现顺序（与按三角 a,b,c 顺序 add_vert 完全一致）
+            uniq = list(dict.fromkeys(mat_faces))
+            vcount = len(uniq)
+            local = dict(zip(uniq, range(vcount)))
+            idxs = array.array("I", map(local.__getitem__, mat_faces))
+            if reverse_winding:
+                idxs[0::3], idxs[2::3] = idxs[2::3], idxs[0::3]
+
+            pos_b = bytearray(vcount * 12)
+            nrm_b = bytearray(vcount * 12)
+            uv_b = bytearray(vcount * 8)
+            jn_b = bytearray(vcount * 8)
+            wt_b = bytearray(vcount * 16)
+            pack2f = _PACK2F
+            pack3f = _PACK3F
+            pack4f = _PACK4F
+            pack4h = _PACK4H
+            inf = float("inf")
+            px_lo = py_lo = pz_lo = inf
+            px_hi = py_hi = pz_hi = -inf
+            nx_lo = ny_lo = nz_lo = inf
+            nx_hi = ny_hi = nz_hi = -inf
+            u_lo = v_lo = inf
+            u_hi = v_hi = -inf
+            w0_lo = w1_lo = w2_lo = w3_lo = inf
+            w0_hi = w1_hi = w2_hi = w3_hi = -inf
+            o8 = o12 = o16 = 0
+            u8f = _UNPACK8F
+
+            for vi in uniq:
+                if shared_pnu_raw is not None:
+                    px, py, pz, nx0, ny0, nz0, u0, v0 = u8f(shared_pnu_raw, vi * 32)
+                    p_hit = p_ov_get(vi)
+                    if p_hit is not None:
+                        px, py, pz = p_hit
+                    n_hit = n_ov_get(vi)
+                    if n_hit is not None:
+                        nx0, ny0, nz0 = n_hit
+                else:
+                    if p_view:
+                        p = p_ov_get(vi)
+                        if p is not None:
+                            px, py, pz = p
+                        else:
+                            po = vi * 8 + p_off
+                            px, py, pz = p_pnu[po], p_pnu[po + 1], p_pnu[po + 2]
+                    else:
+                        px, py, pz = vpos[vi]
+                    if n_view:
+                        n = n_ov_get(vi)
+                        if n is not None:
+                            nx0, ny0, nz0 = n
+                        else:
+                            no = vi * 8 + n_off
+                            nx0, ny0, nz0 = n_pnu[no], n_pnu[no + 1], n_pnu[no + 2]
+                    else:
+                        nx0, ny0, nz0 = vnrm[vi]
+                    if v_compact:
+                        vo = vi * 8
+                        u0, v0 = v_pnu[vo + 6], v_pnu[vo + 7]
+                    else:
+                        u0, v0 = verts[vi]["uv"]
+
+                if diag_xf:
+                    tx, ty, tz = px * sx, py * sy, pz * sz
+                else:
+                    tx, ty, tz = xf((px, py, pz))
+                pack3f(pos_b, o12, tx, ty, tz)
+                if tx < px_lo:
+                    px_lo = tx
+                if tx > px_hi:
+                    px_hi = tx
+                if ty < py_lo:
+                    py_lo = ty
+                if ty > py_hi:
+                    py_hi = ty
+                if tz < pz_lo:
+                    pz_lo = tz
+                if tz > pz_hi:
+                    pz_hi = tz
+
+                if diag_dir:
+                    nx, ny, nz = nx0 * dx, ny0 * dy, nz0 * dz
+                else:
+                    nx, ny, nz = xf_dir((nx0, ny0, nz0))
+                ln = sqrt(nx * nx + ny * ny + nz * nz) or 1.0
+                nx /= ln
+                ny /= ln
+                nz /= ln
+                pack3f(nrm_b, o12, nx, ny, nz)
+                if nx < nx_lo:
+                    nx_lo = nx
+                if nx > nx_hi:
+                    nx_hi = nx
+                if ny < ny_lo:
+                    ny_lo = ny
+                if ny > ny_hi:
+                    ny_hi = ny
+                if nz < nz_lo:
+                    nz_lo = nz
+                if nz > nz_hi:
+                    nz_hi = nz
+
+                pack2f(uv_b, o8, u0, v0)
+                if u0 < u_lo:
+                    u_lo = u0
+                if u0 > u_hi:
+                    u_hi = u0
+                if v0 < v_lo:
+                    v_lo = v0
+                if v0 > v_hi:
+                    v_hi = v0
+
+                wl = vweights[vi]
+                nwl = len(wl)
+                b0, w0 = wl[0]
+                if slot_get is not None:
+                    s0 = slot_get(b0, 0)
+                    if nwl == 1:
+                        pack4h(jn_b, o8, s0, s0, s0, s0)
+                        w1 = w2 = w3 = 0.0
+                    elif nwl == 2:
+                        b1, w1 = wl[1]
+                        pack4h(jn_b, o8, s0, slot_get(b1, s0), s0, s0)
+                        w2 = w3 = 0.0
+                    elif nwl == 3:
+                        b1, w1 = wl[1]
+                        b2, w2 = wl[2]
+                        pack4h(jn_b, o8, s0, slot_get(b1, s0), slot_get(b2, s0), s0)
+                        w3 = 0.0
+                    else:
+                        b1, w1 = wl[1]
+                        b2, w2 = wl[2]
+                        b3, w3 = wl[3]
+                        pack4h(jn_b, o8, s0, slot_get(b1, s0), slot_get(b2, s0), slot_get(b3, s0))
+                else:
+                    if nwl == 1:
+                        pack4h(jn_b, o8, b0, b0, b0, b0)
+                        w1 = w2 = w3 = 0.0
+                    elif nwl == 2:
+                        b1, w1 = wl[1]
+                        pack4h(jn_b, o8, b0, b1, b0, b0)
+                        w2 = w3 = 0.0
+                    elif nwl == 3:
+                        b1, w1 = wl[1]
+                        b2, w2 = wl[2]
+                        pack4h(jn_b, o8, b0, b1, b2, b0)
+                        w3 = 0.0
+                    else:
+                        b1, w1 = wl[1]
+                        b2, w2 = wl[2]
+                        b3, w3 = wl[3]
+                        pack4h(jn_b, o8, b0, b1, b2, b3)
+                pack4f(wt_b, o16, w0, w1, w2, w3)
+                if w0 < w0_lo:
+                    w0_lo = w0
+                if w0 > w0_hi:
+                    w0_hi = w0
+                if w1 < w1_lo:
+                    w1_lo = w1
+                if w1 > w1_hi:
+                    w1_hi = w1
+                if w2 < w2_lo:
+                    w2_lo = w2
+                if w2 > w2_hi:
+                    w2_hi = w2
+                if w3 < w3_lo:
+                    w3_lo = w3
+                if w3 > w3_hi:
+                    w3_hi = w3
+                o8 += 8
+                o12 += 12
+                o16 += 16
+
+            positions = array.array("f")
+            positions.frombytes(pos_b)
+            del pos_b
+            normals = array.array("f")
+            normals.frombytes(nrm_b)
+            del nrm_b
+            uvs = array.array("f")
+            uvs.frombytes(uv_b)
+            del uv_b
+            joints = array.array("H")
+            joints.frombytes(jn_b)
+            del jn_b
+            weights = array.array("f")
+            weights.frombytes(wt_b)
+            del wt_b
+            mat_gidx[mi_] = make_material(mi_, mat)
+            prims.append({
+                "local": local, "vcount": vcount,
+                "idxs": idxs, "pos": positions, "nrm": normals,
+                "uv": uvs, "jn": joints, "wt": weights,
+                "bounds": {
+                    "pos": ([px_lo, py_lo, pz_lo], [px_hi, py_hi, pz_hi]),
+                    "nrm": ([nx_lo, ny_lo, nz_lo], [nx_hi, ny_hi, nz_hi]),
+                    "uv": ([u_lo, v_lo], [u_hi, v_hi]),
+                    "wt": ([w0_lo, w1_lo, w2_lo, w3_lo], [w0_hi, w1_hi, w2_hi, w3_hi]),
+                },
+                "mat": mat_gidx[mi_], "mat_name": mat.get("name") or "", "tmap": {},
+            })
+            continue
+
         positions, normals, uvs, joints, weights = [], [], [], [], []
         local = {}
         idxs = []
@@ -460,19 +1006,39 @@ def build_primitives(model, xf, xf_dir, vpos, vnrm, vweights, reverse_winding, m
         def add_vert(vi):
             j = len(local)
             local[vi] = j
-            p = vpos[vi]
+            if p_view:
+                p = p_ov_get(vi)
+                if p is not None:
+                    px, py, pz = p
+                else:
+                    po = vi * 8 + p_off
+                    px, py, pz = p_pnu[po], p_pnu[po + 1], p_pnu[po + 2]
+            else:
+                px, py, pz = vpos[vi]
             if diag_xf:
-                pos_ext((p[0] * sx, p[1] * sy, p[2] * sz))
+                pos_ext((px * sx, py * sy, pz * sz))
             else:
-                pos_ext(xf(p))
-            n = vnrm[vi]
+                pos_ext(xf((px, py, pz)))
+            if n_view:
+                n = n_ov_get(vi)
+                if n is not None:
+                    nx0, ny0, nz0 = n
+                else:
+                    no = vi * 8 + n_off
+                    nx0, ny0, nz0 = n_pnu[no], n_pnu[no + 1], n_pnu[no + 2]
+            else:
+                nx0, ny0, nz0 = vnrm[vi]
             if diag_dir:
-                nx, ny, nz = n[0] * dx, n[1] * dy, n[2] * dz
+                nx, ny, nz = nx0 * dx, ny0 * dy, nz0 * dz
             else:
-                nx, ny, nz = xf_dir(n)
+                nx, ny, nz = xf_dir((nx0, ny0, nz0))
             ln = sqrt(nx * nx + ny * ny + nz * nz) or 1.0
             nrm_ext((nx / ln, ny / ln, nz / ln))
-            uv_ext(verts[vi]["uv"])
+            if v_compact:
+                vo = vi * 8
+                uv_ext((v_pnu[vo + 6], v_pnu[vo + 7]))
+            else:
+                uv_ext(verts[vi]["uv"])
             # JOINTS_0 存 skin.joints 数组下标：若调用方已传 joint_slot 则一步映射，
             # 否则暂存 PMX 骨序号供后续 remap_joints 转换。
             wl = vweights[vi]
@@ -519,9 +1085,9 @@ def build_primitives(model, xf, xf_dir, vpos, vnrm, vweights, reverse_winding, m
                     w_ext((w0, w1, w2, w3))
             return j
 
-        end3 = cursor + tri_count * 3
+        start = cursor - cnt
         if reverse_winding:
-            for t in range(cursor, end3, 3):
+            for t in range(start, end3, 3):
                 a = faces[t]
                 b = faces[t + 1]
                 c = faces[t + 2]
@@ -536,7 +1102,7 @@ def build_primitives(model, xf, xf_dir, vpos, vnrm, vweights, reverse_winding, m
                     ic = add_vert(c)
                 idxs_ext((ic, ib, ia))
         else:
-            for t in range(cursor, end3, 3):
+            for t in range(start, end3, 3):
                 a = faces[t]
                 b = faces[t + 1]
                 c = faces[t + 2]
@@ -550,7 +1116,6 @@ def build_primitives(model, xf, xf_dir, vpos, vnrm, vweights, reverse_winding, m
                 if ic is None:
                     ic = add_vert(c)
                 idxs_ext((ia, ib, ic))
-        cursor += cnt
 
         if not idxs:
             continue
@@ -577,19 +1142,23 @@ def remap_joints(prims, slot):
                 jn[q] = slot.get(jn[q], first)
 
 
-def write_accessors(gb, prims):
-    """顶点属性和索引写进 GLB，结果放在 pr["acc"] / pr["indices"]。"""
+def write_accessors(gb, prims, release=False):
+    """顶点属性和索引写进 GLB，结果放在 pr["acc"] / pr["indices"]。
+    release=True 时每写完一个 primitive 立即释放原始几何数组与 bounds，降低峰值内存。"""
     for pr in prims:
+        b = pr.get("bounds") or {}
         pr["acc"] = {
-            "POSITION": gb.add_accessor(pr["pos"], vrmio.FLOAT, "VEC3", 34962),
-            "NORMAL": gb.add_accessor(pr["nrm"], vrmio.FLOAT, "VEC3", 34962),
-            "TEXCOORD_0": gb.add_accessor(pr["uv"], vrmio.FLOAT, "VEC2", 34962),
-            "JOINTS_0": gb.add_accessor(pr["jn"], vrmio.UNSIGNED_SHORT,
-                                        "VEC4", 34962),
-            "WEIGHTS_0": gb.add_accessor(pr["wt"], vrmio.FLOAT, "VEC4", 34962),
+            "POSITION": gb.add_accessor(pr["pos"], vrmio.FLOAT, "VEC3", 34962, bounds=b.get("pos")),
+            "NORMAL": gb.add_accessor(pr["nrm"], vrmio.FLOAT, "VEC3", 34962, bounds=b.get("nrm")),
+            "TEXCOORD_0": gb.add_accessor(pr["uv"], vrmio.FLOAT, "VEC2", 34962, bounds=b.get("uv")),
+            "JOINTS_0": gb.add_accessor(pr["jn"], vrmio.UNSIGNED_SHORT, "VEC4", 34962),
+            "WEIGHTS_0": gb.add_accessor(pr["wt"], vrmio.FLOAT, "VEC4", 34962, bounds=b.get("wt")),
         }
         pr["indices"] = gb.add_accessor(pr["idxs"], vrmio.UNSIGNED_INT,
                                         "SCALAR", 34963, minmax=False)
+        if release:
+            for k in ("pos", "nrm", "uv", "jn", "wt", "idxs", "bounds"):
+                pr.pop(k, None)
 
 
 # 多分一个网格折合多少「顶点 × morph target」：省下的不到这么多（密集存储约 1.2 MB）就不分

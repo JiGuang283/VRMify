@@ -54,18 +54,48 @@ def _leaf_tails(model, dyn, children):
     if not leaves:
         return
     far = {b: (0.0, None) for b in leaves}
-    for v in model.get("vertices") or []:
-        ws = v.get("wweights") or [1.0]
-        bs = v.get("wbones") or []
-        if not bs:
-            continue
-        k = max(range(min(len(bs), len(ws)) or 1), key=lambda i: ws[i] if i < len(ws) else 0)
-        b = bs[k]
-        if b in far:
-            p, q = v["pos"], bones[b]["pos"]
-            d = sum((p[i] - q[i]) ** 2 for i in range(3))
-            if d > far[b][0]:
-                far[b] = (d, p)
+    verts = model.get("vertices")
+    if getattr(verts, "is_compact", False):
+        pnu = verts.pnu
+        wtype = verts.wtype
+        wb = verts.wbones
+        ww = verts.wweights
+        for vi in range(verts.count):
+            wt = wtype[vi]
+            w4 = vi * 4
+            if wt == 2 or wt == 4:
+                best_k = 0
+                best_w = ww[w4]
+                if ww[w4 + 1] > best_w:
+                    best_k, best_w = 1, ww[w4 + 1]
+                if ww[w4 + 2] > best_w:
+                    best_k, best_w = 2, ww[w4 + 2]
+                if ww[w4 + 3] > best_w:
+                    best_k = 3
+                b = wb[w4 + best_k]
+            else:
+                # BDEF1 / unknown（wweights 为空按 [1.0]）与 BDEF2 / SDEF（len(wweights) == 1）均取首骨
+                b = wb[w4]
+            if b in far:
+                o = vi * 8
+                px, py, pz = pnu[o], pnu[o + 1], pnu[o + 2]
+                q = bones[b]["pos"]
+                d = (px - q[0]) ** 2 + (py - q[1]) ** 2 + (pz - q[2]) ** 2
+                if d > far[b][0]:
+                    far[b] = (d, (px, py, pz))
+    else:
+        for v in verts or []:
+            ws = v.get("wweights") or [1.0]
+            bs = v.get("wbones") or []
+            if not bs:
+                continue
+            k = max(range(min(len(bs), len(ws)) or 1), key=lambda i: ws[i] if i < len(ws) else 0)
+            b = bs[k]
+            if b in far:
+                p, q = v["pos"], bones[b]["pos"]
+                d = sum((p[i] - q[i]) ** 2 for i in range(3))
+                if d > far[b][0]:
+                    far[b] = (d, p)
     for b, (d, p) in far.items():
         if p is None:
             continue
@@ -94,7 +124,11 @@ def synthesize(model, parents, alias, human_b, log=None, rules=None):
     nb = len(bones)
     human = set(human_b.values())
     head = human_b.get("head")
-    ys = [v["pos"][1] for v in model.get("vertices") or []] or [b["pos"][1] for b in bones] or [0.0]
+    verts = model.get("vertices")
+    if getattr(verts, "is_compact", False) and verts.count:
+        ys = verts.pnu[1::8]
+    else:
+        ys = [v["pos"][1] for v in verts or []] or [b["pos"][1] for b in bones] or [0.0]
     H = max(1e-6, max(ys) - min(ys))           # 模型身高（PMX 单位）
     children = [[] for _ in range(nb)]
     for i, p in enumerate(parents):

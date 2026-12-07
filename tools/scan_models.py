@@ -58,13 +58,15 @@ def pmx_files(paths, tmp):
 
 def scan(path):
     """→ (合并数, 拆分骨数, [自检问题文字])，和转换时一样的骨骼处理（VRM 1.0、T-pose）。"""
-    model = pmxio.read_pmx(path)
+    model = pmxio.read_pmx(path, compact=True)
     lines = []
     log = lambda m, t=None: lines.append((m, t))                         # noqa: E731
     skeleton.fix_facing(model, log)
     verts, bones = model["vertices"], model["bones"]
-    ys = [v["pos"][1] for v in verts] or [0.0]
-    scale = 1.6 / (max(ys) - min(ys)) if max(ys) > min(ys) else 0.08
+    ys = (verts.pnu[1::8] if getattr(verts, "is_compact", False) and verts.count
+          else ([v["pos"][1] for v in verts] or [0.0]))
+    span = max(ys) - min(ys)
+    scale = 1.6 / span if span > 1e-6 else 0.08
     raw = mesh.vertex_weights(verts, len(bones), {})
     bs = skeleton.prepare_bones(bones, True, log, weighted={b for wl in raw for b, w in wl if w > 0})
     vw = mesh.vertex_weights(verts, len(bones), bs.alias, base=raw)
