@@ -23,6 +23,7 @@ import argparse
 import json
 import math
 import os
+import struct
 import sys
 import urllib.request
 from collections import Counter
@@ -189,12 +190,74 @@ def check(path, validators=None):
         notes.append("humanoid：%d 根占位骨（%s）" % (len(placeholders), ", ".join(placeholders[:6])
                                                    + (" …" if len(placeholders) > 6 else "")))
 
-    # mesh
+    # bufferViews / accessors 边界检查
+    bvs = g.get("bufferViews") or []
+    accs = g.get("accessors") or []
+    bin_len = len(b)
+    for bi, bv in enumerate(bvs):
+        bo = bv.get("byteOffset", 0)
+        bl = bv.get("byteLength", 0)
+        if bo < 0 or bl < 0 or bo + bl > bin_len:
+            errs.append("bufferView %d：字节范围 [%d, %d) 超出二进制块（%d）" % (bi, bo, bo + bl, bin_len))
+    for ai, acc in enumerate(accs):
+        bvi = acc.get("bufferView")
+        if bvi is None:
+            continue
+        if not 0 <= bvi < len(bvs):
+            errs.append("accessor %d：bufferView %d 越界" % (ai, bvi))
+            continue
+        bv = bvs[bvi]
+        csz = vrmio._COMP_SIZE.get(acc.get("componentType"), 0)
+        tcnt = vrmio._TYPE_COUNT.get(acc.get("type"), 0)
+        cnt = acc.get("count", 0)
+        ao = acc.get("byteOffset", 0)
+        stride = bv.get("byteStride") or (csz * tcnt)
+        need = ao + ((cnt - 1) * stride + csz * tcnt if cnt > 0 else 0)
+        if ao < 0 or need > bv.get("byteLength", 0):
+            errs.append("accessor %d：越出 bufferView %d 边界（需 %d > %d）"
+                        % (ai, bvi, need, bv.get("byteLength", 0)))
+
+    def _check_finite(acc_idx, label):
+        if not 0 <= acc_idx < len(accs):
+            errs.append("%s：accessor %d 越界" % (label, acc_idx))
+            return
+        acc = accs[acc_idx]
+        if acc.get("componentType") != vrmio.FLOAT:
+            return
+        try:
+            n = vrmio._TYPE_COUNT.get(acc.get("type"), 0)
+            cnt = acc.get("count", 0)
+            bvi = acc.get("bufferView")
+            if bvi is not None and 0 <= bvi < len(bvs) and not acc.get("sparse"):
+                bv = bvs[bvi]
+                stride = bv.get("byteStride") or (4 * n)
+                off = bv.get("byteOffset", 0) + acc.get("byteOffset", 0)
+                if stride == 4 * n and off >= 0 and off + 4 * n * cnt <= bin_len:
+                    vals = struct.unpack_from("<%df" % (cnt * n), b, off)
+                else:
+                    vals = vrmio.read_accessor(g, b, acc_idx)
+            else:
+                vals = vrmio.read_accessor(g, b, acc_idx)
+        except Exception as exc:  # noqa: BLE001
+            errs.append("%s：读取 accessor %d 失败（%s）" % (label, acc_idx, exc))
+            return
+        if not all(map(math.isfinite, vals)):
+            errs.append("%s：含 NaN / Inf" % label)
+
+    # mesh & skin
     njoints = len(g["skins"][0]["joints"]) if g.get("skins") else 0
+    for si, sk in enumerate(g.get("skins", [])):
+        if "inverseBindMatrices" in sk:
+            _check_finite(sk["inverseBindMatrices"], "skin %d inverseBindMatrices" % si)
     for mi, m in enumerate(g.get("meshes", [])):
-        for pr in m["primitives"]:
-            if "JOINTS_0" in pr["attributes"]:
-                if max(vrmio.read_accessor(g, b, pr["attributes"]["JOINTS_0"])) >= njoints:
+        for pi, pr in enumerate(m["primitives"]):
+            attrs = pr.get("attributes") or {}
+            if "POSITION" in attrs:
+                _check_finite(attrs["POSITION"], "mesh %d prim %d POSITION" % (mi, pi))
+            if "WEIGHTS_0" in attrs:
+                _check_finite(attrs["WEIGHTS_0"], "mesh %d prim %d WEIGHTS_0" % (mi, pi))
+            if "JOINTS_0" in attrs:
+                if max(vrmio.read_accessor(g, b, attrs["JOINTS_0"])) >= njoints:
                     errs.append("mesh %d：JOINTS_0 超出 skin.joints" % mi)
                     break
         names = (m.get("extras") or {}).get("targetNames") or []
@@ -204,6 +267,7 @@ def check(path, validators=None):
 
     # expressions
     nm = len(g.get("materials", []))
+    mat_name_set = {m.get("name") for m in g.get("materials", [])}
     if is1:
         groups = ext["VRMC_vrm"].get("expressions", {})
         for grp in ("preset", "custom"):
@@ -219,6 +283,27 @@ def check(path, validators=None):
                     nt = len(g["meshes"][node["mesh"]]["primitives"][0].get("targets", []))
                     if not 0 <= bnd["index"] < nt:
                         errs.append("表情 %s：morph 索引 %d 越界（共 %d）" % (name, bnd["index"], nt))
+    else:
+        meshes = g.get("meshes", [])
+        bsg = (ext["VRM"].get("blendShapeMaster") or {}).get("blendShapeGroups") or []
+        for gi, gr in enumerate(bsg):
+            gname = gr.get("name") or "#%d" % gi
+            for bnd in gr.get("binds") or []:
+                mi_ = bnd.get("mesh", -1)
+                idx = bnd.get("index", -1)
+                wt = bnd.get("weight", 0.0)
+                if not 0 <= mi_ < len(meshes):
+                    errs.append("0.x 表情 %s：mesh %d 越界（共 %d）" % (gname, mi_, len(meshes)))
+                    continue
+                nt = len(meshes[mi_]["primitives"][0].get("targets", [])) if meshes[mi_].get("primitives") else 0
+                if not 0 <= idx < nt:
+                    errs.append("0.x 表情 %s：morph 索引 %d 越界（共 %d）" % (gname, idx, nt))
+                if not math.isfinite(wt):
+                    errs.append("0.x 表情 %s：weight 不是有限值" % gname)
+            for mv in gr.get("materialValues") or []:
+                mn = mv.get("materialName")
+                if mn not in mat_name_set:
+                    errs.append("0.x 表情 %s：材质名 %r 不存在" % (gname, mn))
 
     # SpringBone
     summary = {"spec": "1.0" if is1 else "0.x", "humanBones": len(hb),

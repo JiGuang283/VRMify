@@ -45,6 +45,45 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
+      - uses: actions/cache@v4
+        with:
+          path: tools/qa/.schema-cache
+          key: vrm-schema-v1-${{ hashFiles('tools/qa/check_vrm.py') }}
       # 官方 VRM Schema 校验 + 贴图瘦身；pywebview 只有界面窗口要用，这里不装
       - run: pip install "jsonschema>=4.18" "Pillow>=10"
-      - run: python -m unittest discover -s tests -v
+      - env:
+          VRMIFY_REQUIRE_SCHEMA: "1"
+        run: python -W default -W error::ResourceWarning -m unittest discover -s tests -v
+
+  test-stdlib-opt:
+    name: Tests (pure-stdlib, no Pillow, python -OO)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - uses: actions/cache@v4
+        with:
+          path: tools/qa/.schema-cache
+          key: vrm-schema-v1-${{ hashFiles('tools/qa/check_vrm.py') }}
+      # 仅装 jsonschema 验证官方 Schema；刻意不装 Pillow，确保纯标准库回退与 -OO 优化模式均可通过
+      - run: pip install "jsonschema>=4.18"
+      - env:
+          VRMIFY_REQUIRE_SCHEMA: "1"
+        run: python -OO -W default -W error::ResourceWarning -m unittest discover -s tests -v
+
+  js-check:
+    name: Frontend & QA JS syntax
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - run: |
+          for f in ui/viewer/viewer-core.js ui/web/*.js tools/qa/harness/*.mjs; do
+            node --check "$f" || exit 1
+          done

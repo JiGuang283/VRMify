@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
 """真实模型的回归检查：改转换代码前后，同样的输入输出是否一致。
 
-    python tools/regress.py record 模型.pmx|目录 ... [--spec 0x]   记下基准（golden）
-    python tools/regress.py check                                   用当前代码重转、对比基准
+    python tools/regress.py record 模型.pmx|目录 ... [--spec 0x] [--dir DIR] [--tex-max N] [--tex-jpeg] [--force-double-sided]
+    python tools/regress.py check [--dir DIR | --all]               用当前代码重转、对比基准
     python tools/regress.py check --code 另一份代码的目录            用别的代码（例如 git worktree）转
 
-基准存在 tests/.golden/（不进仓库：模型的许可不允许再分发，衍生的数据也只留在本机）：
+基准存在 tests/.golden/（或 --dir 指定的子目录，均不进仓库：模型的许可不允许再分发，衍生的数据也只留在本机）：
 manifest.json 记样本路径和选项，每个样本一个 JSON（glTF JSON 全文 + 二进制块 sha256）。
 check 时每个样本都会：转换 → check_vrm 结构 / Schema 校验 → 和基准对比，列出 JSON 里
 不同的路径（最多 20 条）和二进制块是否一致；有错误或差异时退出码为 1。
@@ -35,10 +35,14 @@ def _use_code(root):
         sys.path.append(ROOT)
 
 
-def _convert(pmx, out, spec):
+def _convert(pmx, out, spec, opts=None):
     from convert import pmx2vrm
+    o = opts or {}
     pmx2vrm.convert(pmx, out, spec="1.0" if spec == "1.0" else "0.x",
-                    meta={"title": os.path.splitext(os.path.basename(pmx))[0]})
+                    meta={"title": os.path.splitext(os.path.basename(pmx))[0]},
+                    tex_max=int(o.get("tex_max") or 0),
+                    tex_jpeg=bool(o.get("tex_jpeg")),
+                    force_double_sided=bool(o.get("force_double_sided")))
 
 
 def _fingerprint(path):
@@ -90,56 +94,77 @@ def _key(path, spec):
     return hashlib.md5(("%s|%s" % (os.path.normcase(path), spec)).encode("utf-8")).hexdigest()[:12]
 
 
+def _opts_from_args(args):
+    opts = {}
+    if getattr(args, "tex_max", 0):
+        opts["tex_max"] = int(args.tex_max)
+    if getattr(args, "tex_jpeg", False):
+        opts["tex_jpeg"] = True
+    if getattr(args, "force_double_sided", False):
+        opts["force_double_sided"] = True
+    return opts
+
+
+def _golden_dir(args):
+    return os.path.abspath(args.dir) if getattr(args, "dir", None) else GOLDEN
+
+
 def record(args):
     samples = _samples(args.paths)
     if not samples:
         print("没有找到 PMX")
         return 1
-    os.makedirs(GOLDEN, exist_ok=True)
+    gdir = _golden_dir(args)
+    opts = _opts_from_args(args)
+    os.makedirs(gdir, exist_ok=True)
     tmp = tempfile.mkdtemp(prefix="m2v_regress_")
     manifest = {"spec": args.spec, "samples": samples, "recorded": time.strftime("%Y-%m-%d %H:%M"),
                 "code": os.path.abspath(args.code)}
+    if opts:
+        manifest["opts"] = opts
     try:
         for n, pmx in enumerate(samples, 1):
             out = os.path.join(tmp, "%d.vrm" % n)
             t0 = time.time()
-            _convert(pmx, out, args.spec)
-            with open(os.path.join(GOLDEN, _key(pmx, args.spec) + ".json"), "w", encoding="utf-8") as f:
+            _convert(pmx, out, args.spec, opts)
+            with open(os.path.join(gdir, _key(pmx, args.spec) + ".json"), "w", encoding="utf-8") as f:
                 json.dump(_fingerprint(out), f, ensure_ascii=False)
             print("[%d/%d] %.1fs  %s" % (n, len(samples), time.time() - t0, pmx))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    with open(os.path.join(GOLDEN, "manifest.json"), "w", encoding="utf-8") as f:
+    with open(os.path.join(gdir, "manifest.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=1)
-    print("基准已记录：%d 个样本 → %s" % (len(samples), GOLDEN))
+    print("基准已记录：%d 个样本 → %s" % (len(samples), gdir))
     return 0
 
 
-def check(args):
+def _check_one(gdir, validators):
     from tools.qa import check_vrm
     try:
-        with open(os.path.join(GOLDEN, "manifest.json"), encoding="utf-8") as f:
+        with open(os.path.join(gdir, "manifest.json"), encoding="utf-8") as f:
             manifest = json.load(f)
     except OSError:
-        print("还没有基准：先运行 python tools/regress.py record <模型或目录>")
+        print("还没有基准（%s）：先运行 python tools/regress.py record <模型或目录>" % gdir)
         return 1
-    validators, why = (None, "--no-schema") if args.no_schema else check_vrm.load_validators()
-    if why:
-        print("提示：" + why)
     spec = manifest["spec"]
+    opts = manifest.get("opts") or {}
+    label = os.path.relpath(gdir, ROOT) if gdir.startswith(ROOT) else gdir
+    opt_s = (" opts=" + json.dumps(opts, ensure_ascii=False)) if opts else ""
+    print("=== 回归集：%s（VRM %s%s）===" % (label, spec, opt_s))
     tmp = tempfile.mkdtemp(prefix="m2v_regress_")
     bad = 0
     try:
         for n, pmx in enumerate(manifest["samples"], 1):
             name = os.path.basename(pmx)
-            gpath = os.path.join(GOLDEN, _key(pmx, spec) + ".json")
+            gpath = os.path.join(gdir, _key(pmx, spec) + ".json")
             if not os.path.isfile(pmx) or not os.path.isfile(gpath):
-                print("[%d] 跳过（找不到样本或基准）：%s" % (n, pmx))
+                print("✗ [%d] 缺失（找不到样本或基准）：%s" % (n, pmx))
+                bad += 1
                 continue
             out = os.path.join(tmp, "%d.vrm" % n)
             t0 = time.time()
             try:
-                _convert(pmx, out, spec)
+                _convert(pmx, out, spec, opts)
             except Exception as e:  # noqa: BLE001
                 print("✗ [%d] %s  转换失败：%s: %s" % (n, name, type(e).__name__, e))
                 bad += 1
@@ -166,15 +191,49 @@ def check(args):
     return 1 if bad else 0
 
 
+def _all_golden_dirs(root):
+    dirs = []
+    if os.path.isfile(os.path.join(root, "manifest.json")):
+        dirs.append(root)
+    if os.path.isdir(root):
+        for name in sorted(os.listdir(root)):
+            sub = os.path.join(root, name)
+            if os.path.isdir(sub) and os.path.isfile(os.path.join(sub, "manifest.json")):
+                dirs.append(sub)
+    return dirs
+
+
+def check(args):
+    from tools.qa import check_vrm
+    validators, why = (None, "--no-schema") if args.no_schema else check_vrm.load_validators()
+    if why:
+        print("提示：" + why)
+    if getattr(args, "all", False):
+        dirs = _all_golden_dirs(_golden_dir(args))
+        if not dirs:
+            print("没有找到任何基准目录：%s" % _golden_dir(args))
+            return 1
+        rc = 0
+        for d in dirs:
+            rc |= _check_one(d, validators)
+        return rc
+    return _check_one(_golden_dir(args), validators)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="真实模型回归检查")
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("record", help="记录基准")
     r.add_argument("paths", nargs="+", help="PMX 文件或目录")
     r.add_argument("--spec", default="1.0", choices=["1.0", "0x"])
+    r.add_argument("--tex-max", type=int, default=0, help="贴图最大边长（默认 0）")
+    r.add_argument("--tex-jpeg", action="store_true", help="不透明贴图改存 JPEG")
+    r.add_argument("--force-double-sided", action="store_true", help="所有材质强制双面")
     c = sub.add_parser("check", help="用当前代码重转并对比基准")
     c.add_argument("--no-schema", action="store_true")
+    c.add_argument("--all", action="store_true", help="递归检查基准根目录及一级子目录下的全部回归集")
     for p in (r, c):
+        p.add_argument("--dir", default=None, help="基准存放目录（默认 tests/.golden）")
         p.add_argument("--code", default=ROOT, help="用哪份代码转换（默认本仓库）")
     a = ap.parse_args(argv)
     try:

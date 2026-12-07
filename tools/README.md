@@ -55,13 +55,29 @@ python tools/qa/dynamics.py a.vrm --fps 30 --jitter 0.3 --motions idle,walk_real
 
 ```bash
 python tools/regress.py record model/角色A model/角色B/某.pmx   # 记下基准（默认 VRM 1.0，--spec 0x 记 0.x）
-python tools/regress.py check                                   # 用当前代码重转、校验、对比基准
+python tools/regress.py record --spec 0x --dir tests/.golden/vrm0x model/角色A/某.pmx
+python tools/regress.py record --tex-max 2048 --tex-jpeg --force-double-sided --dir tests/.golden/variants model/角色A/某.pmx
+python tools/regress.py check                                   # 检查默认基准目录（tests/.golden）
+python tools/regress.py check --all                             # 一次检查 tests/.golden 及所有子目录回归集
 python tools/regress.py check --code ../旧版本的代码目录          # 用另一份代码转（比如 git worktree）
 ```
 
-* 基准在 `tests/.golden/`（不进仓库：模型许可不允许再分发，衍生数据也只留在本机），记录 glTF JSON 全文和二进制块的 sha256。
+* 基准在 `tests/.golden/`（或 `--dir` 指定的子目录，不进仓库：模型许可不允许再分发，衍生数据也只留在本机），记录 glTF JSON 全文和二进制块的 sha256。
 * `check` 对每个样本：转换 → `check_vrm` 结构和 Schema 校验 → 列出 JSON 里不同的路径（最多 20 条）、二进制块是否一致。
   有错误或差异时退出码为 1。变化是否符合预期要自己判断，确认后重新 `record`。
+
+## 性能基准 `bench.py`
+
+改性能代码前后，在独立子进程中测量 PMX 转换耗时（含独占分阶段耗时与纯净 Peak RSS）、ZIP 解压和 4 进程批量并行吞吐，并自动对比前后变化：
+
+```bash
+python tools/bench.py --save baseline                 # 跑完整基准（1 次预热 + 3 次中位数）并保存基线
+python tools/bench.py --compare baseline              # 重跑并与 baseline 逐项对比耗时 / 加速比 / Peak RSS
+python tools/bench.py --only aimisi_default           # 快速只跑单个用例
+python tools/bench.py --compare-files baseline p1     # 离线对比两份已保存结果
+```
+
+* 结果保存在 `tests/.golden/bench/`（已被 `.gitignore` 忽略）。
 
 ## 骨骼自检扫描 `scan_models.py`
 
@@ -122,6 +138,6 @@ python tools/smoke_exe.py dist/VRMify-v0.1.2-win64.zip   # 发布 zip、解开�
 ```
 
 单元测试测源码，这里测**打包以后**的 exe：用临时数据目录启动 `--no-open`，通过它自己的 HTTP 接口
-加入合成的 PMX / zip / FBX / unitypackage 并转换，检查版本号、页面和预览库、每个输出过 `check_vrm`、
-PMX 原生预览和调整面板接口。PyInstaller 漏打模块或页面资源时会在这里失败（退出码 1，并打印 exe 的输出）。
+加入合成的 PMX（含 BMP/TGA 贴图）/ zip / FBX / unitypackage / psk / uemodel / xps 并开启贴图瘦身转换，检查版本号、页面和预览库、内置转换规则接口、每个输出过 `check_vrm`、
+临时 VRM 预览和调整面板接口。PyInstaller 漏打模块或页面资源时会在这里失败（退出码 1，并打印 exe 的输出）。
 `release.yml` 打包后自动跑，不通过就不建 Release。

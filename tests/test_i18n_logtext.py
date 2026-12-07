@@ -1,21 +1,22 @@
 # -*- coding: utf-8 -*-
-"""转换日志的英文版（convert/logtext.py）：源码里每条中文日志 / 报错都要有翻译，翻译要对。"""
+"""转换日志双语翻译（convert/logtext.py）AST 全量审计与翻译一致性测试。"""
 import ast
 import os
+import re
 import sys
 import unittest
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(HERE)
-if ROOT not in sys.path:
-    sys.path.insert(0, ROOT)
-from convert import logtext  # noqa: E402
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from convert import logtext
+from tests._helpers import ROOT
 
 LOG_CALLS = {"log", "_log", "_l", "lg", "say", "warn", "_warn", "note", "_note"}
 PRINTS = set()                    # 所有转换器统一走 log 回调，不再通过 stdout 捕获
 SKIP = {"app.py"}                 # 启动器的控制台提示，不进日志
-# 几段拼起来的日志：句式在 TEMPLATES 里拆成了几条（「表情预设：%s」+「%s · 未找到：%s」）
-COMPOSITE = {"表情预设：%s%s"}
+COMPOSITE = {"表情预设：%s%s"}     # 几段拼起来的日志：句式在 TEMPLATES 里拆成了几条
 
 
 def _cjk(s):
@@ -74,14 +75,11 @@ class LogTextTest(unittest.TestCase):
             if t not in known and t not in COMPOSITE:
                 missing.append("%s  %s" % (where, t))
             for f in frags:
-                # 拼接用的片段（「视线：」+ note）随整句检查；带占位符或单独成词的要在表里
                 if f.strip() not in known and not any(f in k for k in known | COMPOSITE):
                     missing.append("%s  片段 %s" % (where, f))
         self.assertEqual(missing, [], "logtext.TEMPLATES 里缺这些句式：\n" + "\n".join(missing))
 
     def test_templates_are_consistent(self):
-        """英文里引用的参数个数和中文占位符个数一致。"""
-        import re
         for zh, en in logtext.TEMPLATES.items():
             n = len([m for m in logtext._PH.findall(zh) if m != "%%"])
             used = {int(i) for i in re.findall(r"\{(\d+)\}", en)}
@@ -117,6 +115,140 @@ class LogTextTest(unittest.TestCase):
             self.assertEqual(logtext.to_en(zh), en)
         self.assertIsNone(logtext.to_en("没有这句日志"))
         self.assertIsNone(logtext.to_en("plain English"))
+
+
+def _parse_js_string_map(src):
+    """纯 Python 解析 ui/web/i18n.js 的 STRINGS = { zh_CN: {...}, en: {...} }（含嵌套 preset 对象）。"""
+    # 去掉单行注释（跳过字符串内的 //）
+    i, n = 0, len(src)
+
+    def skip_ws_comments(pos):
+        while pos < n:
+            if src[pos].isspace():
+                pos += 1
+            elif src.startswith("//", pos):
+                nl = src.find("\n", pos)
+                pos = n if nl < 0 else nl + 1
+            else:
+                break
+        return pos
+
+    def read_str(pos):
+        q = src[pos]
+        pos += 1
+        buf = []
+        while pos < n and src[pos] != q:
+            if src[pos] == "\\" and pos + 1 < n:
+                nxt = src[pos + 1]
+                buf.append({"n": "\n", "r": "\r", "t": "\t"}.get(nxt, nxt))
+                pos += 2
+            else:
+                buf.append(src[pos])
+                pos += 1
+        if not (pos < n and src[pos] == q):
+            raise ValueError("unterminated string")
+        return "".join(buf), pos + 1
+
+    def read_obj(pos):
+        if src[pos] != "{":
+            raise ValueError(src[pos:pos + 20])
+        pos += 1
+        out = {}
+        while True:
+            pos = skip_ws_comments(pos)
+            if pos < n and src[pos] == "}":
+                return out, pos + 1
+            if src[pos] in ("'", '"'):
+                key, pos = read_str(pos)
+            else:
+                m = re.match(r"[A-Za-z_][A-Za-z0-9_]*", src[pos:])
+                if not m:
+                    raise ValueError(src[pos:pos + 30])
+                key = m.group(0)
+                pos += len(key)
+            pos = skip_ws_comments(pos)
+            if src[pos] != ":":
+                raise ValueError(src[pos:pos + 20])
+            pos = skip_ws_comments(pos + 1)
+            if src[pos] == "{":
+                val, pos = read_obj(pos)
+            else:
+                val, pos = read_str(pos)
+            out[key] = val
+            pos = skip_ws_comments(pos)
+            if pos < n and src[pos] == ",":
+                pos += 1
+
+    anchor = src.index("STRINGS")
+    brace = src.index("{", anchor)
+    res, _ = read_obj(brace)
+    return res
+
+
+class FrontendStaticAuditTest(unittest.TestCase):
+    """Bug #11：ui/web/i18n.js 双语键/占位符一致性、index.html/JS 键引用、smoke_exe.STATIC 静态覆盖。"""
+
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(ROOT, "ui", "web", "i18n.js"), encoding="utf-8") as f:
+            cls.strings = _parse_js_string_map(f.read())
+
+    def test_i18n_zh_en_keys_nonempty_and_placeholders_match(self):
+        self.assertEqual(set(self.strings.keys()), {"zh_CN", "en"})
+        zh, en = self.strings["zh_CN"], self.strings["en"]
+        self.assertEqual(set(zh.keys()), set(en.keys()))
+        ph_re = re.compile(r"\{[A-Za-z0-9_]+\}")
+        for k in zh:
+            vz, ve = zh[k], en[k]
+            if isinstance(vz, dict):
+                self.assertIsInstance(ve, dict, k)
+                self.assertEqual(set(vz.keys()), set(ve.keys()), k)
+                for sk in vz:
+                    self.assertTrue(vz[sk].strip(), "%s.%s zh empty" % (k, sk))
+                    self.assertTrue(ve[sk].strip(), "%s.%s en empty" % (k, sk))
+            else:
+                self.assertTrue(vz.strip(), "zh empty: %s" % k)
+                self.assertTrue(ve.strip(), "en empty: %s" % k)
+                self.assertEqual(set(ph_re.findall(vz)), set(ph_re.findall(ve)),
+                                 "placeholder mismatch for %s: zh=%r en=%r" % (k, vz, ve))
+
+    def test_html_and_js_i18n_keys_exist(self):
+        zh_keys = set(self.strings["zh_CN"].keys())
+        with open(os.path.join(ROOT, "ui", "web", "index.html"), encoding="utf-8") as f:
+            html = f.read()
+        html_keys = set(re.findall(r'data-i18n(?:-[a-z]+)?="([^"]+)"', html))
+        self.assertTrue(html_keys)
+        missing_html = sorted(html_keys - zh_keys)
+        self.assertEqual(missing_html, [], "index.html 引用了不存在的 i18n 键：%s" % missing_html)
+
+        js_keys = set()
+        web_dir = os.path.join(ROOT, "ui", "web")
+        for fn in os.listdir(web_dir):
+            if not fn.endswith(".js") or fn == "i18n.js":
+                continue
+            with open(os.path.join(web_dir, fn), encoding="utf-8") as f:
+                code = f.read()
+            for _, key in re.findall(r"(?<![.\w])t\(\s*(['\"])([A-Za-z0-9_]+)\1\s*[,)]", code):
+                js_keys.add(key)
+        self.assertTrue(js_keys)
+        missing_js = sorted(js_keys - zh_keys)
+        self.assertEqual(missing_js, [], "ui/web/*.js 引用了不存在的 i18n 键：%s" % missing_js)
+
+    def test_smoke_exe_static_covers_all_web_assets(self):
+        from tools import smoke_exe
+        static = set(smoke_exe.STATIC)
+        web_dir = os.path.join(ROOT, "ui", "web")
+        expected_web = {"/"} | {"/" + fn for fn in os.listdir(web_dir) if fn != "index.html"}
+        missing = sorted(expected_web - static)
+        self.assertEqual(missing, [], "tools/smoke_exe.py STATIC 漏了前端静态资源：%s" % missing)
+        for url_path in smoke_exe.STATIC:
+            if url_path == "/":
+                disk = os.path.join(web_dir, "index.html")
+            elif url_path.startswith("/viewer/"):
+                disk = os.path.join(ROOT, "ui", "viewer", *url_path[len("/viewer/"):].split("/"))
+            else:
+                disk = os.path.join(web_dir, *url_path.lstrip("/").split("/"))
+            self.assertTrue(os.path.isfile(disk), "STATIC 条目在磁盘上不存在：%s -> %s" % (url_path, disk))
 
 
 if __name__ == "__main__":

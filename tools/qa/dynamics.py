@@ -26,7 +26,12 @@ from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 HARNESS = os.path.join(HERE, "harness")
-LIMITS = {"rest": 0.05, "hf": {"hair": 16.0, "skirt": 60.0, "torso": 60.0, "other": 60.0}}
+LIMITS = {
+    "rest": 0.05,
+    "hf": {"hair": 16.0, "skirt": 60.0, "ribbon": 60.0, "leg": 60.0, "torso": 60.0, "other": 60.0},
+}
+_CAT_ORDER = ("hair", "skirt", "ribbon", "leg", "torso", "other")
+_CAT_LABEL = {"hair": "头发", "skirt": "裙摆", "ribbon": "飘带", "leg": "腿饰", "torso": "躯干", "other": "其它"}
 
 
 def glb_json(path):
@@ -37,16 +42,29 @@ def glb_json(path):
 
 
 def testable(path):
-    """有 SpringBone、humanoid 不是占位骨拼出来的 → True。"""
+    """有 SpringBone（支持 VRM 1.0 与 VRM 0.x）、humanoid 不是占位骨拼出来的 → True。"""
     try:
         g = glb_json(path)
     except (OSError, ValueError, struct.error):
         return False
-    if "VRMC_springBone" not in g.get("extensionsUsed", []):
-        return False
-    hb = g.get("extensions", {}).get("VRMC_vrm", {}).get("humanoid", {}).get("humanBones", {})
-    names = [g["nodes"][v["node"]].get("name", "") for v in hb.values()]
-    return not any(n.startswith("vrm_") for n in names)
+    exts = g.get("extensions") or {}
+    nodes = g.get("nodes") or []
+    if "VRMC_springBone" in exts and "VRMC_vrm" in exts:
+        springs = (exts["VRMC_springBone"] or {}).get("springs") or []
+        if not springs:
+            return False
+        hb = (exts["VRMC_vrm"] or {}).get("humanoid", {}).get("humanBones", {})
+        names = [nodes[v["node"]].get("name", "") for v in hb.values() if 0 <= v.get("node", -1) < len(nodes)]
+        return bool(names) and not any(n.startswith("vrm_") for n in names)
+    if "VRM" in exts:
+        vrm = exts["VRM"] or {}
+        groups = (vrm.get("secondaryAnimation") or {}).get("boneGroups") or []
+        if not groups:
+            return False
+        hb = (vrm.get("humanoid") or {}).get("humanBones") or []
+        names = [nodes[x["node"]].get("name", "") for x in hb if 0 <= x.get("node", -1) < len(nodes)]
+        return bool(names) and not any(n.startswith("vrm_") for n in names)
+    return False
 
 
 def iter_files(paths):
@@ -83,14 +101,14 @@ def fmt(res):
                rest["max"] * 100, " !" if bad else "", rest["maxName"], rest["over1cm"], rest["joints"])]
     for m, r in res["motions"].items():
         parts = []
-        for cat in ("hair", "skirt", "torso", "other"):
+        for cat in _CAT_ORDER:
             c = r["cats"].get(cat)
             if not c:
                 continue
-            over = c["hfMax"] > LIMITS["hf"][cat]
+            over = c["hfMax"] > LIMITS["hf"].get(cat, 60.0)
             flag |= over
             parts.append("%s hf %.1f/%.1f%s swing %.2f" % (
-                {"hair": "头发", "skirt": "裙摆", "torso": "躯干", "other": "其它"}[cat],
+                _CAT_LABEL[cat],
                 c["hf"], c["hfMax"], "!" if over else "", c["swing"]))
         if r.get("skirtInside") is not None:
             parts.append("穿腿 %.1f%%" % (r["skirtInside"] * 100))
@@ -98,7 +116,7 @@ def fmt(res):
             g = r["skirtGap"]
             parts.append("张开 %.1f/%.1f/%.1f cm" % (g["mean"] * 100, g["p90"] * 100, g["max"] * 100))
         out.append("    %-9s %s" % (m, " | ".join(parts)))
-        if r.get("worst") and any(w["hf"] > LIMITS["hf"][w["cat"]] for w in r["worst"]):
+        if r.get("worst") and any(w["hf"] > LIMITS["hf"].get(w["cat"], 60.0) for w in r["worst"]):
             for w in r["worst"]:
                 out.append("              %s:%s hf %.1f swing %.2f（%d 节，%.2f m）" % (
                     w["cat"], w["chain"], w["hf"], w["swing"], w["joints"], w["length"]))

@@ -69,6 +69,8 @@ async function restDrift(path) {
     top: d.slice(0, 5).map(([v, n]) => [n, +v.toFixed(4)]) };
 }
 
+const RIBBON_RE = /ribbon|tassel|sash|cord|strap|belt|pendant|charm|chain|talisman|scarf|muffler|cape|cloak|wing|tail|(?<![a-z])(?:bow|tie|bell|lace)s?(?![a-z])|リボン|紐|ひも|帯|尾|尻尾|マント|翼|羽|飘带|丝带|流苏|挂饰|腰带|尾巴|披风/i;
+
 function chainsOf(vrm) {
   const h = vrm.humanoid, sbm = vrm.springBoneManager;
   const roleOf = new Map(Object.keys(h.humanBones).map((r) => [h.getRawBoneNode(r), r]));
@@ -89,9 +91,14 @@ function chainsOf(vrm) {
     let anc = j.bone.parent;
     while (anc && !roleOf.has(anc)) anc = anc.parent;
     const role = anc ? roleOf.get(anc) : '?';
-    const cat = ['head', 'neck', 'jaw'].includes(role) ? 'hair'
-      : (role === 'hips' || /Leg|Foot|Toes/.test(role)) ? 'skirt'
-        : ['spine', 'chest', 'upperChest', 'leftShoulder', 'rightShoulder'].includes(role) ? 'torso' : 'other';
+    const bname = j.bone.name || '';
+    const isRibbon = RIBBON_RE.test(bname);
+    let cat;
+    if (['head', 'neck', 'jaw'].includes(role)) cat = 'hair';
+    else if (/LowerLeg|Foot|Toes/.test(role)) cat = 'leg';
+    else if (role === 'hips' || /UpperLeg/.test(role)) cat = isRibbon ? 'ribbon' : 'skirt';
+    else if (['spine', 'chest', 'upperChest', 'leftShoulder', 'rightShoulder'].includes(role)) cat = isRibbon ? 'ribbon' : 'torso';
+    else cat = isRibbon ? 'ribbon' : 'other';
     let L = 0, prev = wp(j.bone);
     for (const k of path.slice(1)) { const q = wp(k.bone); L += q.distanceTo(prev); prev = q; }
     L += wp(tip).distanceTo(prev);
@@ -195,7 +202,7 @@ async function measure(path, mname) {
   const hf = chains.map((c, i) => hfOf(i));
   const swingOf = (i) => Math.max(0, ...traj[i].slice(W0, N).map((v) => v.length())) / chains[i].L;
   const out = { cats: {} };
-  for (const cat of ['hair', 'skirt', 'torso', 'other']) {
+  for (const cat of ['hair', 'skirt', 'ribbon', 'leg', 'torso', 'other']) {
     const ids = chains.map((c, i) => (c.cat === cat ? i : -1)).filter((i) => i >= 0);
     if (!ids.length) continue;
     out.cats[cat] = { n: ids.length, hf: ids.reduce((a, i) => a + hf[i], 0) / ids.length,

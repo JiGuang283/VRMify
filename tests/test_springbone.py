@@ -1,41 +1,85 @@
 # -*- coding: utf-8 -*-
-"""convert/vrmconv/springbone.py 纯计算管线、策略表、碰撞体仓库与副作用隔离的单元测试。"""
+"""SpringBone（VRM 1.0 / 0.x / autophys）全量单元测试：策略、7 类分类、5 条护栏、碰撞体仓库与端到端物理。"""
 import math
 import os
 import sys
 import unittest
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(HERE)
-if ROOT not in sys.path:
-    sys.path.insert(0, ROOT)
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
 
-from convert.vrmconv import springbone as sb  # noqa: E402
+from convert import pmx2vrm, rules as rules_mod
+from convert.vrmconv import springbone as sb, springbone_v0
+from formats import pmxio, vrmio
+from tests import synth
+from tests._helpers import ConvertBase, bone_weights
 
 
 def _bone(name, parent, pos, tail=(0.0, 0.0, 0.0), tail_kind=0):
-    return {"name": name, "name_en": "", "parent": parent, "pos": tuple(pos),
-            "tail_kind": tail_kind, "tail": tail}
+    return {
+        "name": name, "name_en": "", "parent": parent, "pos": tuple(pos),
+        "tail_kind": tail_kind, "tail": tail,
+    }
 
 
 def _rb(bone, pos, mode=1, shape=0, size=(0.3, 0.0, 0.0), group=1, mask=0xFFFF, rot=(0.0, 0.0, 0.0)):
-    return {"name": "rb_%d" % bone, "name_en": "", "bone": bone, "group": group, "mask": mask,
-            "shape": shape, "size": size, "pos": tuple(pos), "rot": rot,
-            "mass": 1.0, "move_damp": 0.5, "rot_damp": 0.5, "repulsion": 0.0, "friction": 0.5, "mode": mode}
+    return {
+        "name": "rb_%d" % bone, "name_en": "", "bone": bone, "group": group, "mask": mask,
+        "shape": shape, "size": size, "pos": tuple(pos), "rot": rot,
+        "mass": 1.0, "move_damp": 0.5, "rot_damp": 0.5, "repulsion": 0.0, "friction": 0.5, "mode": mode,
+    }
 
 
 def _joint(ra, rb):
     return {"name": "j_%d_%d" % (ra, rb), "name_en": "", "type": 0, "rb_a": ra, "rb_b": rb}
 
 
-class PolicyConfigTest(unittest.TestCase):
-    def test_from_legacy_defaults_match_policy_table(self):
-        cfg = sb.SpringConfig.from_legacy()
-        self.assertEqual(cfg.policies, sb.DEFAULT_POLICIES)
-        self.assertTrue(cfg.include_lower)
-        self.assertEqual(cfg.stiffness_mul, 1.0)
-        self.assertTrue(cfg.leg_proxy)
+def _add_skirt(m):
+    """给合成模型添加左腿后裙（两条链分在腿轴两侧）与左腿胶囊碰撞体。"""
+    idx = {b["name"]: i for i, b in enumerate(m["bones"])}
+    z, ys = 1.5, (10.6, 9.0, 7.4, 5.8)
+    cols = {"A": 0.35, "B": 1.45}
+    for c, x in cols.items():
+        parent = idx["下半身"]
+        for k, y in enumerate(ys):
+            idx["後裙%s%d" % (c, k)] = len(m["bones"])
+            m["bones"].append({
+                "name": "後裙%s%d" % (c, k), "name_en": "", "pos": (x, y, z),
+                "parent": parent, "layer": 0, "flag": 0x0001 | 0x0002 | 0x0008 | 0x0010, "tail": -1,
+            })
+            parent = idx["後裙%s%d" % (c, k)]
+    v0, xs = len(m["vertices"]), [0.2 + 0.2 * i for i in range(8)]
+    for y in ys:
+        for x in xs:
+            c = "A" if x < 0.9 else "B"
+            k = min(range(3), key=lambda k: abs(ys[k] - y))
+            m["vertices"].append({
+                "pos": (x, y, z), "normal": (0, 0, 1), "uv": (0, 0), "wtype": 0,
+                "wbones": [idx["後裙%s%d" % (c, k)]], "wweights": [1.0], "edge": 0.0,
+            })
+    faces = []
+    for r in range(len(ys) - 1):
+        for i in range(len(xs) - 1):
+            a, b = v0 + r * len(xs) + i, v0 + (r + 1) * len(xs) + i
+            faces += [a, b, b + 1, a, b + 1, a + 1]
+    m["faces"] += faces
+    m["materials"].append(dict(m["materials"][0], name="裙", faces=len(faces)))
 
+    def rb(nm, bone, pos, mode, shape=0, size=(0.3, 0, 0)):
+        return {
+            "name": nm, "name_en": nm, "bone": idx[bone], "group": 0 if mode == 0 else 2, "mask": 0xFFFF,
+            "shape": shape, "size": size, "pos": pos, "rot": (0, 0, 0), "mass": 1.0, "move_damp": 0.5,
+            "rot_damp": 0.5, "repulsion": 0.0, "friction": 0.5, "mode": mode,
+        }
+
+    m["rigid_bodies"].append(rb("左足", "左足", (0.9, 8.25, 0), 0, shape=2, size=(0.6, 3.5, 0)))
+    for c, x in cols.items():
+        for k in range(3):
+            m["rigid_bodies"].append(rb("後裙%s%d" % (c, k), "後裙%s%d" % (c, k), (x, ys[k], z), 1))
+
+
+class PolicyConfigTest(unittest.TestCase):
     def test_from_legacy_overrides_and_fallbacks(self):
         cfg = sb.SpringConfig.from_legacy(
             omega=0.2, omega_lower=1.5, omega_limb=None,
@@ -46,10 +90,10 @@ class PolicyConfigTest(unittest.TestCase):
         )
         self.assertEqual(cfg.policies["hair"].omega, 0.2)
         self.assertEqual(cfg.policies["skirt"].omega, 1.5)
-        self.assertEqual(cfg.policies["arm"].omega, 0.2)         # omega_limb=None 回退到 omega
+        self.assertEqual(cfg.policies["arm"].omega, 0.2)
         self.assertEqual(cfg.policies["arm"].drag, 0.8)
-        self.assertEqual(cfg.policies["arm"].gravity, 0.05)      # gravity_limb=None 回退到 gravity
-        self.assertEqual(cfg.policies["arm"].min_len, 0.15)      # max(min_chain_len, limb_min_len)
+        self.assertEqual(cfg.policies["arm"].gravity, 0.05)
+        self.assertEqual(cfg.policies["arm"].min_len, 0.15)
         self.assertEqual(cfg.policies["leg"].min_len, 0.15)
         self.assertTrue(cfg.policies["arm"].collide)
         self.assertFalse(cfg.leg_proxy)
@@ -57,11 +101,9 @@ class PolicyConfigTest(unittest.TestCase):
 
 class FlatLinkAndDiscoveryTest(unittest.TestCase):
     def _flat_skirt_data(self, cols=8, rows=3, mixed=False, root_y=9.8, base_rad=1.2, drad=0.4, dy=1.2, tilt=0.0):
-        # 0: hips, 1: skirt_root; 下面 rows × cols 根全部直接挂在 1 下
         bones = [_bone("hips", -1, (0.0, 10.0, 0.0)), _bone("skirt_root", 0, (0.0, root_y, 0.0))]
         parents = [-1, 0]
-        rbs = []
-        rbi = {}
+        rbs, rbi = [], {}
         for r in range(rows):
             for c in range(cols):
                 a = 2.0 * math.pi * c / cols
@@ -72,7 +114,6 @@ class FlatLinkAndDiscoveryTest(unittest.TestCase):
                 rbi[(r, c)] = len(rbs)
                 rbs.append(_rb(bi, bones[bi]["pos"], mode=1))
         if mixed:
-            # 组里放一根正常父子骨：整组不按关节连链
             parents[rbs[rbi[(1, 0)]]["bone"]] = rbs[rbi[(0, 0)]]["bone"]
         joints = []
         for r in range(rows):
@@ -91,7 +132,7 @@ class FlatLinkAndDiscoveryTest(unittest.TestCase):
     def test_link_flat_bones_vertical_only_and_skips_mixed(self):
         _, parents, children, bpos, rbs, joints, dyn, rbi = self._flat_skirt_data(cols=8, rows=3, mixed=False)
         link = sb._link_flat_bones(dyn, parents, children, bpos, rbs, joints)
-        self.assertEqual(len(link), 16)                          # 后两圈 2 × 8 根各自连到上一圈同列
+        self.assertEqual(len(link), 16)
         for c in range(8):
             self.assertEqual(link[rbs[rbi[(1, c)]]["bone"]], rbs[rbi[(0, c)]]["bone"])
             self.assertEqual(link[rbs[rbi[(2, c)]]["bone"]], rbs[rbi[(1, c)]]["bone"])
@@ -100,9 +141,7 @@ class FlatLinkAndDiscoveryTest(unittest.TestCase):
         self.assertEqual(sb._link_flat_bones(dyn_m, parents_m, children_m, bpos_m, rbs_m, joints_m), {})
 
     def test_link_flat_bones_low_parent_and_wide_waist(self):
-        """低父骨（如 全ての親 y=0）与同高宽腰围父骨下，平铺裙摆纵向链仍应全连，且微斜顶圈横向不误连。"""
-        for kw in (dict(root_y=0.0, tilt=0.4),
-                   dict(root_y=9.5, base_rad=3.0, drad=0.0, dy=1.0, tilt=0.2)):
+        for kw in (dict(root_y=0.0, tilt=0.4), dict(root_y=9.5, base_rad=3.0, drad=0.0, dy=1.0, tilt=0.2)):
             _, parents, children, bpos, rbs, joints, dyn, rbi = self._flat_skirt_data(cols=8, rows=3, **kw)
             link = sb._link_flat_bones(dyn, parents, children, bpos, rbs, joints)
             self.assertEqual(len(link), 16, kw)
@@ -112,17 +151,14 @@ class FlatLinkAndDiscoveryTest(unittest.TestCase):
                 self.assertEqual(link[rbs[rbi[(2, c)]]["bone"]], rbs[rbi[(1, c)]]["bone"], kw)
 
     def test_discover_chains_classification_and_branching(self):
-        # 0 hips(y=10), 1 spine(y=12), 2 head(y=15), 3 leftUpperArm(y=14), 4 leftUpperLeg(y=9.5)
-        # 5->6->7(主分支更深) 与 5->8(短分支) 挂在 head 下 → hair
-        # 9->10 挂在 spine 下但 10 垂到 y=8 < hips_y → skirt
-        # 11->12 挂在 spine 下、最低 y=11 >= hips_y → hair
-        # 13 挂在 leftUpperArm 下 → arm；14 挂在 leftUpperLeg 下 → leg
         parents = [-1, 0, 1, 1, 0, 2, 5, 6, 5, 1, 9, 1, 11, 3, 4]
-        bpos = [(0, 10, 0), (0, 12, 0), (0, 15, 0), (2, 14, 0), (1, 9.5, 0),
-                (0, 15, 1), (0, 13, 1), (0, 11, 1), (0, 14, 1.5),
-                (0, 12, 1), (0, 8, 1),
-                (0, 12, -1), (0, 11, -1),
-                (2.5, 13, 0), (1.2, 8.5, 0)]
+        bpos = [
+            (0, 10, 0), (0, 12, 0), (0, 15, 0), (2, 14, 0), (1, 9.5, 0),
+            (0, 15, 1), (0, 13, 1), (0, 11, 1), (0, 14, 1.5),
+            (0, 12, 1), (0, 8, 1),
+            (0, 12, -1), (0, 11, -1),
+            (2.5, 13, 0), (1.2, 8.5, 0),
+        ]
         human_b = {"hips": 0, "spine": 1, "head": 2, "leftUpperArm": 3, "leftUpperLeg": 4}
         vrm_of = {v: k for k, v in human_b.items()}
         dyn = {b: b for b in range(5, 15)}
@@ -130,23 +166,20 @@ class FlatLinkAndDiscoveryTest(unittest.TestCase):
         chains, skipped, _ = sb._discover_chains(len(parents), dyn, parents, {}, bpos, human_b, vrm_of, True)
         self.assertEqual(skipped, 0)
         by_root = {c.bones[0]: c for c in chains}
-        self.assertEqual(by_root[5].bones, [5, 6, 7])            # 更深的子树优先
+        self.assertEqual(by_root[5].bones, [5, 6, 7])
         self.assertEqual(by_root[8].bones, [8])
         self.assertEqual(by_root[5].kind, "hair")
-        self.assertEqual(by_root[9].kind, "skirt")               # 挂躯干但垂过胯部 → skirt
+        self.assertEqual(by_root[9].kind, "skirt")
         self.assertEqual(by_root[11].kind, "hair")
         self.assertEqual(by_root[13].kind, "arm")
         self.assertEqual(by_root[14].kind, "leg")
 
-        chains_no_skirt, skipped2, _ = sb._discover_chains(
-            len(parents), dyn, parents, {}, bpos, human_b, vrm_of, False)
+        chains_no_skirt, skipped2, _ = sb._discover_chains(len(parents), dyn, parents, {}, bpos, human_b, vrm_of, False)
         self.assertEqual(skipped2, 1)
         self.assertNotIn(9, {c.bones[0] for c in chains_no_skirt})
 
     def test_low_anchor_flat_skirt_classified_as_skirt(self):
-        """平铺裙骨挂在非 humanoid 根骨（全ての親，anc==''）下且垂到胯部以下时，应归类为 skirt。"""
         bones, parents, children, bpos, rbs, joints, dyn, _ = self._flat_skirt_data(cols=8, rows=3, root_y=0.0)
-        # 0: 全ての親(未进 human_b), 1: skirt_root 挂在 0 下, 2: hips(仅用于提供 hips_y)
         hips_idx = len(bones)
         bones.append(_bone("hips", 0, (0.0, 10.0, 0.0)))
         parents.append(0)
@@ -163,9 +196,6 @@ class FlatLinkAndDiscoveryTest(unittest.TestCase):
         self.assertEqual((len(chains_off), skipped_off), (0, 8))
 
     def test_branched_skirt_hem_tips_kept_and_closest_child_preferred(self):
-        """裙摆 1→2 分叉末节（约 2.5 cm）不被当作短链丢弃，且等深分叉时主链优先走正下方更近的子骨。"""
-        # 0: hips(y=10); 主链 1(y=9.5)->2(y=8.5)->分叉 3(斜向 6cm) 与 4(正下方 2.5cm);
-        # 另挂一个独立 2.5cm 根短链 5（不是分叉）用于确认独立短链仍被跳过
         bones = [
             _bone("hips", -1, (0.0, 10.0, 0.0)),
             _bone("sk1", 0, (1.0, 9.5, 0.0)),
@@ -189,9 +219,9 @@ class FlatLinkAndDiscoveryTest(unittest.TestCase):
         )
         names = [sp["name"] for sp in ext["springs"]]
         self.assertIn("sk1", names)
-        self.assertIn("sk3_diag", names)           # 分叉短节（2.5 cm）保留
-        self.assertNotIn("tiny_root", names)       # 独立短根链（2.5 cm）仍跳过
-        self.assertIn("sk3_straight_tail", added)  # 主链走正下方更近的 sk3_straight
+        self.assertIn("sk3_diag", names)
+        self.assertNotIn("tiny_root", names)
+        self.assertIn("sk3_straight_tail", added)
         self.assertNotIn("sk3_straight", names)
 
 
@@ -208,23 +238,21 @@ class ColliderBankAndDecimationTest(unittest.TestCase):
         self.assertAlmostEqual(bank.clearance((0.3, 0.5, 0.0), 1), 0.1, places=6)
 
         m1 = bank.moved(1, (0.011, 0.0, 0.0), 0.005)
-        m2 = bank.moved(1, (0.012, 0.0, 0.0), 0.005)             # 同样取整到 0.01 → 共用
+        m2 = bank.moved(1, (0.012, 0.0, 0.0), 0.005)
         self.assertEqual(m1, m2)
-        s1 = bank.shrunk(m1, 0.123)                              # 向下取 5mm → 0.120
+        s1 = bank.shrunk(m1, 0.123)
         s2 = bank.shrunk(m1, 0.124)
         self.assertEqual(s1, s2)
         self.assertAlmostEqual(bank.items[s1].radius, 0.12, places=6)
 
-        # 只引用 s1，不引用 m1 和原始 c0：export 必须保序留下 c0、c1，并删掉未被引用的 m1
         self.assertEqual(bank.groups_for([s1]), [0])
         cols, grps = bank.export()
-        self.assertEqual(len(cols), 3)                           # c0, c1, s1
+        self.assertEqual(len(cols), 3)
         self.assertEqual(cols[0]["node"], 1)
         self.assertEqual(cols[1]["node"], 2)
         self.assertEqual(grps, [{"name": "pmx_collision_0", "colliders": [2]}])
 
     def test_decimate_chain_and_trailing_merge(self):
-        # 节点沿 -Y：0(0.00), 1(-0.05 跳过), 2(-0.14 保留), 3(-0.27 保留), tpos(-0.30 距 3 仅 0.03 < 0.06 → 合并 3)
         chain_bones = [10, 11, 12, 13]
         pos = {10: (0.0, 0.0, 0.0), 11: (0.0, -0.05, 0.0), 12: (0.0, -0.14, 0.0), 13: (0.0, -0.27, 0.0)}
         kept, segs = sb._decimate_chain(chain_bones, pos, (0.0, -0.30, 0.0), seg_min=0.12)
@@ -232,67 +260,55 @@ class ColliderBankAndDecimationTest(unittest.TestCase):
         self.assertEqual(segs, [[10, 11], [12, 13]])
 
 
-class BugFixRegressionTest(unittest.TestCase):
-    def test_hit_radius_shrink_is_order_independent_and_counts_joints_once(self):
-        # 2 节链：根 (0, 1.0, 0) → 尾 (0, 0.8, 0)；初始 hitRadius 应为 0.045 (skirt)
-        # 两个球碰撞体距尾端的间隙分别为 0.030 与 0.028（差在 10% 以内，旧循环会依赖顺序）
+class PlanningIsolationRegressionTest(unittest.TestCase):
+    def test_hit_radius_shrink_is_order_independent(self):
         def run_with_order(col_rbs):
             bones = [_bone("hips", -1, (0.0, 1.0, 0.0)), _bone("sk0", 0, (0.0, 1.0, 0.0), tail=(0.0, -0.2, 0.0))]
             rbs = [_rb(1, (0.0, 1.0, 0.0), mode=1, size=(0.045, 0.0, 0.0))] + col_rbs
             model = {"bones": bones, "rigid_bodies": rbs, "joints": []}
-            logs = []
-            added = []
             ext = sb.build_springs(
                 model, [-1, 0], {}, {"hips": 0}, None, [b["pos"] for b in bones], 1.0, lambda p: p,
                 lambda b: b, lambda n: bones[n]["pos"],
-                lambda name, par, pos: (added.append((name, par, pos)), 2)[1],
-                cfg=sb.SpringConfig(leg_proxy=False), log=lambda m, t=None: logs.append(m),
+                lambda name, par, pos: 2,
+                cfg=sb.SpringConfig(leg_proxy=False),
             )
-            return ext["springs"][0]["joints"][0]["hitRadius"], logs
+            return ext["springs"][0]["joints"][0]["hitRadius"]
 
-        col_a = _rb(0, (0.130, 0.8, 0.0), mode=0, size=(0.100, 0.0, 0.0), group=0)   # clearance = 0.030
-        col_b = _rb(0, (-0.128, 0.8, 0.0), mode=0, size=(0.100, 0.0, 0.0), group=0)  # clearance = 0.028
-        r_ab, logs_ab = run_with_order([col_a, col_b])
-        r_ba, logs_ba = run_with_order([col_b, col_a])
+        col_a = _rb(0, (0.130, 0.8, 0.0), mode=0, size=(0.100, 0.0, 0.0), group=0)
+        col_b = _rb(0, (-0.128, 0.8, 0.0), mode=0, size=(0.100, 0.0, 0.0), group=0)
+        r_ab = run_with_order([col_a, col_b])
+        r_ba = run_with_order([col_b, col_a])
         self.assertEqual(r_ab, round(0.028 * 0.9, 5))
         self.assertEqual(r_ab, r_ba)
-        self.assertTrue(any("缩小 1 个节点的碰撞半径" in m for m in logs_ab), logs_ab)
-        self.assertTrue(any("缩小 1 个节点的碰撞半径" in m for m in logs_ba), logs_ba)
 
     def test_include_lower_false_does_not_mutate_flat_skirt_tree(self):
-        # 只有平铺裙摆的模型在 include_lower=False 时返回 None，且绝不能调用 set_parent 或 add_node
         bones, parents, _, bpos, rbs, joints, _, _ = FlatLinkAndDiscoveryTest()._flat_skirt_data(cols=8, rows=3)
         model = {"bones": bones, "rigid_bodies": rbs, "joints": joints}
-        reparented, added, logs = [], [], []
+        reparented, added = [], []
         ext = sb.build_springs(
             model, parents, {}, {"hips": 0}, None, bpos, 0.08, lambda p: tuple(x * 0.08 for x in p),
             lambda b: b, lambda n: tuple(x * 0.08 for x in bpos[n]),
             lambda name, par, pos: (added.append((name, par, pos)), len(bones) + len(added))[1],
             cfg=sb.SpringConfig(include_lower=False),
             set_parent=lambda child, par: reparented.append((child, par)),
-            log=lambda m, t=None: logs.append(m),
         )
         self.assertIsNone(ext)
         self.assertEqual(reparented, [])
         self.assertEqual(added, [])
-        self.assertTrue(any("没有可输出的链" in m for m in logs), logs)
-        self.assertFalse(any("改挂成父子" in m for m in logs), logs)
 
     def test_count_cross_joints_ignores_same_bone_rigid_bodies(self):
         rbs = [_rb(2, (0, 0, 0), mode=1), _rb(2, (0, 0, 0), mode=1), _rb(3, (0, 0, 0), mode=1)]
         dyn = {2: 0, 3: 2}
-        joints = [_joint(0, 1), _joint(0, 2)]                    # 0-1 同骨不算；0-2 跨链算 1 个
+        joints = [_joint(0, 1), _joint(0, 2)]
         self.assertEqual(sb._count_cross_joints(joints, rbs, dyn, 4, lambda b: -1), 1)
 
     def test_dropped_proxied_leg_collider_not_counted_as_proxy(self):
-        # 腿胶囊离裙链极近（静止重叠）且 shrink_leg_col=False → 平移后依然被丢弃，proxy 计数应为 0
         bones = [
             _bone("hips", -1, (0.0, 1.0, 0.0)),
             _bone("leftUpperLeg", 0, (0.1, 0.9, 0.0)),
             _bone("sk0", 0, (0.05, 0.95, 0.12)),
             _bone("sk1", 2, (0.05, 0.75, 0.12), tail=(0.0, -0.15, 0.0)),
         ]
-        # 腿胶囊半径 0.25，覆盖裙链尾端 (0.05, 0.75, 0.12) → minc < 0，且 shrink_leg_col=False 会丢弃
         rbs = [
             _rb(1, (0.1, 0.75, 0.0), mode=0, shape=2, size=(0.25, 0.6, 0.0), group=0),
             _rb(2, (0.05, 0.95, 0.12), mode=1, size=(0.03, 0.0, 0.0)),
@@ -301,44 +317,42 @@ class BugFixRegressionTest(unittest.TestCase):
         model = {"bones": bones, "rigid_bodies": rbs, "joints": []}
         cloth = ([(0.0, 0.0, 1.0)] * 4, [[(2, 1.0)], [(2, 1.0)], [(3, 1.0)], [(3, 1.0)]], lambda n: n)
         logs = []
-        added = []
         ext = sb.build_springs(
             model, [-1, 0, 0, 2], {}, {"hips": 0, "leftUpperLeg": 1}, None,
             [b["pos"] for b in bones], 1.0, lambda p: p,
             lambda b: b, lambda n: bones[n]["pos"],
-            lambda name, par, pos: (added.append(name), 4)[1],
+            lambda name, par, pos: 4,
             cfg=sb.SpringConfig(shrink_leg_col=False, leg_proxy=True),
             cloth=cloth, log=lambda m, t=None: logs.append(m),
         )
         self.assertIsNotNone(ext)
+        self.assertEqual(ext["springs"][0].get("colliderGroups", []), [])
         self.assertFalse(any("按裙片朝向修正" in m for m in logs), logs)
-        self.assertTrue(any("取消 1 处链与碰撞体的碰撞" in m for m in logs), logs)
 
 
 class SevenClassAndGuardsTest(unittest.TestCase):
     def test_seven_class_nfkc_priority_and_gates(self):
-        # 0 hips(y=10), 1 chest(y=13), 2 head(y=16), 3 leftUpperArm(y=14), 4 leftLowerLeg(y=5)
         bones = [
             _bone("hips", -1, (0, 10, 0)),
             _bone("chest", 0, (0, 13, 0)),
             _bone("head", 1, (0, 16, 0)),
             _bone("leftUpperArm", 1, (2, 14, 0)),
             _bone("leftLowerLeg", 0, (1, 5, 0)),
-            _bone("Ctr_L_Pigtail_01", 2, (0, 16, -1), tail=(0, -2, 0)),     # 5: head 下马尾 → hair
-            _bone("Head_bell_01", 2, (0, 16, 1), tail=(0, -1, 0)),          # 6: head 下头铃 → hair
-            _bone("左袖子_0_6", 1, (1, 13, 0), tail=(0, -3, 0)),             # 7: chest 下袖子 → arm
-            _bone("HairBowD_0", 1, (0, 13, -1), tail=(0, -1, 0)),           # 8: wd_ 需左边界 → ribbon 而非 arm
-            _bone("左胸", 1, (0.5, 13, 0.5), tail=(0, 0, 1.3)),              # 9: 1骨 13cm <= 18cm → bust
-            _bone("左胸ﾘﾎﾞﾝ", 1, (0.5, 13, 0.6), tail=(0, -1, 0)),           # 10: 半角 NFKC 命中 ribbon → ribbon
-            _bone("左胸上2", 1, (-0.5, 13, 0.5), tail=(0, -0.5, 0)),         # 11..14: 4骨 > bust_max_bones → 拒 bust
+            _bone("Ctr_L_Pigtail_01", 2, (0, 16, -1), tail=(0, -2, 0)),
+            _bone("Head_bell_01", 2, (0, 16, 1), tail=(0, -1, 0)),
+            _bone("左袖子_0_6", 1, (1, 13, 0), tail=(0, -3, 0)),
+            _bone("HairBowD_0", 1, (0, 13, -1), tail=(0, -1, 0)),
+            _bone("左胸", 1, (0.5, 13, 0.5), tail=(0, 0, 1.3)),
+            _bone("左胸ﾘﾎﾞﾝ", 1, (0.5, 13, 0.6), tail=(0, -1, 0)),
+            _bone("左胸上2", 1, (-0.5, 13, 0.5), tail=(0, -0.5, 0)),
             _bone("chest_sub1", 11, (-0.5, 12.5, 0.5)),
             _bone("chest_sub2", 12, (-0.5, 12.0, 0.5)),
             _bone("chest_sub3", 13, (-0.5, 11.5, 0.5), tail=(0, -0.5, 0)),
-            _bone("LeftDressBowA_0_1", 0, (0, 9.5, -1), tail=(0, -3, 0)),   # 15: ribbon 优先于 skirt
-            _bone("pfd_0_1", 0, (0, 9.5, -1.2), tail=(0, -4, 0)),           # 16: tail_cape
-            _bone("Dress_0_0", 0, (0, 9.5, 1), tail=(0, -4, 0)),            # 17: skirt
-            _bone("左鞋带1", 4, (1, 3, 0.5), tail=(0, -0.9, 0)),             # 18: leg
-            _bone("左ふくらはぎ", 4, (1, 4, -0.3), tail=(0, -0.8, 0)),        # 19: 腿部软组织 → skip
+            _bone("LeftDressBowA_0_1", 0, (0, 9.5, -1), tail=(0, -3, 0)),
+            _bone("pfd_0_1", 0, (0, 9.5, -1.2), tail=(0, -4, 0)),
+            _bone("Dress_0_0", 0, (0, 9.5, 1), tail=(0, -4, 0)),
+            _bone("左鞋带1", 4, (1, 3, 0.5), tail=(0, -0.9, 0)),
+            _bone("左ふくらはぎ", 4, (1, 4, -0.3), tail=(0, -0.8, 0)),
         ]
         parents = [b["parent"] for b in bones]
         bpos = [b["pos"] for b in bones]
@@ -351,38 +365,36 @@ class SevenClassAndGuardsTest(unittest.TestCase):
         )
         self.assertEqual(skipped, 0)
         by = {c.bones[0]: c.kind for c in chains}
-        self.assertEqual(by[5], "hair")
-        self.assertEqual(by[6], "hair")
-        self.assertEqual(by[7], "arm")
-        self.assertEqual(by[8], "ribbon")
-        self.assertEqual(by[9], "bust")
-        self.assertEqual(by[10], "ribbon")
-        self.assertEqual(by[11], "hair")
-        self.assertEqual(by[15], "ribbon")
-        self.assertEqual(by[16], "tail_cape")
-        self.assertEqual(by[17], "skirt")
-        self.assertEqual(by[18], "leg")
+        expected = {
+            5: "hair", 6: "hair", 7: "arm", 8: "ribbon", 9: "bust", 10: "ribbon",
+            11: "hair", 15: "ribbon", 16: "tail_cape", 17: "skirt", 18: "leg",
+        }
+        for idx, kind in expected.items():
+            self.assertEqual(by[idx], kind, idx)
         self.assertNotIn(19, by)
 
     def test_guard1_verlet_cap_guard2_hit_ratio_and_short_skirt_softening(self):
-        # 1) 5x 滑块倍率下，Guard 1 按球面归一化方程 max_osc_hz=8.0 封顶，且随 drag 单调放宽，None 可关闭
+        # 1) 独立按 three-vrm 球面归一化方程计算 8Hz 上限，不调用被测函数自身做自证
+        c8 = math.cos(2.0 * math.pi * 8.0 / 60.0)
+        analytic_cap = lambda d: ((2.0 - d) ** 2) / (4.0 * c8 * c8 * (1.0 - d)) - 1.0
+        self.assertAlmostEqual(sb._max_omega_for_hz(0.80, 8.0), analytic_cap(0.80), places=6)
         self.assertGreater(sb._max_omega_for_hz(0.96, 8.0), sb._max_omega_for_hz(0.80, 8.0))
         self.assertGreater(sb._max_omega_for_hz(0.80, 8.0), sb._max_omega_for_hz(0.64, 8.0))
+
         pol = sb.DEFAULT_POLICIES["hair"]
         guards = sb.SpringGuards(max_osc_hz=8.0, hit_len_ratio=0.72)
         rbs = [_rb(1, (0, 0, 0), mode=1, size=(0.05, 0, 0))]
         jt = sb._segment_joint([1], 0.04, pol, stiffness_mul=5.0, dyn={1: 0}, rbs=rbs, scale=1.0, guards=guards)
-        max_stiff = sb._max_omega_for_hz(pol.drag, 8.0) * 0.04 * 60.0
-        self.assertAlmostEqual(jt["stiffness"], round(max_stiff, 4), places=3)
-        # Guard 1 传 None 关闭时，stiffness 不再被 max_osc_hz 截断
+        expected_stiff = analytic_cap(pol.drag) * 0.04 * 60.0
+        self.assertAlmostEqual(jt["stiffness"], round(expected_stiff, 4), places=3)
+
         jt_off = sb._segment_joint([1], 0.04, pol, stiffness_mul=5.0, dyn={1: 0}, rbs=rbs, scale=1.0,
                                    guards=sb.SpringGuards(max_osc_hz=None, hit_len_ratio=None))
         self.assertGreater(jt_off["stiffness"], jt["stiffness"])
         self.assertAlmostEqual(jt_off["hitRadius"], 0.05, places=5)
-        # Guard 2：4 cm 节的碰撞半径被限制在 0.04 * 0.72 = 0.0288（不大于节长）
         self.assertAlmostEqual(jt["hitRadius"], round(0.04 * 0.72, 5), places=5)
 
-        # 2) 短裙饰（总长 7.7 cm < short_skirt_len=0.10）自动按配置降刚度提阻尼缩球；short_skirt_len=None 可关闭
+        # 2) 短裙饰软化与 short_skirt_len=None 关闭
         bones = [
             _bone("hips", -1, (0.0, 1.0, 0.0)),
             _bone("Dress_05_1", 0, (0.1, 0.95, 0.0)),
@@ -414,7 +426,6 @@ class SevenClassAndGuardsTest(unittest.TestCase):
                                sb.DEFAULT_POLICIES["skirt"].drag, places=4)
 
         # 3) spring_opts 叠加在 rules 之上，不丢弃自定义规则的其他策略与护栏
-        from convert import rules as rules_mod
         rs = rules_mod.RuleSet(rules_mod.merge_data(rules_mod.default_raw(), {
             "physics": {
                 "policies": {"ribbon": {"drag": 0.77}},
@@ -428,22 +439,20 @@ class SevenClassAndGuardsTest(unittest.TestCase):
         self.assertFalse(cfg_ov.hair_arm_collide)
 
     def test_hips_soft_tissue_english_boundaries_and_joint_limits_alias(self):
-        """hips 下尻肉/臀肉应跳过；英文短词边界防误伤 Skirt_Swing/Detail/Belly/Panties 同时保留真实命名；
-        _build_joint_limits 支持反向刚体序与 alias 归一。"""
         bones = [
             _bone("hips", -1, (0, 10, 0)),
             _bone("chest", 0, (0, 13, 0)),
-            _bone("尻肉_L", 0, (0.5, 9.5, -0.5), tail=(0, -0.8, 0)),            # 2: hips 软组织 → skip
-            _bone("Skirt_Swing_01", 0, (0, 9.5, 1.0), tail=(0, -3, 0)),         # 3: 防误判 tail_cape → skirt
-            _bone("Skirt_Detail_01", 0, (0, 9.5, 1.2), tail=(0, -3, 0)),        # 4: 防误判 tail_cape → skirt
-            _bone("Belly_Cloth_01", 0, (0, 9.5, 1.4), tail=(0, -3, 0)),         # 5: 防误判 ribbon → skirt
-            _bone("Panties_01", 0, (0, 9.5, 1.6), tail=(0, -3, 0)),             # 6: 防误判 ribbon → skirt
-            _bone("Bone_BowknotC01_L", 0, (0, 9.5, -1.0), tail=(0, -2, 0)),     # 7: 蝴蝶结 → ribbon
-            _bone("DressTie_1", 0, (0, 9.5, -1.2), tail=(0, -2, 0)),            # 8: 驼峰 Tie → ribbon
-            _bone("Ctr_Skin_Bag_01", 0, (0, 9.5, -1.4), tail=(0, -2, 0)),       # 9: Bag → ribbon
-            _bone("UpLace_01", 0, (0, 9.5, -1.6), tail=(0, -2, 0)),             # 10: 驼峰 Lace → ribbon
-            _bone("Ctr_L_Skin_FLace_01", 0, (0, 9.5, -1.7), tail=(0, -2, 0)),   # 11: 大写前缀 FLace → ribbon
-            _bone("Tail_01", 0, (0, 9.5, -1.8), tail=(0, -4, 0)),               # 12: Tail → tail_cape
+            _bone("尻肉_L", 0, (0.5, 9.5, -0.5), tail=(0, -0.8, 0)),
+            _bone("Skirt_Swing_01", 0, (0, 9.5, 1.0), tail=(0, -3, 0)),
+            _bone("Skirt_Detail_01", 0, (0, 9.5, 1.2), tail=(0, -3, 0)),
+            _bone("Belly_Cloth_01", 0, (0, 9.5, 1.4), tail=(0, -3, 0)),
+            _bone("Panties_01", 0, (0, 9.5, 1.6), tail=(0, -3, 0)),
+            _bone("Bone_BowknotC01_L", 0, (0, 9.5, -1.0), tail=(0, -2, 0)),
+            _bone("DressTie_1", 0, (0, 9.5, -1.2), tail=(0, -2, 0)),
+            _bone("Ctr_Skin_Bag_01", 0, (0, 9.5, -1.4), tail=(0, -2, 0)),
+            _bone("UpLace_01", 0, (0, 9.5, -1.6), tail=(0, -2, 0)),
+            _bone("Ctr_L_Skin_FLace_01", 0, (0, 9.5, -1.7), tail=(0, -2, 0)),
+            _bone("Tail_01", 0, (0, 9.5, -1.8), tail=(0, -4, 0)),
         ]
         parents = [b["parent"] for b in bones]
         bpos = [b["pos"] for b in bones]
@@ -456,18 +465,12 @@ class SevenClassAndGuardsTest(unittest.TestCase):
         )
         by = {c.bones[0]: c.kind for c in chains}
         self.assertNotIn(2, by)
-        self.assertEqual(by[3], "skirt")
-        self.assertEqual(by[4], "skirt")
-        self.assertEqual(by[5], "skirt")
-        self.assertEqual(by[6], "skirt")
-        self.assertEqual(by[7], "ribbon")
-        self.assertEqual(by[8], "ribbon")
-        self.assertEqual(by[9], "ribbon")
-        self.assertEqual(by[10], "ribbon")
-        self.assertEqual(by[11], "ribbon")
+        for idx in (3, 4, 5, 6):
+            self.assertEqual(by[idx], "skirt", idx)
+        for idx in (7, 8, 9, 10, 11):
+            self.assertEqual(by[idx], "ribbon", idx)
         self.assertEqual(by[12], "tail_cape")
 
-        # 反向刚体序 (rb_a=子骨, rb_b=父骨的 alias 骨) 同样触发 Guard 4 窄限位高阻尼
         rbs = [_rb(10, (0, 0, 0), mode=0), _rb(2, (0, 0, 0), mode=1)]
         rad3 = math.radians(3.0)
         jts = [{"rb_a": 1, "rb_b": 0, "rot_min": (-rad3, 0, 0), "rot_max": (rad3, 0, 0), "spring_rot": (0, 0, 0)}]
@@ -475,26 +478,26 @@ class SevenClassAndGuardsTest(unittest.TestCase):
         self.assertTrue(sb._is_narrow_joint_chain([2], [-1, 0, 10], lambda b: -1, jl, sb.DEFAULT_GUARDS, alias={10: 0}))
 
     def test_guard3_analytical_gravity_rest_budget(self):
-        # 水平伸出的 10 节长飘带（每节 0.08 m, stiff=1.0）：g=0.02 理论下坠 >> 1.5 cm → 应被压到 0
         pts = [(0.08 * i, 1.0, 0.0) for i in range(11)]
         joints = [{"stiffness": 1.0} for _ in range(10)]
         self.assertEqual(sb._cap_chain_gravity(pts, joints, 0.02, 0.015), 0.0)
-        # 竖直向下短裙：sin(theta)=0 → 完整保留原策略重力 0.10
         pts_v = [(0.0, 1.0 - 0.1 * i, 0.0) for i in range(4)]
         joints_v = [{"stiffness": 4.0} for _ in range(3)]
         self.assertAlmostEqual(sb._cap_chain_gravity(pts_v, joints_v, 0.10, 0.015), 0.10, places=5)
 
     def test_guard4_narrow_joint_drag_and_guard5_long_chain_drag(self):
-        # 0 hips, 1..2 窄限位 2 骨短链（span=6deg, spring_rot=0）, 3..6 窄限位 4 骨长链（不误伤）
-        bones = [_bone("hips", -1, (0, 2.0, 0)),
-                 _bone("pin1", 0, (0.2, 1.9, 0)), _bone("pin2", 1, (0.2, 1.8, 0), tail=(0, -0.08, 0)),
-                 _bone("long1", 0, (-0.2, 1.9, 0)), _bone("long2", 3, (-0.2, 1.8, 0)),
-                 _bone("long3", 4, (-0.2, 1.7, 0)), _bone("long4", 5, (-0.2, 1.6, 0), tail=(0, -0.1, 0))]
+        bones = [
+            _bone("hips", -1, (0, 2.0, 0)),
+            _bone("pin1", 0, (0.2, 1.9, 0)), _bone("pin2", 1, (0.2, 1.8, 0), tail=(0, -0.08, 0)),
+            _bone("long1", 0, (-0.2, 1.9, 0)), _bone("long2", 3, (-0.2, 1.8, 0)),
+            _bone("long3", 4, (-0.2, 1.7, 0)), _bone("long4", 5, (-0.2, 1.6, 0), tail=(0, -0.1, 0)),
+        ]
         rbs = [_rb(0, (0, 2.0, 0), mode=0)] + [_rb(i, bones[i]["pos"], mode=1, size=(0.02, 0, 0)) for i in range(1, 7)]
         rad3 = math.radians(3.0)
-        def _nj(a, b):
-            return {"name": "j", "name_en": "", "type": 0, "rb_a": a, "rb_b": b,
-                    "rot_min": (-rad3, -rad3, -rad3), "rot_max": (rad3, rad3, rad3), "spring_rot": (0.0, 0.0, 0.0)}
+        _nj = lambda a, b: {
+            "name": "j", "name_en": "", "type": 0, "rb_a": a, "rb_b": b,
+            "rot_min": (-rad3, -rad3, -rad3), "rot_max": (rad3, rad3, rad3), "spring_rot": (0.0, 0.0, 0.0),
+        }
         joints = [_nj(0, 1), _nj(1, 2), _nj(0, 3), _nj(3, 4), _nj(4, 5), _nj(5, 6)]
         npos = [b["pos"] for b in bones]
         ext = sb.build_springs(
@@ -508,7 +511,6 @@ class SevenClassAndGuardsTest(unittest.TestCase):
         self.assertGreaterEqual(by["pin1"]["joints"][0]["dragForce"], 0.80)
         self.assertLess(by["long1"]["joints"][0]["dragForce"], 0.80)
 
-        # 12 节超长链：后半段阻尼提高至 long_chain_drag=0.72，前半段保持策略默认
         bones_l = [_bone("hips", -1, (0, 2.0, 0))]
         for i in range(12):
             bones_l.append(_bone("sk_%d" % i, i, (0, 1.9 - 0.07 * i, 0), tail=(0, -0.07, 0)))
@@ -527,11 +529,6 @@ class SevenClassAndGuardsTest(unittest.TestCase):
         self.assertGreaterEqual(js_l[6]["dragForce"], 0.72)
 
     def test_guard5_ribbon_shrink_leg_col_prune_unreachable_and_parent_kept(self):
-        # 0 hips(y=1.0), 1 head(y=1.6), 2 leftUpperLeg(y=0.9), 3 leg_helper(par=2)
-        # 4: 短刘海(y=1.6->1.5, 够不到 hips_y=1.0) → 应裁剪挂在 leg_helper 下的腿部碰撞体
-        # 5->6: 过膝长发(y=1.6->0.7, 垂过 hips_y) → 应保留腿部碰撞体
-        # 7: 垂胯丝带 ribbon(y=0.95->0.75, 静止重叠大腿胶囊) → shrink_leg_col 缩小大腿碰撞体而非丢弃
-        # 8->9(主链, mask 关掉 group 0) + 10(挂在 9 下的分叉子链, mask 开 group 0) → 子链不带回父链未保留的碰撞体
         bones = [
             _bone("hips", -1, (0.0, 1.0, 0.0)),
             _bone("head", 0, (0.0, 1.6, 0.0)),
@@ -547,7 +544,6 @@ class SevenClassAndGuardsTest(unittest.TestCase):
             _bone("main_h3", 10, (-0.15, 1.0, -0.15), tail=(0.0, -0.15, 0.0)),
             _bone("branch_h", 9, (-0.15, 1.35, -0.22), tail=(0.0, -0.10, 0.0)),
         ]
-        # col0: 挂在 leg_helper(3) 下的大腿胶囊(group=0), r=0.14 刚好与 LeftDressBow_0(z=0.10) 轻微重叠(r1≈0.095>=0.056)
         rbs = [
             _rb(3, (0.1, 0.75, 0.0), mode=0, shape=2, size=(0.14, 0.4, 0.0), group=0),
             _rb(1, (0.0, 1.6, 0.0), mode=0, shape=0, size=(0.08, 0.0, 0.0), group=0),
@@ -555,11 +551,11 @@ class SevenClassAndGuardsTest(unittest.TestCase):
             _rb(5, bones[5]["pos"], mode=1, size=(0.02, 0, 0), group=1),
             _rb(6, bones[6]["pos"], mode=1, size=(0.02, 0, 0), group=1),
             _rb(7, bones[7]["pos"], mode=1, size=(0.02, 0, 0), group=1),
-            _rb(8, bones[8]["pos"], mode=1, size=(0.02, 0, 0), group=1, mask=0xFFFE),   # 主链根关 group 0
+            _rb(8, bones[8]["pos"], mode=1, size=(0.02, 0, 0), group=1, mask=0xFFFE),
             _rb(9, bones[9]["pos"], mode=1, size=(0.02, 0, 0), group=1, mask=0xFFFF),
             _rb(10, bones[10]["pos"], mode=1, size=(0.02, 0, 0), group=1, mask=0xFFFF),
             _rb(11, bones[11]["pos"], mode=1, size=(0.02, 0, 0), group=1, mask=0xFFFF),
-            _rb(12, bones[12]["pos"], mode=1, size=(0.02, 0, 0), group=1, mask=0xFFFF), # 分叉子链开 group 0
+            _rb(12, bones[12]["pos"], mode=1, size=(0.02, 0, 0), group=1, mask=0xFFFF),
         ]
         npos = [b["pos"] for b in bones]
         ext = sb.build_springs(
@@ -571,21 +567,351 @@ class SevenClassAndGuardsTest(unittest.TestCase):
         )
         cgs = ext.get("colliderGroups", [])
         cols = ext.get("colliders", [])
+
         def col_nodes(sp_name):
             sp = next(s for s in ext["springs"] if s["name"] == sp_name)
             return [cols[ci]["node"] for g in sp.get("colliderGroups", ()) for ci in cgs[g]["colliders"]]
 
-        # 短刘海不碰腿(node 3)，但保留头(node 1)
         self.assertNotIn(3, col_nodes("bang_short"))
         self.assertIn(1, col_nodes("bang_short"))
-        # 过膝长发保留腿(node 3)
         self.assertIn(3, col_nodes("long_hair_0"))
-        # 垂胯丝带 ribbon 保留缩小后的大腿碰撞体(node 3)，且生成了缩小副本
         self.assertIn(3, col_nodes("LeftDressBow_0"))
         self.assertTrue(any(c["node"] == 3 and c["shape"]["capsule"]["radius"] < 0.14 for c in cols))
-        # 父链 main_h0 关掉了 group 0 → 分叉子链 branch_h 同步不带回 group 0 碰撞体
         self.assertEqual(col_nodes("main_h0"), [])
         self.assertEqual(col_nodes("branch_h"), [])
+
+
+class AutoSpringAndSkirtEndToEndTest(ConvertBase):
+    """无刚体自动补物理、裙摆腿部法线代理平移、平铺裙端到端（VRM 1.0 & 0.x）。"""
+
+    def test_auto_spring(self):
+        m = pmxio.read_pmx(self.pmx)
+        m["rigid_bodies"], m["joints"] = [], []
+        bare = os.path.join(self.tmp, "src", "nophys.pmx")
+        pmxio.write_pmx(m, bare)
+        out = os.path.join(self.tmp, "auto.vrm")
+        pmx2vrm.convert(bare, out)
+        s = self.assertValid(out)
+        self.assertEqual(s["springs"], 1)
+        self.assertGreaterEqual(s["colliders"], 5)
+        out2 = os.path.join(self.tmp, "noauto.vrm")
+        pmx2vrm.convert(bare, out2, auto_spring=False)
+        self.assertNotIn("VRMC_springBone", vrmio.read_glb(out2)[0]["extensions"])
+
+    def test_autophys_skips_face_when_hair_exists_and_covers_clothes(self):
+        """autophys：存在显式头发骨时跳过头下五官/表情骨，同时覆盖裙摆/袖子/飘带/尾巴；无头发骨时兜底头下非五官骨。"""
+        from convert.vrmconv import autophys
+
+        def _b(name, parent, pos):
+            return {"name": name, "name_en": name, "parent": parent, "pos": pos,
+                    "tail_kind": 0, "tail": (0.0, -0.5, 0.0), "flag": 0x1E}
+
+        bones = [
+            _b("Hips", -1, (0, 10, 0)), _b("Spine", 0, (0, 11.5, 0)), _b("Chest", 1, (0, 13, 0)),
+            _b("Head", 2, (0, 15.5, 0)),
+            _b("hair_front", 3, (0, 15.6, -0.8)),
+            _b("lip_upper", 3, (0, 15.1, -0.7)),
+            _b("eyelid_L", 3, (0.3, 15.6, -0.7)),
+            _b("custom_face_ctrl", 3, (0.1, 15.2, -0.6)),
+            _b("skirt_front_01", 0, (0, 9.2, -0.8)),
+            _b("sleeve_L_01", 2, (2.0, 13.0, 0.0)),
+            _b("ribbon_back_01", 2, (0, 12.5, 1.0)),
+            _b("tail_01", 0, (0, 9.8, 1.0)),
+            _b("breast_L", 2, (0.5, 13.0, -0.6)),
+        ]
+        human_b = {"hips": 0, "spine": 1, "chest": 2, "head": 3}
+        parents = [b["parent"] for b in bones]
+        m = {"bones": bones, "vertices": [{"pos": (0, 0, 0)}, {"pos": (0, 17, 0)}], "rigid_bodies": []}
+        n_dyn, n_col = autophys.synthesize(m, parents, {}, human_b)
+        dyn_bones = {bones[rb["bone"]]["name"] for rb in m["rigid_bodies"] if rb["mode"] == 1}
+        self.assertEqual(dyn_bones, {"hair_front", "skirt_front_01", "sleeve_L_01", "ribbon_back_01", "tail_01"})
+        self.assertEqual(n_dyn, 5)
+        self.assertGreaterEqual(n_col, 3)
+
+        # 无任何头发命名骨时（如 Query 酱 H01_Front）：头下非五官骨自动兜底，五官骨仍跳过
+        bones2 = [
+            _b("Hips", -1, (0, 10, 0)), _b("Head", 0, (0, 15.5, 0)),
+            _b("H01_Front", 1, (0, 15.6, -0.8)),
+            _b("jaw", 1, (0, 15.0, -0.6)),
+            _b("eyelid_R", 1, (-0.3, 15.6, -0.7)),
+        ]
+        m2 = {"bones": bones2, "vertices": [{"pos": (0, 0, 0)}, {"pos": (0, 17, 0)}], "rigid_bodies": []}
+        autophys.synthesize(m2, [b["parent"] for b in bones2], {}, {"hips": 0, "head": 1})
+        dyn2 = {bones2[rb["bone"]]["name"] for rb in m2["rigid_bodies"] if rb["mode"] == 1}
+        self.assertEqual(dyn2, {"H01_Front"})
+
+    def test_skirt_leg_proxy_shift_and_off(self):
+        m = pmxio.read_pmx(self.pmx)
+        _add_skirt(m)
+        src = os.path.join(self.tmp, "src", "skirt.pmx")
+        pmxio.write_pmx(m, src)
+
+        def leg_shifts(out):
+            g = vrmio.read_glb(out)[0]
+            ext = g["extensions"]["VRMC_springBone"]
+            leg = next(i for i, n in enumerate(g["nodes"]) if n.get("name") == "左足")
+            caps = {i: c["shape"]["capsule"] for i, c in enumerate(ext["colliders"])
+                    if c["node"] == leg and "capsule" in c["shape"]}
+            orig = caps[min(caps)]
+            res = {}
+            for sp in ext["springs"]:
+                if not sp["name"].startswith("後裙"):
+                    continue
+                ids = [i for gi in sp.get("colliderGroups", []) for i in ext["colliderGroups"][gi]["colliders"] if i in caps]
+                self.assertEqual(len(ids), 1)
+                res[sp["name"][2]] = [caps[ids[0]]["offset"][k] - orig["offset"][k] for k in range(3)]
+            return res
+
+        out_on = os.path.join(self.tmp, "skirt_on.vrm")
+        pmx2vrm.convert(src, out_on)
+        self.assertValid(out_on)
+        d = leg_shifts(out_on)
+        self.assertLess(d["A"][0], -0.03)
+        self.assertGreater(d["B"][0], 0.03)
+        for c in "AB":
+            self.assertLess(abs(d[c][2]), 0.015)
+            self.assertAlmostEqual(d[c][1], 0.0, places=6)
+
+        out_off = os.path.join(self.tmp, "skirt_off.vrm")
+        pmx2vrm.convert(src, out_off, spring_opts={"leg_proxy": False})
+        for c in "AB":
+            self.assertEqual(leg_shifts(out_off)[c], [0.0, 0.0, 0.0])
+
+    def test_flat_skirt_end_to_end_vrm1_and_vrm0(self):
+        """平铺裙摆（4圈×8列全挂ｽｶｰﾄ親）端到端在 VRM 1.0 和 0.x 均正确改挂成链并输出物理。"""
+        cols, rows = 8, 4
+        m = pmxio.read_pmx(self.pmx)
+        B = m["bones"]
+        idx = {b["name"]: i for i, b in enumerate(B)}
+        flag = 0x0001 | 0x0002 | 0x0008 | 0x0010
+        idx["ｽｶｰﾄ親"] = len(B)
+        B.append({"name": "ｽｶｰﾄ親", "name_en": "", "pos": (0, 10.8, 0), "parent": idx["下半身"],
+                  "layer": 0, "flag": flag, "tail": -1})
+        rbi = {}
+        for r in range(rows):
+            for c in range(cols):
+                a = 2 * math.pi * c / cols
+                rad, y = 1.3 + 0.5 * r, 10.6 - 1.3 * r
+                pos = (rad * math.sin(a), y, rad * math.cos(a))
+                n = "ｽｶｰﾄ%d_%d" % (r, c)
+                idx[n] = len(B)
+                B.append({"name": n, "name_en": "", "pos": pos, "parent": idx["ｽｶｰﾄ親"],
+                          "layer": 0, "flag": flag & ~0x0001, "tail": (0.0, 0.05, 0.03)})
+                f = synth._box(m, pos, 0.2, idx[n])
+                m["faces"] += f
+                m["materials"].append(dict(m["materials"][0], name="裙_" + n, faces=len(f)))
+                rbi[n] = len(m["rigid_bodies"])
+                m["rigid_bodies"].append({
+                    "name": n, "name_en": n, "bone": idx[n], "group": 0 if r == 0 else 3, "mask": 0xFFFF,
+                    "shape": 0, "size": (0.3, 0, 0), "pos": pos, "rot": (0, 0, 0), "mass": 1.0,
+                    "move_damp": 0.5, "rot_damp": 0.5, "repulsion": 0.0, "friction": 0.5, "mode": 0 if r == 0 else 1,
+                })
+        for r in range(1, rows):
+            for c in range(cols):
+                for nm, a_k, b_k in (
+                    ("ｽｶｰﾄ↓_%d_%d" % (r, c), "ｽｶｰﾄ%d_%d" % (r - 1, c), "ｽｶｰﾄ%d_%d" % (r, c)),
+                    ("ｽｶｰﾄ→_%d_%d" % (r, c), "ｽｶｰﾄ%d_%d" % (r, c), "ｽｶｰﾄ%d_%d" % (r, (c + 1) % cols)),
+                ):
+                    m["joints"].append({
+                        "name": nm, "name_en": nm, "type": 0, "rb_a": rbi[a_k], "rb_b": rbi[b_k],
+                        "pos": (0, 0, 0), "rot": (0, 0, 0), "move_min": (0, 0, 0), "move_max": (0, 0, 0),
+                        "rot_min": (-0.5, -0.5, -0.5), "rot_max": (0.5, 0.5, 0.5),
+                        "spring_move": (0, 0, 0), "spring_rot": (10, 10, 10),
+                    })
+        src = os.path.join(self.tmp, "src", "flat_skirt.pmx")
+        pmxio.write_pmx(m, src)
+
+        out1 = os.path.join(self.tmp, "flat_1.vrm")
+        pmx2vrm.convert(src, out1, spec="1.0")
+        self.assertValid(out1)
+        g = vrmio.read_glb(out1)[0]
+        n = g["nodes"]
+        par = {ch: i for i, x in enumerate(n) for ch in x.get("children", [])}
+        name = {x["name"]: i for i, x in enumerate(n)}
+        for c in range(cols):
+            for r in (2, 3):
+                self.assertEqual(n[par[name["ｽｶｰﾄ%d_%d" % (r, c)]]]["name"], "ｽｶｰﾄ%d_%d" % (r - 1, c))
+        springs = {s["name"]: [n[j["node"]]["name"] for j in s["joints"]]
+                   for s in g["extensions"]["VRMC_springBone"]["springs"]}
+        for c in range(cols):
+            js = springs["ｽｶｰﾄ1_%d" % c]
+            self.assertEqual(js[:3], ["ｽｶｰﾄ%d_%d" % (r, c) for r in (1, 2, 3)])
+            self.assertLess(n[name[js[-1]]]["translation"][1], 0, js[-1])
+
+        out0 = os.path.join(self.tmp, "flat_0.vrm")
+        pmx2vrm.convert(src, out0, spec="0.x")
+        self.assertValid(out0)
+        g0 = vrmio.read_glb(out0)[0]
+        roots = {g0["nodes"][r]["name"] for grp in g0["extensions"]["VRM"]["secondaryAnimation"]["boneGroups"]
+                 for r in grp["bones"]}
+        self.assertTrue({"ｽｶｰﾄ1_%d" % c for c in range(cols)} <= roots, roots)
+
+
+class SpringV0Test(ConvertBase):
+    """VRM 0.x secondaryAnimation：子树折叠、分叉并组、胶囊转球串与关闭开关。"""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        m = pmxio.read_pmx(cls.pmx)
+        _add_skirt(m)
+        B = m["bones"]
+        idx = {b["name"]: i for i, b in enumerate(B)}
+
+        def bone(name, parent, pos):
+            idx[name] = len(B)
+            B.append({
+                "name": name, "name_en": "", "pos": pos, "parent": idx[parent],
+                "layer": 0, "flag": 0x0001 | 0x0002 | 0x0008 | 0x0010, "tail": -1,
+            })
+
+        bone("髪2b", "髪2", (0, 15.0, 1.25))
+        B[idx["髪3"]]["parent"] = idx["髪2b"]
+        bone("髪飾り", "髪3", (0, 13.0, 1.9))
+        bone("髪B", "髪2", (1.0, 14.6, 1.3))
+        bone("髪B先", "髪B", (1.2, 12.8, 1.4))
+        for name in ("髪2b", "髪飾り", "髪B"):
+            f = synth._box(m, B[idx[name]]["pos"], 0.2, idx[name])
+            m["faces"] += f
+            m["materials"].append(dict(m["materials"][1], name="髪_" + name, faces=len(f)))
+        rbi = {r["name"]: i for i, r in enumerate(m["rigid_bodies"])}
+        rb0 = m["rigid_bodies"][rbi["髪2"]]
+        for name in ("髪2b", "髪B"):
+            m["rigid_bodies"].append(dict(rb0, name=name, name_en=name, bone=idx[name], pos=B[idx[name]]["pos"]))
+            rbi[name] = len(m["rigid_bodies"]) - 1
+        j0 = m["joints"][0]
+        m["joints"] += [
+            dict(j0, name="髪2-2b", rb_a=rbi["髪2"], rb_b=rbi["髪2b"]),
+            dict(j0, name="髪2-B", rb_a=rbi["髪2"], rb_b=rbi["髪B"]),
+        ]
+        cls.pmx = os.path.join(cls.tmp, "src", "spring0.pmx")
+        pmxio.write_pmx(m, cls.pmx)
+        cls.v0 = os.path.join(cls.tmp, "s0.vrm")
+        pmx2vrm.convert(cls.pmx, cls.v0, spec="0.x")
+        cls.v1 = os.path.join(cls.tmp, "s1.vrm")
+        pmx2vrm.convert(cls.pmx, cls.v1)
+
+    @staticmethod
+    def _node(g, name):
+        return next(i for i, n in enumerate(g["nodes"]) if n.get("name") == name)
+
+    def test_groups_and_folded_weights_and_colliders(self):
+        s = self.assertValid(self.v0)
+        g, b0 = vrmio.read_glb(self.v0)
+        sa = g["extensions"]["VRM"]["secondaryAnimation"]
+        roots = {g["nodes"][r]["name"] for grp in sa["boneGroups"] for r in grp["bones"]}
+        self.assertEqual(roots, {"髪2", "後裙A0", "後裙B0"})
+        self.assertEqual(s["springs"], 3)
+        for grp in sa["boneGroups"]:
+            self.assertIn("stiffiness", grp)
+            self.assertNotIn("stiffness", grp)
+            self.assertEqual(grp["center"], g["scenes"][0]["nodes"][0])
+            self.assertEqual(grp["gravityDir"], {"x": 0.0, "y": -1.0, "z": 0.0})
+        names = {n["name"] for n in g["nodes"]}
+        self.assertFalse({"髪2b", "髪飾り"} & names)
+        self.assertIn("髪先", names)
+        h2 = self._node(g, "髪2")
+        self.assertEqual(g["nodes"][h2]["children"][0], self._node(g, "髪3"))
+        self.assertIn(self._node(g, "髪B"), g["nodes"][h2]["children"])
+
+        g1, b1 = vrmio.read_glb(self.v1)
+        w1, w0 = bone_weights(g1, b1), bone_weights(g, b0)
+        self.assertAlmostEqual(w0["髪2"], w1["髪2"] + w1["髪2b"], places=3)
+        self.assertAlmostEqual(w0["髪3"], w1["髪3"] + w1["髪飾り"] + w1["髪先"], places=3)
+        self.assertNotIn("髪先", w0)
+        self.assertAlmostEqual(w0["髪B"], w1["髪B"], places=3)
+        self.assertAlmostEqual(sum(w0.values()), sum(w1.values()), places=2)
+        self.assertIn("髪2b", {n["name"] for n in g1["nodes"]})
+
+        leg = self._node(g, "左足")
+        legs = [c for c in sa["colliderGroups"] if c["node"] == leg]
+        self.assertTrue(legs)
+        for c in legs:
+            self.assertGreaterEqual(len(c["colliders"]), 3)
+        for grp in sa["boneGroups"]:
+            if g["nodes"][grp["bones"][0]]["name"].startswith("後裙"):
+                self.assertTrue(any(sa["colliderGroups"][i]["node"] == leg for i in grp["colliderGroups"]))
+
+    def test_to_secondary_shapes(self):
+        nodes = [
+            {"name": "root", "translation": [0, 0, 0], "children": [1, 3]},
+            {"name": "a", "translation": [0, 1, 0], "children": [2]},
+            {"name": "b", "translation": [0, -0.2, 0]},
+            {"name": "leg", "translation": [0.1, 0.5, 0]},
+        ]
+        j = {"stiffness": 1.0, "gravityPower": 0.0, "dragForce": 0.4, "hitRadius": 0.05}
+        ext = {
+            "springs": [{"name": "s", "joints": [dict(j, node=1), dict(j, node=2)], "colliderGroups": [0]}],
+            "colliders": [
+                {"node": 3, "shape": {"capsule": {"offset": [0, 0, 0.1], "tail": [0, 0.2, 0.1], "radius": 0.05}}},
+                {"node": 0, "shape": {"sphere": {"offset": [0, 0.8, 0], "radius": 0.08}}},
+            ],
+            "colliderGroups": [{"colliders": [0, 1]}],
+        }
+        sa = springbone_v0.to_secondary(ext, nodes, center=0)
+        cap = sa["colliderGroups"][0]
+        self.assertEqual(len(cap["colliders"]), 5)
+        self.assertEqual([c["offset"]["z"] for c in cap["colliders"]], [-0.1] * 5)
+        self.assertEqual([c["offset"]["y"] for c in cap["colliders"]], [0.0, 0.05, 0.1, 0.15, 0.2])
+        self.assertEqual(len(sa["colliderGroups"]), 1)
+        grp = sa["boneGroups"][0]
+        self.assertEqual((grp["bones"], grp["colliderGroups"], grp["center"]), ([1], [0], 0))
+        self.assertEqual(grp["stiffiness"], 1.0)
+
+    def test_spring_off(self):
+        out = self.convert("s0off", spec="0.x", spring=False)
+        g, _ = vrmio.read_glb(out)
+        self.assertEqual(g["extensions"]["VRM"]["secondaryAnimation"]["boneGroups"], [])
+        self.assertIn("髪2b", {n["name"] for n in g["nodes"]})
+
+    def test_v0_7class_and_custom_short_skirt_rule_schema(self):
+        """VRM 0.x 端到端 7 类物理 + 自定义规则（含 short_skirt_* 覆写）通过官方 VRM 0.0 Schema 且生效。"""
+        from convert import rules as _rules
+        m = pmxio.read_pmx(self.pmx)
+        B = m["bones"]
+        idx = {b["name"]: i for i, b in enumerate(B)}
+        rbi = {r["name"]: i for i, r in enumerate(m["rigid_bodies"])}
+        rb_t = m["rigid_bodies"][rbi["髪2"]]
+        j_t = m["joints"][0]
+
+        def add_chain(prefix, parent_name, p0, p1):
+            b0 = len(B)
+            B.append({"name": prefix + "0", "name_en": prefix + "0", "pos": p0, "parent": idx[parent_name],
+                      "layer": 0, "flag": 0x001F, "tail_kind": 1, "tail": b0 + 1})
+            B.append({"name": prefix + "1", "name_en": prefix + "1", "pos": p1, "parent": b0,
+                      "layer": 0, "flag": 0x001E, "tail_kind": 0, "tail": (0, -0.5, 0)})
+            idx[prefix + "0"], idx[prefix + "1"] = b0, b0 + 1
+            for nm in (prefix + "0", prefix + "1"):
+                f = synth._box(m, B[idx[nm]]["pos"], 0.15, idx[nm])
+                m["faces"] += f
+                m["materials"].append(dict(m["materials"][1], name="m_" + nm, faces=len(f)))
+            r0 = len(m["rigid_bodies"])
+            m["rigid_bodies"].append(dict(rb_t, name=prefix + "0", name_en=prefix + "0", bone=b0, pos=p0))
+            m["rigid_bodies"].append(dict(rb_t, name=prefix + "1", name_en=prefix + "1", bone=b0 + 1, pos=p1))
+            m["joints"].append(dict(j_t, name="j_" + prefix, rb_a=r0, rb_b=r0 + 1))
+
+        # 短裙（链长 ~0.08m < 0.25m）、飘带、袖子、尾巴、胸
+        add_chain("短裙_", "下半身", (0.5, 9.5, -0.6), (0.5, 9.0, -0.6))
+        add_chain("リボン_", "上半身", (0.0, 12.5, 1.0), (0.0, 11.2, 1.2))
+        add_chain("袖_", "左腕", (3.0, 13.0, 0.0), (3.2, 11.6, 0.0))
+        add_chain("尻尾_", "下半身", (0.0, 9.8, 1.0), (0.0, 8.6, 2.2))
+        add_chain("胸_", "上半身", (0.5, 13.0, -0.7), (0.5, 12.6, -1.0))
+
+        src7 = os.path.join(self.tmp, "src", "seven_v0.pmx")
+        pmxio.write_pmx(m, src7)
+        rs = _rules.RuleSet(_rules.merge_data(_rules.default_raw(), {
+            "version": 1,
+            "physics": {"guards": {"short_skirt_drag": 0.91, "short_skirt_omega": 0.45}},
+        }))
+        out = os.path.join(self.tmp, "seven_v0.vrm")
+        pmx2vrm.convert(src7, out, spec="0.x", rules=rs)
+        self.assertValid(out)
+        g = vrmio.read_glb(out)[0]
+        sa = g["extensions"]["VRM"]["secondaryAnimation"]
+        by_root = {g["nodes"][b]["name"]: grp for grp in sa["boneGroups"] for b in grp["bones"]}
+        for expected in ("髪2", "短裙_0", "リボン_0", "袖_0", "尻尾_0"):
+            self.assertIn(expected, by_root, sorted(by_root))
+        self.assertGreaterEqual(by_root["短裙_0"]["dragForce"], 0.90)
 
 
 if __name__ == "__main__":

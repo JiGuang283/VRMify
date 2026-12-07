@@ -35,7 +35,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 APP = "VRMify"
-STATIC = ["/", "/app.js", "/core.js", "/files.js", "/options.js", "/run.js", "/preview.js", "/tune.js", "/layout.js", "/i18n.js", "/viewer/viewer-core.js", "/viewer/vendor/three/three.module.min.js",
+STATIC = ["/", "/app.css", "/icon.png", "/app.js", "/core.js", "/files.js", "/options.js", "/run.js",
+          "/preview.js", "/tune.js", "/layout.js", "/rules.js", "/thumbs.js", "/i18n.js",
+          "/viewer/viewer-core.js", "/viewer/vendor/three/three.module.min.js",
           "/viewer/vendor/three-vrm/three-vrm.module.min.js"]
 
 
@@ -44,10 +46,29 @@ class Failed(Exception):
 
 
 def make_inputs(folder):
-    """合成模型 → {名字: 路径}：PMX、zip（PMX + 贴图）、FBX、unitypackage（里面一个 FBX）。"""
-    from formats import fbxout
-    from tests import synth
+    """合成模型 → {名字: 路径}：PMX（含 BMP/TGA 贴图）、zip、FBX、unitypackage、psk、uemodel、xps。"""
+    import struct
+    from formats import fbxout, pmxio
+    from tests import _synth_formats, synth
+
+    # PMX：额外塞入 BMP 与 TGA 贴图，供 tex_max + tex_jpeg 验证瘦身后的 Pillow 插件白名单
     pmx = synth.build(os.path.join(folder, "pmx"), "合成")
+    pmx_dir = os.path.dirname(pmx)
+    m = pmxio.read_pmx(pmx)
+    w, h = 8, 8
+    bmp_px = bytes([180, 140, 110, 255]) * (w * h)
+    bmp_hdr = struct.pack("<IiiHHIIiiII", 40, w, -h, 1, 32, 0, len(bmp_px), 0, 0, 0, 0)
+    with open(os.path.join(pmx_dir, "tex", "skin.bmp"), "wb") as f:
+        f.write(b"BM" + struct.pack("<IHHI", 14 + len(bmp_hdr) + len(bmp_px), 0, 0, 14 + len(bmp_hdr)) + bmp_hdr + bmp_px)
+    tga_hdr = struct.pack("<BBBHHBHHHHBB", 0, 0, 2, 0, 0, 0, 0, 0, w, h, 24, 0x20)
+    with open(os.path.join(pmx_dir, "tex", "cloth.tga"), "wb") as f:
+        f.write(tga_hdr + bytes([150, 160, 200]) * (w * h))
+    m["textures"].extend(["tex/skin.bmp", "tex/cloth.tga"])
+    if len(m["materials"]) >= 2:
+        m["materials"][0]["tex"] = len(m["textures"]) - 2
+        m["materials"][1]["tex"] = len(m["textures"]) - 1
+    pmxio.write_pmx(m, pmx)
+
     src = os.path.dirname(synth.build(os.path.join(folder, "zip_src"), "合成zip"))     # 输出名不和 PMX 的撞
     zp = os.path.join(folder, "合成包.zip")
     with zipfile.ZipFile(zp, "w") as z:
@@ -68,7 +89,12 @@ def make_inputs(folder):
         data = b"Assets/Synth/SynthPkg.fbx"                 # 输出名不和单独的 FBX 撞
         info.size = len(data)
         tf.addfile(info, io.BytesIO(data))
-    return {"pmx": pmx, "zip": zp, "fbx": fbx, "unitypackage": pkg}
+
+    psk = _synth_formats.write_psk(os.path.join(folder, "psk", "SynthPsk.psk"))
+    # 固定用标准库 GZIP，避免宿主机碰巧装了 zstandard 而打包产物未捆绑时误报失败
+    ue = _synth_formats.write_uemodel(os.path.join(folder, "ue", "SynthUe.uemodel"), version=10, compress="GZIP")
+    xps = _synth_formats.write_xps(os.path.join(folder, "xps", "SynthXps.xps"))
+    return {"pmx": pmx, "zip": zp, "fbx": fbx, "unitypackage": pkg, "psk": psk, "uemodel": ue, "xps": xps}
 
 
 def find_exe(target, tmp):
@@ -93,7 +119,8 @@ def find_exe(target, tmp):
         dest = os.path.join(tmp, "app")
         os.makedirs(dest, exist_ok=True)
         with tarfile.open(target) as tf:
-            tf.extractall(dest)
+            kw = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
+            tf.extractall(dest, **kw)
         target = dest
     if os.path.isdir(target):
         if sys.platform.startswith("win"):
@@ -181,6 +208,18 @@ def run(exe, inputs, tmp, report, timeout):
                 raise Failed("取不到 %s（HTTP %s）" % (p, code))
         report("页面和预览库 %d 个文件都在" % len(STATIC))
 
+        # 验证打包后的 convert/rules/default.json 与规则接口可用
+        rinfo = c.json("/api/rules")
+        if not rinfo.get("sig") or not rinfo.get("builtin"):
+            raise Failed("/api/rules 异常（内置 default.json 可能漏打包）：%s" % str(rinfo)[:300])
+        rrel = c.json("/api/rules/reload", {})
+        if not rrel.get("sig"):
+            raise Failed("/api/rules/reload 异常：%s" % str(rrel)[:300])
+        report("内置转换规则与 /api/rules 接口正常")
+
+        # 开启 tex_max + tex_jpeg 验证瘦身后的 Pillow BMP/TGA/PNG/JPEG 插件白名单
+        c.json("/api/options", {"opts": {"vrm": {"tex_max": 128, "tex_jpeg": True}}})
+
         ids = c.json("/api/add", {"paths": list(inputs.values())})["added"]
         files = {f["id"]: f for f in c.json("/api/state")["files"]}
         kinds = sorted(files[i]["kind"] for i in ids)
@@ -254,7 +293,40 @@ def run(exe, inputs, tmp, report, timeout):
         tune = c.json("/api/tune", {"id": pmx_id})
         if tune.get("error") or not tune.get("expressions"):
             raise Failed("调整面板的接口异常：%s" % str(tune)[:300])
-        report("预览（临时 / 正式 VRM）和调整面板接口正常")
+        tsave = c.json("/api/tune/save", {"id": pmx_id, "edits": {"title": "SmokeTuned"}})
+        if not tsave.get("ok") or tsave.get("applied", 0) < 1:
+            raise Failed("/api/tune/save 写入失败：%s" % tsave)
+        from formats import vrmio
+        pmx_vrm = next(o["path"] for o in files[pmx_id]["outputs"] if o["path"].lower().endswith(".vrm"))
+        g_pmx = vrmio.read_glb(pmx_vrm)[0]
+        if g_pmx["extensions"]["VRMC_vrm"]["meta"]["name"] != "SmokeTuned":
+            raise Failed("/api/tune/save 未更新 VRM 标题")
+        if not any(im.get("mimeType") == "image/jpeg" for im in g_pmx.get("images", [])):
+            raise Failed("开启 tex_jpeg 后 BMP/TGA 贴图未转为 JPEG（Pillow 插件可能缺漏）")
+        report("预览、调整写回与 Pillow JPEG/BMP/TGA 编码正常")
+
+        # 再跑一次单文件 VRM 0.x 转换并通过官方 VRM 0.0 Schema 校验
+        c.json("/api/options", {"opts": {"vrm": {"spec": "0.x"}}})
+        seq0 = c.json("/api/state")["seq"]
+        if not c.json("/api/convert", {"ids": [pmx_id]}).get("started"):
+            raise Failed("VRM 0.x /api/convert 没有开始")
+        t0x, fin0 = time.time(), None
+        while fin0 is None:
+            if time.time() - t0x > timeout:
+                raise Failed("VRM 0.x 转换超时")
+            for ev in c.json("/api/events?after=%d" % seq0, timeout=30)["events"]:
+                seq0 = max(seq0, ev["seq"])
+                if ev.get("type") == "busy" and ev.get("busy") is False:
+                    fin0 = ev
+        f_pmx0 = {f["id"]: f for f in c.json("/api/state")["files"]}[pmx_id]
+        vrm0 = next((o["path"] for o in f_pmx0["outputs"] if o["path"].lower().endswith(".vrm")), None)
+        if f_pmx0["status"] != "done" or not vrm0:
+            raise Failed("VRM 0.x 转换失败：%s" % f_pmx0.get("error"))
+        errs0, _, summ0 = check_vrm.check(vrm0, validators)
+        if errs0 or summ0.get("spec") != "0.x":
+            raise Failed("VRM 0.x 校验失败：%s" % (errs0[:5] or summ0))
+        report("VRM 0.x 转换与校验正常")
+
         if proc.poll() is not None:
             raise Failed("exe 中途退出了（退出码 %s）" % proc.returncode)
     finally:

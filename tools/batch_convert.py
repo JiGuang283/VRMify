@@ -110,8 +110,6 @@ def main(argv=None):
     variants = {"both": [("有SpringBone", True), ("无SpringBone", False)],
                 "spring": [("有SpringBone", True)],
                 "nospring": [("无SpringBone", False)]}[a.variants]
-    if a.spec != "1.0" and a.variants != "nospring":
-        print("提示：VRM 0.x 不输出 SpringBone，「有SpringBone」那份会和「无」一样")
     extract = tempfile.mkdtemp(prefix="vrmify_zip_")
     try:
         jobs = collect(a.models, extract, a.only)
