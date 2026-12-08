@@ -36,6 +36,7 @@ _TORSO = {"hips", "spine", "chest", "upperChest"}
 _HEAD = {"head", "neck", "jaw", "leftEye", "rightEye"}
 _ARM_PARTS = ("Shoulder", "Arm", "Hand", "Thumb", "Index", "Middle", "Ring", "Little")
 _LEG_PARTS = ("Leg", "Foot", "Toes")
+_MASK_SPLIT_KINDS = ("skirt", "ribbon", "tail_cape")
 _KIND_ORDER = ("skirt", "ribbon", "tail_cape", "hair", "bust", "arm", "leg")
 _KIND_LABEL = {
     "skirt": "裙摆 %d",
@@ -387,6 +388,7 @@ class _ChainPlan:
     virtual_tail_name: str                    # 需要新建虚拟尾节点时的节点名
     collider_ids: list                        # 指向 _ColliderBank 的碰撞体索引
     flat_group: int                           # 所属平铺父骨组（没有为 None）
+    next_node: int = None                     # 掩码切链时紧随本段末节的下游首节点（保持父子连接）
 
 
 @dataclass
@@ -941,15 +943,28 @@ def _tail_pos(b, bones, bpos, parents, up_fn, link, glob):
     return (bpos[b][0], bpos[b][1] - 0.5, bpos[b][2])
 
 
-def _decimate_chain(chain_bones, pos, tpos, seg_min):
-    """按 seg_min 抽稀链骨：离上一关节不到 seg_min 的中间骨刚性跟随上一关节。
+def _collision_runs(signatures):
+    """按连续相同的碰撞体掩码签名将链切分为半开区间 [(lo, hi), ...]。"""
+    if not signatures:
+        return []
+    starts = [0] + [i for i in range(1, len(signatures)) if signatures[i] != signatures[i - 1]]
+    return list(zip(starts, starts[1:] + [len(signatures)]))
+
+
+def _decimate_chain(chain_bones, pos, tpos, seg_min, mask_fn=None):
+    """按 seg_min 抽稀链骨：离上一关节不到 seg_min 且碰撞掩码相同的中间骨刚性跟随上一关节。
     返回 (保留的关节骨列表, 各节包含的原始骨切片列表)。"""
     kept_idx = [0]
+    prev_sig = mask_fn(chain_bones[0]) if mask_fn is not None else None
     for i in range(1, len(chain_bones)):
-        if math.dist(pos[chain_bones[i]], pos[chain_bones[kept_idx[-1]]]) >= seg_min:
+        d = math.dist(pos[chain_bones[i]], pos[chain_bones[kept_idx[-1]]])
+        sig = mask_fn(chain_bones[i]) if mask_fn is not None else None
+        if d >= seg_min or (sig != prev_sig and d > 1e-5):
             kept_idx.append(i)
+            prev_sig = sig
     if len(kept_idx) > 1 and math.dist(pos[chain_bones[kept_idx[-1]]], tpos) < seg_min * 0.5:
-        kept_idx.pop()                        # 最后一节太短：并进上一节
+        if mask_fn is None or mask_fn(chain_bones[kept_idx[-1]]) == mask_fn(chain_bones[kept_idx[-2]]):
+            kept_idx.pop()                        # 最后一节太短且掩码未变：并进上一节
     kept = [chain_bones[i] for i in kept_idx]
     bounds = kept_idx + [len(chain_bones)]
     segs = [chain_bones[bounds[i]:bounds[i + 1]] for i in range(len(kept))]
@@ -1061,12 +1076,12 @@ def _plan_chain(chain, cfg, bones, rbs, dyn, parents, children, human_set, alias
                 bpos, glob, scale, xf, bone_node, node_pos, up_fn, link,
                 bank, cloth_normals, hips_pos, stats, joint_limits=None, hips_y_vrm=None,
                 kept_base_by_bone=None):
-    """单条物理链的纯计算规划（抽稀、硬度、五条护栏、碰撞筛选、腿部代理与半径收缩）。返回 _ChainPlan 或 None。"""
+    """单条物理链的纯计算规划（抽稀、硬度、五条护栏、按碰撞掩码切链、碰撞筛选、腿部代理与半径收缩）。返回 list[_ChainPlan]。"""
     policy = cfg.policies[chain.kind]
     guards = cfg.guards
     chain_bones = chain.bones
     if any(bone_node(b) is None for b in chain_bones):
-        return None
+        return []
     last = chain_bones[-1]
     real = [c for c in children[last]
             if c not in dyn and c not in human_set and c not in alias and bone_node(c) is not None]
@@ -1088,7 +1103,7 @@ def _plan_chain(chain, cfg, bones, rbs, dyn, parents, children, human_set, alias
                if (chain.kind == "skirt" and up_fn(chain_bones[0]) >= 0) else policy.min_len)
     if length < min_len:
         stats.tiny += 1
-        return None
+        return []
 
     # 极短裙边/腰侧短裙饰（< short_skirt_len，如 7.7 cm 2 节裙饰）降刚度提阻尼缩球，不套用大长裙高硬度
     hit_ratio_ov = None
@@ -1108,7 +1123,26 @@ def _plan_chain(chain, cfg, bones, rbs, dyn, parents, children, human_set, alias
             hit_ratio_ov = (min(guards.hit_len_ratio, guards.short_skirt_hit_ratio)
                             if guards.hit_len_ratio is not None else guards.short_skirt_hit_ratio)
 
-    kept, segs = _decimate_chain(chain_bones, pos, tpos, policy.seg_min)
+    on_head = chain.anchor in _HEAD
+    is_lower_anchor = chain.anchor == "hips" or (chain.limb is not None and chain.limb[1] == "leg")
+    split_by_mask = policy.collide and chain.kind in _MASK_SPLIT_KINDS
+    mask_cache = {}
+    if split_by_mask:
+        def mask_fn(b):
+            sig = mask_cache.get(b)
+            if sig is None:
+                raw_ids = bank.mask_ids(rbs[dyn[b]])
+                # 忽略下装不可达的 head/neck 掩码差异，避免无意义切碎整片裙摆
+                if guards.prune_unreachable_colliders and is_lower_anchor:
+                    raw_ids = [ci for ci in raw_ids
+                               if (bank.items[ci].anchor or bank.items[ci].role) not in ("head", "neck")]
+                sig = tuple(raw_ids)
+                mask_cache[b] = sig
+            return sig
+    else:
+        mask_fn = None
+
+    kept, segs = _decimate_chain(chain_bones, pos, tpos, policy.seg_min, mask_fn=mask_fn)
     stats.joints_mmd += len(chain_bones)
     stats.joints_vrm += len(kept)
 
@@ -1140,99 +1174,138 @@ def _plan_chain(chain, cfg, bones, rbs, dyn, parents, children, human_set, alias
     tail_joint["node"] = tail_node
     joints.append(tail_joint)
 
-    # 碰撞体筛选：按 PMX 掩码，再处理父子分叉碰撞一致性 / 同侧四肢 / 头部-手臂 / 跨区不可达裁剪 / 腿部代理 / 静止重叠退让
-    on_head = chain.anchor in _HEAD
-    is_lower_anchor = chain.anchor == "hips" or (chain.limb is not None and chain.limb[1] == "leg")
-    root_y = pts[0][1]
-    min_y_reach = root_y - length - _REACH_MARGIN
-    max_y_reach = root_y + length + _REACH_MARGIN
+    # VRM 按整条链挂碰撞组、PMX 按单根刚体配掩码：对衣摆类在掩码变化边界切分子链（仅共享起止端节点，不重复模拟）；
+    # 头部发束保持单链，避免首节屏蔽头碰撞把次节推进头部内部引发高频弹跳
+    if split_by_mask:
+        signatures = [mask_fn(b) for b in kept]
+        runs = _collision_runs(signatures)
+    else:
+        root_sig = tuple(bank.mask_ids(rbs[dyn[chain_bones[0]]])) if policy.collide else ()
+        signatures = [root_sig] * len(kept)
+        runs = [(0, len(kept))]
+    bounds = [0]
+    for seg in segs:
+        bounds.append(bounds[-1] + len(seg))
 
     parent_dyn = up_fn(chain_bones[0])
     parent_kept = (kept_base_by_bone.get(parent_dyn)
                    if (kept_base_by_bone is not None and parent_dyn >= 0) else None)
-    my_kept = set()
-
-    normal = None
+    run_dropped_overlap = set()
+    whole_normal = None
     if chain.kind == "skirt" and cloth_normals:
         mid = pts[len(pts) // 2]
-        normal = cloth_normals.normal_for(chain_bones, (mid[0] - hips_pos[0] + 1e-3, 0.0, mid[2] - hips_pos[2]))
+        whole_normal = cloth_normals.normal_for(chain_bones, (mid[0] - hips_pos[0] + 1e-3, 0.0, mid[2] - hips_pos[2]))
+    plans = []
 
-    ids = []
-    candidates = bank.mask_ids(rbs[dyn[chain_bones[0]]]) if policy.collide else []
-    for base_ci in candidates:
-        if parent_kept is not None and base_ci not in parent_kept:
-            # 父动态链未避让该碰撞体（掩码未开或静止重叠已舍弃），分叉子链同步跳过，避免被父链推进内部猛弹撕裂
-            continue
-        ci = base_ci
-        col = bank.items[ci]
-        col_role = col.anchor or col.role
-        if chain.limb and _limb_of(col_role) == chain.limb:
-            continue
-        if on_head and not cfg.hair_arm_collide and (_limb_of(col_role) or ("", ""))[1] == "arm":
-            continue
-        # Guard 5c：保守几何跨区不可达裁剪（短发不碰腿，下装不碰头颈；过膝长发完整保留腿部碰撞体）
-        if guards.prune_unreachable_colliders and col_role:
-            if on_head and hips_y_vrm is not None and min_y_reach > hips_y_vrm:
-                if any(k in col_role for k in _LEG_PARTS):
-                    continue
-            elif is_lower_anchor and col_role in ("head", "neck"):
-                col_ymin = (min(col.world_a[1], col.world_b[1]) if col.world_b is not None else col.world_a[1]) - col.radius
-                if max_y_reach < col_ymin:
-                    continue
-        proxied = False
-        if normal and ("UpperLeg" in col_role or "LowerLeg" in col_role) and col.is_capsule:
-            t = _ClothNormals.leg_proxy_shift(col, pts[1:], normal, cfg.leg_proxy_max)
-            if t:
-                ci = bank.moved(ci, t, cfg.leg_proxy_grid)
-                col = bank.items[ci]
-                proxied = True
-        # 只看各节尾端（pts[1:]）：SpringBone 在尾端位置按 hitRadius 检测，链根钉在父骨上不会被推
-        minc = min(bank.clearance(pt, ci) for pt in pts[1:])
-        if minc > 0.0:
-            ids.append(ci)
-            my_kept.add(base_ci)
-            if proxied:
-                stats.proxy += 1
-            continue
-        # Guard 5b：贴腿的短裙 / 垂胯飘带 / 尾披风静止重叠时，缩小大腿碰撞体而非直接舍弃
-        r0 = col.radius
-        r1 = r0 + minc - _SHRINK_LEG_MARGIN
-        if (cfg.shrink_leg_col and chain.kind in guards.shrink_leg_col_kinds
-                and "UpperLeg" in col_role and r1 >= max(_SHRINK_LEG_MIN_RADIUS, r0 * _SHRINK_LEG_MIN_RATIO)):
-            ids.append(bank.shrunk(ci, r1))
-            my_kept.add(base_ci)
-            if proxied:
-                stats.proxy += 1
+    for run_i, (lo, hi) in enumerate(runs):
+        run_bones = chain_bones[bounds[lo]:bounds[hi]]
+        run_pts = pts[lo:hi + 1]
+        run_joints = [dict(j) for j in joints[lo:hi + 1]]
+        run_len = sum(math.dist(run_pts[k], run_pts[k + 1]) for k in range(len(run_pts) - 1))
+        root_y = run_pts[0][1]
+        min_y_reach = root_y - run_len - _REACH_MARGIN
+        max_y_reach = root_y + run_len + _REACH_MARGIN
+
+        normal = whole_normal
+
+        ids = []
+        run_kept = set()
+        candidates = signatures[lo] if policy.collide else ()
+        for base_ci in candidates:
+            if run_i == 0 and parent_kept is not None and base_ci not in parent_kept:
+                # 父动态链未避让该碰撞体（掩码未开或静止重叠已舍弃），分叉子链同步跳过，避免被父链推进内部猛弹撕裂
+                continue
+            if run_i > 0 and base_ci in run_dropped_overlap:
+                # 同链上游段因静止重叠舍弃了该碰撞体，下游掩码续段同步跳过；但上游段本就未在掩码内的碰撞体正常放行
+                continue
+            ci = base_ci
+            col = bank.items[ci]
+            col_role = col.anchor or col.role
+            if chain.limb and _limb_of(col_role) == chain.limb:
+                continue
+            if on_head and not cfg.hair_arm_collide and (_limb_of(col_role) or ("", ""))[1] == "arm":
+                continue
+            # Guard 5c：保守几何跨区不可达裁剪（短发不碰腿，下装不碰头颈；过膝长发完整保留腿部碰撞体）
+            if guards.prune_unreachable_colliders and col_role:
+                if on_head and hips_y_vrm is not None and min_y_reach > hips_y_vrm:
+                    if any(k in col_role for k in _LEG_PARTS):
+                        continue
+                elif is_lower_anchor and col_role in ("head", "neck"):
+                    col_ymin = (min(col.world_a[1], col.world_b[1]) if col.world_b is not None else col.world_a[1]) - col.radius
+                    if max_y_reach < col_ymin:
+                        continue
+            proxied = False
+            if normal and ("UpperLeg" in col_role or "LowerLeg" in col_role) and col.is_capsule:
+                t = _ClothNormals.leg_proxy_shift(col, run_pts[1:], normal, cfg.leg_proxy_max)
+                if t:
+                    ci = bank.moved(ci, t, cfg.leg_proxy_grid)
+                    col = bank.items[ci]
+                    proxied = True
+            # 只看各节尾端（run_pts[1:]）：SpringBone 在尾端位置按 hitRadius 检测，链根钉在父骨上不会被推
+            minc = min(bank.clearance(pt, ci) for pt in run_pts[1:])
+            if minc > 0.0:
+                ids.append(ci)
+                run_kept.add(base_ci)
+                if proxied:
+                    stats.proxy += 1
+                continue
+            # Guard 5b：贴腿的短裙 / 垂胯飘带 / 尾披风静止重叠时，缩小大腿碰撞体而非直接舍弃
+            r0 = col.radius
+            r1 = r0 + minc - _SHRINK_LEG_MARGIN
+            if (cfg.shrink_leg_col and chain.kind in guards.shrink_leg_col_kinds
+                    and "UpperLeg" in col_role and r1 >= max(_SHRINK_LEG_MIN_RADIUS, r0 * _SHRINK_LEG_MIN_RATIO)):
+                ids.append(bank.shrunk(ci, r1))
+                run_kept.add(base_ci)
+                if proxied:
+                    stats.proxy += 1
+            else:
+                stats.dropped += 1
+                run_dropped_overlap.add(base_ci)
+
+        if kept_base_by_bone is not None:
+            for b in run_bones:
+                kept_base_by_bone[b] = run_kept
+
+        # 只缩静止时确实贴着碰撞体的那几节（按最近碰撞体一次收缩，与碰撞体遍历顺序无关）
+        if ids:
+            for i, jt in enumerate(run_joints[:-1]):
+                min_c = min(bank.clearance(run_pts[i + 1], ci) for ci in ids)
+                if min_c < jt["hitRadius"]:
+                    jt["hitRadius"] = round(max(_HIT_MIN_RADIUS, min_c * _HIT_CLEARANCE_RATIO), 5)
+                    stats.shrunk += 1
+        run_joints[-1]["hitRadius"] = run_joints[-2]["hitRadius"]
+        if chain.kind == "skirt":
+            stats.lower += 1
+        stats.by_kind[chain.kind] += 1
+
+        is_last_run = hi == len(kept)
+        if is_last_run:
+            run_last_bone = last
+            run_tail_node = tail_node
+            run_virtual_name = virtual_name
+            run_next_node = None
         else:
-            stats.dropped += 1
+            # VRM 1.0 规范禁止同一节点出现在多条 spring.joints 中：为上游切分段配独立虚拟尾节点
+            # （位于下游首节点同坐标处），同时通过 next_node 保持下游首节点挂在上游末节下
+            run_last_bone = kept[hi - 1]
+            run_next_node = run_joints[-1]["node"]
+            run_joints[-1]["node"] = None
+            run_tail_node = None
+            run_virtual_name = (bones[run_last_bone]["name"] or "bone") + "_split_tail"
+        plans.append(_ChainPlan(
+            name=bones[run_bones[0]]["name"] or "",
+            kind=chain.kind,
+            last_bone=run_last_bone,
+            joints=run_joints,
+            tail_node=run_tail_node,
+            tail_pos=run_pts[-1],
+            virtual_tail_name=run_virtual_name,
+            collider_ids=ids,
+            flat_group=chain.flat_group,
+            next_node=run_next_node,
+        ))
 
-    if kept_base_by_bone is not None:
-        for b in chain_bones:
-            kept_base_by_bone[b] = my_kept
-
-    # 只缩静止时确实贴着碰撞体的那几节（按最近碰撞体一次收缩，与碰撞体遍历顺序无关）
-    if ids:
-        for i, jt in enumerate(joints[:-1]):
-            min_c = min(bank.clearance(pts[i + 1], ci) for ci in ids)
-            if min_c < jt["hitRadius"]:
-                jt["hitRadius"] = round(max(_HIT_MIN_RADIUS, min_c * _HIT_CLEARANCE_RATIO), 5)
-                stats.shrunk += 1
-    joints[-1]["hitRadius"] = joints[-2]["hitRadius"]
-    if chain.kind == "skirt":
-        stats.lower += 1
-    stats.by_kind[chain.kind] += 1
-
-    return _ChainPlan(
-        name=bones[chain_bones[0]]["name"] or "",
-        kind=chain.kind,
-        last_bone=last,
-        joints=joints,
-        tail_node=tail_node,
-        tail_pos=tpos,
-        virtual_tail_name=virtual_name,
-        collider_ids=ids,
-        flat_group=chain.flat_group,
-    )
+    return plans
 
 
 # ----------------------------------------------------------- 副作用收口与日志 --
@@ -1305,7 +1378,8 @@ def _emit_springs(plans, link, parents, bone_node, add_node, set_parent, bank, s
         if plan.tail_node is None:
             tnode = add_node(plan.virtual_tail_name, bone_node(plan.last_bone), plan.tail_pos)
             joints[-1]["node"] = tnode
-            stats.virtual += 1
+            if plan.next_node is None:
+                stats.virtual += 1
         # 相邻关节改成直接父子（世界位置不变，被跳过的中间骨仍挂在原处、刚性跟随）。
         # 规范允许关节隔代，但 three-vrm 取「子关节相对它直接父节点的位置」当静止方向，
         # 隔代时链在拐弯处（前裙片转到侧裙片）第一帧就被转开，实测末端偏 24 cm
@@ -1313,6 +1387,10 @@ def _emit_springs(plans, link, parents, bone_node, add_node, set_parent, bank, s
             for a_, b_ in zip(joints, joints[1:]):
                 if a_["node"] is not None and b_["node"] is not None:
                     set_parent(b_["node"], a_["node"])
+            if plan.next_node is not None:
+                last_n = bone_node(plan.last_bone)
+                if last_n is not None:
+                    set_parent(plan.next_node, last_n)
         sp = {"name": plan.name or ("spring%d" % len(springs)), "joints": joints}
         cg = bank.groups_for(plan.collider_ids)
         if cg:
@@ -1375,15 +1453,13 @@ def build_springs(model, parents, alias, human_b, glob, bpos, scale, xf,
     kept_base_by_bone = {}
     plans = []
     for chain in chains:
-        plan = _plan_chain(
+        plans.extend(_plan_chain(
             chain, cfg, bones, rbs, dyn, parents, children, human_set, alias,
             bpos, glob, scale, xf, bone_node, node_pos, up_fn, link,
             bank, cloth_normals, hips_pos, stats,
             joint_limits=joint_limits, hips_y_vrm=hips_y_vrm,
             kept_base_by_bone=kept_base_by_bone,
-        )
-        if plan is not None:
-            plans.append(plan)
+        ))
 
     if not plans:
         if log and stats.skipped_lower:

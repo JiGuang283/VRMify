@@ -172,9 +172,11 @@ def convert(pmx_path, vrm_path, spec="1.0", scale_mode="auto",
     # 骨骼表情烘焙用不带别名的权重，网格用带别名的：先算前者，后者只重算挂在别名骨上的顶点
     if raw_weights is None:
         raw_weights = mesh.vertex_weights(verts, len(bones), {})
-    bs = skeleton.prepare_bones(bones, is1, _log,
-                                weighted={b for wl in raw_weights for b, w in wl if w > 0}, rules=rs)
+    weighted = {b for wl in raw_weights for b, w in wl if w > 0}
+    bs = skeleton.prepare_bones(bones, is1, _log, weighted=weighted, rules=rs)
+    skeleton.attach_full_knee_grants(bones, bs, weighted, model.get("rigid_bodies"), _log)
     vweights = mesh.vertex_weights(verts, len(bones), bs.alias, base=raw_weights)
+    vweights = skeleton.remap_waist_weights(bones, bs, vweights, _log)
     vweights = mesh.repair_face_weights(model, bs, vweights, _log)
     for n, rb, rp, lb, lp in mesh.mirror_mismatches(verts, raw_weights, vweights, bs.human_b):
         _log("权重：左右对称的 %d 对顶点，右侧主要绑在 %s（%s），左侧却绑在 %s（%s），"

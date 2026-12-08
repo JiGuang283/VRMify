@@ -8,12 +8,16 @@
                  所以补占位骨、SpringBone 改挂父节点都可以随意改）
 """
 import math
+import re
 from types import SimpleNamespace
 
 from .humanoid import (REQUIRED_0X, REQUIRED_1_0, _HIPS_Y, _SYNTH, _append_aliases,
                        _bone_len, _clean_parents, _fix_humanoid_hierarchy, _is_ancestor, _map_humanoid, _pick_toes, _reparent,
                        _topo_bones, _tpose_globals, _vrm_anchor)
 from .mathutil import _I3, _m3vec
+
+_WAIST_SKIRT_RE = re.compile(r"skirt|スカート|裙|裾|suso|腰チェーン", re.I)
+_SLEEVE_HELPER_RE = re.compile(r"袖|sleeve", re.I)
 
 
 def fix_facing(model, log, rules=None):
@@ -98,12 +102,257 @@ def prepare_bones(bones, is1, log, weighted=(), rules=None):
     # 1.0 规范里 chest / neck 可选，但不少程序、动作数据默认有（比如按躯干关节生成布娃娃），
     # 缺的话和 0.x 一样补占位骨
     required = REQUIRED_0X
+    wset = set(weighted)
     human_b = _map_humanoid(bones, is1, alias, rules=rules)
-    _pick_toes(bones, human_b, alias, set(weighted))
+    _alias_weighted_foot_ik(bones, parents, human_b, wset, alias, log)
+    _pick_toes(bones, human_b, alias, wset)
     _fix_humanoid_hierarchy(human_b, parents, bones, set(required), log)
+    _attach_waist_skirts(bones, parents, human_b, log)
+    ik_follow = _attach_limb_ik_helpers(bones, parents, human_b, log)
     order, remap = _topo_bones(parents)
     return SimpleNamespace(parents=parents, alias=alias, required=required,
-                           human_b=human_b, order=order, remap=remap)
+                           human_b=human_b, order=order, remap=remap, ik_follow=ik_follow)
+
+
+def _alias_weighted_foot_ik(bones, parents, human, weighted, alias, log):
+    """带权重且与脚踝重合的 2-link 足部 IK 控制骨并入对应 Foot，防止 VRM 无 IK 求解器导致鞋/脚部滞留。"""
+    changed = {}
+    human_vals = set(human.values())
+    nb = len(bones)
+    for side in ("left", "right"):
+        foot, knee, thigh = (human.get(side + role) for role in ("Foot", "LowerLeg", "UpperLeg"))
+        if any(i is None for i in (foot, knee, thigh)):
+            continue
+        tolerance = max(1e-6, math.dist(bones[foot]["pos"], bones[knee]["pos"]) * 0.001)
+        for i in weighted:
+            if not (0 <= i < nb) or i in human_vals or i in alias:
+                continue
+            ik = bones[i].get("ik")
+            if not ik or ik.get("target") != foot:
+                continue
+            links = ik.get("links") or ()
+            if len(links) != 2 or {x["bone"] for x in links} != {knee, thigh}:
+                continue
+            if math.dist(bones[i]["pos"], bones[foot]["pos"]) > tolerance:
+                continue
+            if _is_ancestor(parents, i, foot):
+                continue
+            alias[i] = foot
+            changed[i] = foot
+            for child in range(nb):
+                if parents[child] == i:
+                    _reparent(parents, child, foot)
+    if changed and log:
+        log("脚部 IK 权重修复：%d 根带权重的控制骨并入对应脚踝" % len(changed))
+    return changed
+
+
+def _attach_waist_skirts(bones, parents, human, log):
+    """MMD 里直接挂在「腰」控制骨下（且「腰」位于 hips 之上）的裙摆/衣摆根骨改挂到 hips，保留静止位置并跟随腰部转动。"""
+    hips = human.get("hips")
+    if hips is None:
+        return
+    roles = set(human.values())
+    changed = []
+    for i, bone in enumerate(bones):
+        p = parents[i]
+        if i in roles or p < 0 or bones[p]["name"] != "腰":
+            continue
+        if p == hips or not _is_ancestor(parents, p, hips):
+            continue
+        if not _WAIST_SKIRT_RE.search(bone.get("name") or ""):
+            continue
+        if any(_is_ancestor(parents, i, h) for h in roles):
+            continue
+        if _reparent(parents, i, hips):
+            changed.append(bone["name"])
+    if changed and log:
+        log("裙摆挂点：%d 条裙摆/衣摆从腰控制骨改挂到 hips，保留静止位置并跟随腰部转动" % len(changed))
+
+
+def _attach_limb_ik_helpers(bones, parents, human, log):
+    """同轴单节肢体跟随 IK 辅助骨改为父子层级跟随（不碰带限位/固定轴/多节通用 IK），返回 {helper: driver}。"""
+    nb = len(bones)
+    roles = {v: k for k, v in human.items()}
+    allowed = {side + limb for side in ("left", "right")
+               for limb in ("Shoulder", "UpperArm", "LowerArm", "Hand", "UpperLeg")}
+    follow = {}
+
+    def anchor(i):
+        seen = set()
+        while 0 <= i < nb and i not in seen:
+            if i in roles:
+                return i
+            seen.add(i)
+            i = parents[i]
+        return -1
+
+    # 由近端到远端迭代（肩 → 上臂 → 前臂），消除源骨序依赖
+    for _ in range(3):
+        changed = False
+        for goal, bone in enumerate(bones):
+            ik = bone.get("ik")
+            if not ik or len(ik.get("links") or ()) != 1:
+                continue
+            link = ik["links"][0]
+            helper, tip = link["bone"], ik["target"]
+            if not (0 <= helper < nb and 0 <= tip < nb):
+                continue
+            if helper in roles or helper in follow or parents[tip] != helper:
+                continue
+            if link.get("min") is not None or link.get("max") is not None:
+                continue
+            if any(bones[helper].get(k) for k in ("inherit_rot", "inherit_mov", "fixed_axis")):
+                continue
+            length = math.dist(bones[helper]["pos"], bones[tip]["pos"])
+            if length < 1e-6:
+                continue
+            driver = anchor(parents[goal])
+            seen = set()
+            while driver >= 0 and driver not in seen:
+                seen.add(driver)
+                role = roles.get(driver)
+                if role in allowed:
+                    leg = role.endswith("UpperLeg")
+                    pivot_ok = math.dist(bones[helper]["pos"], bones[driver]["pos"]) <= max(1e-6, length * (0.03 if leg else 0.001))
+                    tip_ok = math.dist(bones[tip]["pos"], bone["pos"]) <= max(1e-6, length * (0.08 if leg else 0.001))
+                    # 贴合袖骨可能与手臂存在轻微静止偏移，仍由单节 IK 指向手臂目标：同向共线时允许小偏移改挂
+                    if (not pivot_ok or not tip_ok) and role.endswith(("Shoulder", "UpperArm", "LowerArm")) \
+                            and _SLEEVE_HELPER_RE.search(bones[helper].get("name") or ""):
+                        a = [bones[tip]["pos"][k] - bones[helper]["pos"][k] for k in range(3)]
+                        z = [bone["pos"][k] - bones[helper]["pos"][k] for k in range(3)]
+                        goal_len = math.sqrt(sum(v * v for v in z))
+                        if goal_len > 1e-6 and sum(a[k] * z[k] for k in range(3)) / (length * goal_len) >= 0.995:
+                            pivot_ok = math.dist(bones[helper]["pos"], bones[driver]["pos"]) <= length * 0.15
+                            tip_ok = math.dist(bones[tip]["pos"], bone["pos"]) <= length * 0.05
+                    # 短瞄准杆式单节跟随 IK：枢轴重合且前向射线同向
+                    if pivot_ok and not tip_ok and role.endswith(("UpperArm", "LowerArm", "Hand")):
+                        origin = bones[helper]["pos"]
+                        a = [bones[tip]["pos"][k] - origin[k] for k in range(3)]
+                        z = [bone["pos"][k] - origin[k] for k in range(3)]
+                        goal_len = math.sqrt(sum(v * v for v in z))
+                        if goal_len > 1e-6 and 0.2 <= length / goal_len <= 2.0:
+                            tip_ok = sum(a[k] * z[k] for k in range(3)) / (length * goal_len) >= 0.9995
+                    if pivot_ok and tip_ok:
+                        if parents[helper] == driver:
+                            follow[helper] = driver
+                        elif (anchor(parents[helper]) == anchor(parents[driver])
+                              and not any(_is_ancestor(parents, helper, h) for h in roles)
+                              and _reparent(parents, helper, driver)):
+                            follow[helper] = driver
+                            changed = True
+                        if helper in follow:
+                            break
+                driver = anchor(parents[driver])
+        if not changed:
+            break
+    if follow and log:
+        log("肢体辅助 IK：%d 根辅助骨改为跟随对应关节" % len(follow))
+    return follow
+
+
+def remap_waist_weights(bones, bs, vweights, log):
+    """将位于 hips 祖先链上的「腰」控制骨蒙皮权重转给 hips（保留 raw_weights 供骨骼表情烘焙）。"""
+    hips = bs.human_b.get("hips")
+    if hips is None:
+        return vweights
+    human_vals = set(bs.human_b.values())
+    controls = {i for i, b in enumerate(bones) if b["name"] == "腰" and i != hips
+                and i not in human_vals and _is_ancestor(bs.parents, i, hips)}
+    if not controls:
+        return vweights
+    out = None
+    count = 0
+    for vi, weights in enumerate(vweights):
+        if not any(b in controls and w > 0.0 for b, w in weights):
+            continue
+        if out is None:
+            out = list(vweights)
+        acc = {}
+        for b, w in weights:
+            dst = hips if b in controls else b
+            acc[dst] = acc.get(dst, 0.0) + w
+        out[vi] = sorted(acc.items(), key=lambda item: -item[1])
+        count += 1
+    if count and log:
+        log("腰部蒙皮：%d 个顶点的腰控制骨权重转移到 hips，保持初始位置" % count)
+    return out if out is not None else vweights
+
+
+def attach_full_knee_grants(bones, bs, weighted, rigid_bodies, log):
+    """将串联正付与累计达 100%（如 0.55 + 0.45）且下游带物理分支的静态小腿辅助骨直接改挂到膝骨。
+
+    split_partial 会主动跳过含物理分支的子树，若不改挂则小腿被冻结在大腿下。改挂后保留静止坐标、
+    保留前序半付与辅助骨，同时末端鞋饰/腿饰物理正常挂载并跟随膝盖转动。
+    """
+    nb = len(bones)
+    phys = {rb.get("bone") for rb in rigid_bodies or () if rb.get("mode") in (1, 2)}
+    if not phys or not nb:
+        return {}
+    human = set(bs.human_b.values())
+    targets = {v for k, v in bs.human_b.items() if k in ("leftLowerLeg", "rightLowerLeg")}
+    if not targets:
+        return {}
+    parents = bs.parents
+    original = list(parents)
+
+    def source(i):
+        seen = set()
+        while i in bs.alias and i not in seen:
+            seen.add(i)
+            i = bs.alias[i]
+        return i
+
+    def physics_below(i):
+        for dynamic in phys:
+            p, seen = dynamic, set()
+            while 0 <= p < nb and p not in seen:
+                if p == i:
+                    return True
+                if p in human:
+                    break
+                seen.add(p)
+                p = original[p]
+        return False
+
+    plan = {}
+    for i, bone in enumerate(bones):
+        grant = bone.get("inherit_rot")
+        if i not in weighted or i in human or i in bs.alias or i in phys or not grant:
+            continue
+        target = source(grant[0])
+        if target not in targets or target in phys:
+            continue
+        length = _bone_len(bones, original, target)
+        if length < 1e-6:
+            continue
+        p, seen, rate, count = i, set(), 0.0, 0
+        while 0 <= p < nb and p not in human and p not in seen:
+            seen.add(p)
+            b = bones[p]
+            ir = b.get("inherit_rot")
+            if (p in phys or not ir or source(ir[0]) != target or not (0.05 <= ir[1] < 0.999)
+                    or any(b.get(k) for k in ("inherit_mov", "fixed_axis", "ik"))
+                    or math.dist(b["pos"], bones[target]["pos"]) > length * 0.1):
+                break
+            rate += ir[1]
+            count += 1
+            p = original[p]
+        if (count < 2 or abs(rate - 1.0) > 1e-5 or p != original[target]
+                or not physics_below(i) or any(_is_ancestor(original, i, h) for h in human)):
+            continue
+        plan[i] = target
+
+    changed = {}
+    for i, target in plan.items():
+        if _reparent(parents, i, target):
+            changed[i] = target
+    if changed:
+        bs.full_grant_follow = changed
+        bs.order, bs.remap = _topo_bones(parents)
+        if log:
+            log("膝部累计付与：%d 根累计 100%% 的小腿辅助骨改为跟随膝盖，保留末端配饰物理" % len(changed))
+    return changed
 
 
 def split_partial(bones, bs, vweights, rigid_bodies, log):
@@ -147,17 +396,37 @@ def split_partial(bones, bs, vweights, rigid_bodies, log):
                     todo.append(c)
         return out
 
+    ik_follow = getattr(bs, "ik_follow", None) or {}
     plan, names = {}, []
     for i, b in enumerate(bones):
         ir = b.get("inherit_rot")
         if not ir or i in hum or i in bs.alias or not (0 <= ir[0] < n) or not (0.05 <= ir[1] <= 1.0001):
             continue
         s = bs.alias.get(ir[0], ir[0])
+        s = ik_follow.get(s, s)
         if s not in hum or _is_ancestor(bs.parents, i, s) or _is_ancestor(bs.parents, s, i):
             continue
         if anchor(bs.parents[i]) != anchor(bs.parents[s]):
             continue
-        if ir[1] >= 0.999 and math.dist(b["pos"], bones[s]["pos"]) > max(
+        # 串联辅助骨逐层叠加同一关节的正付与（如 0.5 + 0.5 → 1.0），超出 1.0 时回退单层付与率
+        rate = ir[1]
+        parent, seen = bs.parents[i], {i}
+        while 0 <= parent < n and parent not in seen and parent not in hum and parent not in bs.alias:
+            seen.add(parent)
+            if parent in phys or bones[parent].get("inherit_mov") or bones[parent].get("fixed_axis"):
+                break
+            prior = bones[parent].get("inherit_rot")
+            if prior:
+                target = bs.alias.get(prior[0], prior[0])
+                target = ik_follow.get(target, target)
+                if target != s or not (0.05 <= prior[1] <= 1.0001):
+                    break
+                rate += prior[1]
+            parent = bs.parents[parent]
+        if rate > 1.0001:
+            rate = ir[1]
+        rate = min(1.0, rate)
+        if rate >= 0.999 and math.dist(b["pos"], bones[s]["pos"]) > max(
                 math.dist(bones[bs.parents[s]]["pos"], bones[s]["pos"]) if bs.parents[s] >= 0 else 0.0,
                 _bone_len(bones, bs.parents, s)):
             continue                 # 100% 跟随却离关节一节骨长以上：绕关节转可能比不动还偏，留给自检提示
@@ -166,7 +435,7 @@ def split_partial(bones, bs, vweights, rigid_bodies, log):
             continue
         for k in sub:
             if k == i or not bones[k].get("inherit_rot"):
-                plan.setdefault(k, (s, min(1.0, ir[1])))
+                plan.setdefault(k, (s, rate))
         names.append(bones[i]["name"])
     if not plan:
         return vweights

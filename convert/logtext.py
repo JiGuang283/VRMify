@@ -113,6 +113,16 @@ TEMPLATES = {
         "so this part will deform when moving. Probably a weight mistake in the model; check it in PmxEditor",
     "面部权重修复：%d 个顶点从远离面部的头发骨改为跟随头部":
         "Face weights: reassigned {0} vertices from distant hair bones to head",
+    "脚部 IK 权重修复：%d 根带权重的控制骨并入对应脚踝":
+        "Foot IK weights: merged {0} weighted control bone(s) into their ankle",
+    "裙摆挂点：%d 条裙摆/衣摆从腰控制骨改挂到 hips，保留静止位置并跟随腰部转动":
+        "Skirt anchors: reparented {0} skirt/hem root(s) from the waist control bone to hips",
+    "腰部蒙皮：%d 个顶点的腰控制骨权重转移到 hips，保持初始位置":
+        "Waist skinning: transferred waist control bone weights on {0} vertices to hips",
+    "肢体辅助 IK：%d 根辅助骨改为跟随对应关节":
+        "Limb IK helpers: reparented {0} helper bone(s) to follow their driving joint",
+    "膝部累计付与：%d 根累计 100%% 的小腿辅助骨改为跟随膝盖，保留末端配饰物理":
+        "Knee cumulative grants: reparented {0} 100%-grant shin helper(s) to the knee while preserving distal physics",
     "绕序自动判定（手性修正后）：与法线同向 %d 面 / 反向 %d 面 → %s":
         "Winding (after the handedness fix): {0} faces agree with the normals / {1} oppose → {2}",
     "需要反转": "flip",

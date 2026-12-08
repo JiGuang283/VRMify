@@ -50,12 +50,31 @@ def fold(tree, bones, vweights, spring_ext, keep_nodes, log=None):
 
     在 _prune_nodes 之前调用（节点号是 tree 的）。keep_nodes：不动的节点（humanoid 骨）。
     """
-    sim, tails, _ = _joint_sets(spring_ext)
     par = tree.parent
     kids = [[] for _ in par]
     for i, p in enumerate(par):
         if p is not None:
             kids[p].append(i)
+    bone_of = {}
+    for b in range(len(bones)):
+        n = tree.bone_node(b)
+        if n is not None:
+            bone_of.setdefault(n, b)
+    sim, tails, _ = _joint_sets(spring_ext)
+    keep_set = set(keep_nodes)
+    # 1.0 按碰撞掩码切链时会在切分边界生成与下游首节点重合的虚拟尾节点；0.x 会将同链合并成一组，
+    # 这里把该虚拟尾节点回指到重合的真实子关节，随后由 _prune_nodes 清理，避免 0.x 出现多余死分支
+    for sp in spring_ext["springs"]:
+        t = sp["joints"][-1]["node"]
+        if (t is not None and 0 <= t < len(par) and t not in sim and t not in bone_of
+                and t not in keep_set and not kids[t]):
+            p = par[t]
+            if p in sim:
+                sib = next((c for c in kids[p] if c != t and c in sim
+                            and math.dist(tree.wpos[t], tree.wpos[c]) < 1e-5), None)
+                if sib is not None:
+                    sp["joints"][-1]["node"] = sib
+    sim, tails, _ = _joint_sets(spring_ext)
     up = lambda x: par[x]                                  # noqa: E731
     roots = [sp["joints"][0]["node"] for sp in spring_ext["springs"]]
     tops = [r for r in roots if _sim_ancestor(up, sim, r) is None]
@@ -66,17 +85,12 @@ def fold(tree, bones, vweights, spring_ext, keep_nodes, log=None):
             sub.add(x)
             stack.extend(kids[x])
     target = {}                                            # 节点 → 并到哪个关节
-    for x in sub - sim - set(keep_nodes):
+    for x in sub - sim - keep_set:
         a = _sim_ancestor(up, sim, x)
         if a is not None:
             target[x] = a
     remove = {x for x in target if x not in tails}
 
-    bone_of = {}
-    for b in range(len(bones)):
-        n = tree.bone_node(b)
-        if n is not None:
-            bone_of.setdefault(n, b)
     bmap = {}
     for b in range(len(bones)):
         n = tree.bone_node(b)

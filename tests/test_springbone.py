@@ -914,5 +914,104 @@ class SpringV0Test(ConvertBase):
         self.assertGreaterEqual(by_root["短裙_0"]["dragForce"], 0.90)
 
 
+class MaskSplitChainTest(ConvertBase):
+    """E7：按 PMX 刚体碰撞掩码边界切分 SpringBone 链（含抽稀保留、与父子重叠解耦及 VRM 0.x 自动合并）。"""
+
+    def test_collision_runs_and_decimate_mask_boundary(self):
+        self.assertEqual(sb._collision_runs([]), [])
+        self.assertEqual(sb._collision_runs([(1,), (1,), (1,)]), [(0, 3)])
+        self.assertEqual(sb._collision_runs([(), (1, 2), (1, 2), (2,)]), [(0, 1), (1, 3), (3, 4)])
+
+        chain_bones = [0, 1, 2, 3]
+        pos = {0: (0.0, 0.0, 0.0), 1: (0.0, -0.04, 0.0), 2: (0.0, -0.08, 0.0), 3: (0.0, -0.18, 0.0)}
+        masks = {0: (), 1: (10,), 2: (10,), 3: (20,)}
+        # 1 距离 0 仅 4 cm (< 12 cm)，因掩码变化必须保留；3 距离尾端仅 2 cm (< 6 cm)，因掩码变化不可被尾端合并
+        kept, segs = sb._decimate_chain(chain_bones, pos, (0.0, -0.20, 0.0), seg_min=0.12, mask_fn=masks.get)
+        self.assertEqual(kept, [0, 1, 3])
+        self.assertEqual(segs, [[0], [1, 2], [3]])
+
+    def test_build_springs_splits_at_collider_mask_boundary_v1_and_v0(self):
+        m = pmxio.read_pmx(self.pmx)
+        B = m["bones"]
+        idx = {b["name"]: i for i, b in enumerate(B)}
+        rbi = {r["name"]: i for i, r in enumerate(m["rigid_bodies"])}
+        hips_i = idx["下半身"]
+        leg_i = idx["左足"]
+
+        # 放一个干净的左腿碰撞体在 group=2（不与裙片静止重叠）与一个静止重叠的胯部碰撞体在 group=3
+        rb_col = dict(m["rigid_bodies"][rbi["髪2"]], mode=0, shape=0, rot=(0.0, 0.0, 0.0), mask=0xFFFF)
+        m["rigid_bodies"].append(dict(rb_col, name="左腿碰撞", name_en="leg_col", bone=leg_i,
+                                      group=2, size=(0.4, 0.0, 0.0), pos=(1.0, 7.0, 0.0)))
+        m["rigid_bodies"].append(dict(rb_col, name="重叠碰撞", name_en="overlap_col", bone=hips_i,
+                                      group=3, size=(1.5, 0.0, 0.0), pos=(1.0, 8.2, -1.2)))
+
+        # 3 节裙摆链：第 0 节掩码屏蔽 group 2（只含重叠碰撞 group 3），第 1/2 节掩码同时允许 group 2 与 group 3
+        b0 = len(B)
+        coords = [(1.0, 9.2, -1.2), (1.0, 8.2, -1.2), (1.0, 7.0, -1.2)]
+        for k, p in enumerate(coords):
+            B.append({
+                "name": "掩码裙_%d" % k, "name_en": "mask_skirt_%d" % k, "pos": p,
+                "parent": hips_i if k == 0 else b0 + k - 1,
+                "layer": 0, "flag": 0x001E, "tail_kind": 0, "tail": (0.0, -1.0, 0.0),
+            })
+            f = synth._box(m, p, 0.15, b0 + k)
+            m["faces"] += f
+            m["materials"].append(dict(m["materials"][1], name="ms_%d" % k, faces=len(f)))
+        rb_tmpl = m["rigid_bodies"][rbi["髪2"]]
+        rb_start = len(m["rigid_bodies"])
+        for k, p in enumerate(coords):
+            mask = (1 << 3) if k == 0 else ((1 << 2) | (1 << 3))
+            m["rigid_bodies"].append(dict(rb_tmpl, name="掩码裙_%d" % k, name_en="mask_skirt_%d" % k,
+                                          bone=b0 + k, group=4, mask=mask, pos=p))
+        j0 = m["joints"][0]
+        m["joints"] += [
+            dict(j0, name="ms_0_1", rb_a=rb_start, rb_b=rb_start + 1),
+            dict(j0, name="ms_1_2", rb_a=rb_start + 1, rb_b=rb_start + 2),
+        ]
+        src = os.path.join(self.tmp, "src", "mask_split.pmx")
+        os.makedirs(os.path.dirname(src), exist_ok=True)
+        pmxio.write_pmx(m, src)
+
+        # VRM 1.0：按掩码切为两段（上游配独立虚拟尾节点，符合 VRM 1.0 禁止跨链重用节点的规范，
+        # 且下游首节点 掩码裙_1 仍直接挂在 掩码裙_0 下）；第 0 段无碰撞体（group 3 重叠被舍弃），
+        # 第 1 段应保留 group 2（不被第 0 段空掩码误过滤），同时跳过上游因重叠舍弃的 group 3
+        out1 = os.path.join(self.tmp, "mask_split_1.vrm")
+        pmx2vrm.convert(src, out1, spec="1.0")
+        self.assertValid(out1)
+        g1 = vrmio.read_glb(out1)[0]
+        ext1 = g1["extensions"]["VRMC_springBone"]
+        by_name = {sp["name"]: sp for sp in ext1["springs"]}
+        self.assertIn("掩码裙_0", by_name)
+        self.assertIn("掩码裙_1", by_name)
+        s0, s1 = by_name["掩码裙_0"], by_name["掩码裙_1"]
+        n0 = s0["joints"][0]["node"]
+        n0_tail = s0["joints"][-1]["node"]
+        n1 = s1["joints"][0]["node"]
+        self.assertNotEqual(n0_tail, n1)
+        self.assertEqual(g1["nodes"][n1]["name"], "掩码裙_1")
+        self.assertIn(n1, g1["nodes"][n0].get("children", []))
+        self.assertIn(n0_tail, g1["nodes"][n0].get("children", []))
+        self.assertEqual(g1["nodes"][n0_tail]["translation"], g1["nodes"][n1]["translation"])
+        self.assertFalse(s0.get("colliderGroups"))
+        self.assertTrue(s1.get("colliderGroups"))
+        cgs = ext1["colliderGroups"]
+        cols = ext1["colliders"]
+        s1_col_nodes = {g1["nodes"][cols[ci]["node"]]["name"]
+                        for cg in s1["colliderGroups"] for ci in cgs[cg]["colliders"]}
+        self.assertIn("左足", s1_col_nodes)
+        self.assertNotIn("下半身", s1_col_nodes)
+
+        # VRM 0.x：同一拓扑链的两段自动合并回 1 个根在 掩码裙_0 的 boneGroup，且清理切分虚拟尾节点
+        out0 = os.path.join(self.tmp, "mask_split_0.vrm")
+        pmx2vrm.convert(src, out0, spec="0.x")
+        self.assertValid(out0)
+        g0 = vrmio.read_glb(out0)[0]
+        roots0 = [g0["nodes"][b]["name"] for grp in g0["extensions"]["VRM"]["secondaryAnimation"]["boneGroups"]
+                  for b in grp["bones"]]
+        self.assertIn("掩码裙_0", roots0)
+        self.assertNotIn("掩码裙_1", roots0)
+        self.assertFalse(any(nd.get("name", "").endswith("_split_tail") for nd in g0["nodes"]))
+
+
 if __name__ == "__main__":
     unittest.main()

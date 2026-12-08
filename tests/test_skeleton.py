@@ -356,6 +356,158 @@ class LegAndAppendAliasTest(ConvertBase):
         self.assertEqual(hm.get("leftEye"), 6)
         self.assertEqual(hm.get("rightEye"), 7)
 
+    def test_cascade_partial_grants(self):
+        """E3a：串联辅助骨逐层正付与同一关节（0.5 + 0.5 → 1.0）累加分配；异源/物理/超 1.0/平移付与安全回退。"""
+        b = _grant_bone
+        def rig(p_rate=0.5, c_rate=0.5):
+            bones = [
+                b("下半身", -1, (0, 10, 0)),
+                b("左足", 0, (1, 10, 0)),
+                b("左ひざ", 1, (1, 6, 0)),
+                b("左足首", 2, (1, 1, 0)),
+                dict(b("左ひざ補助", 1, (1, 6, -0.3)), inherit_rot=(2, p_rate)),
+                dict(b("左すね補助", 4, (1, 5.5, -0.3)), inherit_rot=(2, c_rate)),
+            ]
+            bs = SimpleNamespace(parents=[-1, 0, 1, 2, 1, 4], alias={},
+                                 human_b={"hips": 0, "leftUpperLeg": 1, "leftLowerLeg": 2, "leftFoot": 3},
+                                 ik_follow={})
+            return bones, bs, [], [[(5, 1.0)], [(4, 1.0)], [(2, 1.0)]]
+
+        bones, bs, rbs, w = rig()
+        out = skeleton.split_partial(bones, bs, w, rbs, lambda *_: None)
+        self.assertEqual(out[0], [(2, 1.0)])
+        self.assertEqual(dict(out[1]), {2: 0.5, 4: 0.5})
+
+        for reason in ("other_source", "physics", "over_one", "movement"):
+            bones, bs, rbs, w = rig()
+            if reason == "other_source":
+                bones[4]["inherit_rot"] = (3, 0.5)
+            elif reason == "physics":
+                rbs = [{"bone": 4, "mode": 1}]
+            elif reason == "over_one":
+                bones[4]["inherit_rot"] = (2, 0.8)
+            elif reason == "movement":
+                bones[4]["inherit_mov"] = (2, 0.5)
+            out = skeleton.split_partial(bones, bs, w, rbs, lambda *_: None)
+            self.assertEqual(dict(out[0]), {2: 0.5, 5: 0.5}, reason)
+
+    def test_attach_full_knee_grants(self):
+        """E3b：累计 100% 且下游带物理的膝部辅助骨改挂膝盖，严格门控拒绝非满额/偏远/无物理/人形子骨等情况。"""
+        def fixture():
+            bones = [
+                {"name": n, "pos": p, "parent": par, "inherit_rot": None, "inherit_mov": None}
+                for n, par, p in (
+                    ("下半身", -1, (0, 1.0, 0)),
+                    ("左足", 0, (0.1, 1.0, 0)),
+                    ("左ひざ", 1, (0.1, 0.6, 0)),
+                    ("左足首", 2, (0.1, 0.1, 0)),
+                    ("左ひざD", 1, (0.1, 0.6, 0)),
+                    ("左ひざD1", 1, (0.1, 0.62, 0)),
+                    ("左ひざD2", 5, (0.1, 0.59, 0)),
+                    ("shoe_ribbon", 6, (0.1, 0.15, 0)),
+                    ("kneecap", 5, (0.1, 0.63, 0)),
+                )
+            ]
+            bones[4]["inherit_rot"] = (2, 1.0)
+            bones[5]["inherit_rot"] = (4, 0.55)
+            bones[6]["inherit_rot"] = (4, 0.45)
+            parents = [b["parent"] for b in bones]
+            order, remap = humanoid._topo_bones(parents)
+            bs = SimpleNamespace(
+                parents=parents, alias={4: 2},
+                human_b={"hips": 0, "leftUpperLeg": 1, "leftLowerLeg": 2, "leftFoot": 3},
+                order=order, remap=remap, ik_follow={},
+            )
+            return bones, bs, {5, 6, 7, 8}, [{"bone": 7, "mode": 1}]
+
+        bones, bs, weighted, rbs = fixture()
+        logs = []
+        changed = skeleton.attach_full_knee_grants(bones, bs, weighted, rbs, logs.append)
+        self.assertEqual(changed, {6: 2})
+        self.assertEqual(bs.parents[6], 2)
+        self.assertEqual(bs.parents[5], 1)
+        self.assertEqual(bs.parents[7], 6)
+        self.assertTrue(logs)
+
+        for case in ("sum", "distant", "translation", "physical_self", "no_physics", "wrong_target", "humanoid_child", "unweighted"):
+            bones, bs, weighted, rbs = fixture()
+            if case == "sum":
+                bones[6]["inherit_rot"] = (4, 0.35)
+            elif case == "distant":
+                bones[6]["pos"] = (0.1, 0.3, 0)
+            elif case == "translation":
+                bones[5]["inherit_mov"] = (2, 0.55)
+            elif case == "physical_self":
+                rbs.append({"bone": 6, "mode": 1})
+            elif case == "no_physics":
+                rbs = []
+            elif case == "wrong_target":
+                bones[5]["inherit_rot"] = (3, 0.55)
+                bones[6]["inherit_rot"] = (3, 0.45)
+            elif case == "humanoid_child":
+                bs.parents[3] = 6
+            elif case == "unweighted":
+                weighted.remove(6)
+            self.assertEqual(skeleton.attach_full_knee_grants(bones, bs, weighted, rbs, lambda *_: None), {}, case)
+
+    def test_waist_skirt_reparent_and_weight_remap(self):
+        """E4a：hips 祖先上的「腰」控制骨将其裙摆子骨改挂 hips，并将蒙皮权重迁到 hips。"""
+        b = _grant_bone
+        bones = [
+            b("全ての親", -1, (0, 0, 0)),
+            b("腰", 0, (0, 10, 0)),
+            b("裙子含胯", 1, (0, 9.8, 0)),
+            b("下半身", 2, (0, 9.5, 0)),
+            b("上半身", 1, (0, 11, 0)),
+            b("スカート前1", 1, (0, 9.2, -0.5)),
+            b("アクセサリ", 1, (0, 9.8, 0.5)),
+        ]
+        bs = skeleton.prepare_bones(bones, True, lambda *_: None, weighted={1, 3, 5})
+        self.assertEqual(bs.parents[5], 3)    # 裙摆改挂 hips
+        self.assertEqual(bs.parents[6], 1)    # 非裙摆不动
+        self.assertEqual(bs.parents[2], 1)    # 祖先含 hips 人形骨的裙名骨不误改挂
+
+        w = [[(1, 0.6), (3, 0.4)], [(1, 1.0)], [(5, 1.0)]]
+        logs = []
+        w2 = skeleton.remap_waist_weights(bones, bs, w, logs.append)
+        self.assertEqual(w2[0], [(3, 1.0)])
+        self.assertEqual(w2[1], [(3, 1.0)])
+        self.assertEqual(w2[2], [(5, 1.0)])
+        self.assertEqual(w[0], [(1, 0.6), (3, 0.4)])   # 不原地篡改调用方权重列表
+        self.assertTrue(logs)
+
+    def test_weighted_foot_ik_alias_and_limb_ik_helpers(self):
+        """E4b/E4c：带权重脚踝重合 2-link 足部 IK 并入 Foot；同轴单节肢体跟随 IK 改为层级跟随并供 split_partial 识别。"""
+        b = _grant_bone
+        bones = [
+            b("下半身", -1, (0, 10, 0)),
+            b("左足", 0, (1, 10, 0)),
+            b("左ひざ", 1, (1, 6, 0)),
+            b("左足首", 2, (1, 1, 0)),
+            dict(b("左足ＩＫ", 0, (1, 1, 0)), ik={"target": 3, "links": [{"bone": 2}, {"bone": 1}]}),
+            b("靴飾り", 4, (1, 0.5, -0.5)),
+            # 上臂 + 同轴单节上臂跟随 IK + 偏离控制骨（应忽略）
+            b("上半身", 0, (0, 12, 0)),
+            b("左肩", 6, (1, 14, 0)),
+            b("左腕", 7, (2, 14, 0)),
+            b("左ひじ", 8, (4, 14, 0)),
+            b("左腕IK補助", 7, (2, 14, 0)),
+            b("左腕IK補助先", 10, (4, 14, 0)),
+            dict(b("左腕IK目標", 8, (4, 14, 0)), ik={"target": 11, "links": [{"bone": 10}]}),
+            # 跟着 左腕IK補助 旋转 0.5 的局部辅助骨
+            dict(b("左袖補助", 7, (2.5, 14, 0)), inherit_rot=(10, 0.5)),
+        ]
+        bs = skeleton.prepare_bones(bones, True, lambda *_: None, weighted={1, 2, 3, 4, 8, 10, 13})
+        # E4b: 带权重的 左足ＩＫ 并入 左足首，子骨 靴飾り 改挂 左足首
+        self.assertEqual(bs.alias.get(4), 3)
+        self.assertEqual(bs.parents[5], 3)
+        # E4c: 同轴单节 IK 辅助骨 左腕IK補助 改为挂在 左腕 下，并记入 ik_follow
+        self.assertEqual(bs.parents[10], 8)
+        self.assertEqual(bs.ik_follow.get(10), 8)
+        # E3 + E4c 协同：inherit_rot 指向 左腕IK補助 的局部辅助骨也能经 ik_follow 拆给 左腕
+        w = skeleton.split_partial(bones, bs, [[(13, 1.0)]], [], lambda *_: None)
+        self.assertEqual(dict(w[0]), {8: 0.5, 13: 0.5})
+
 
 class SkeletonHierarchyTest(ConvertBase):
     """下半身/上半身重合下移、chest/upperChest 按层级分配、占位骨与唯一材质名。"""
