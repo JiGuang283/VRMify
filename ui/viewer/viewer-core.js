@@ -73,6 +73,7 @@ export class Viewer {
     this._dirty = true;
     this._boneHover = -1;
     this._rafId = 0;
+    this._compiling = false;
     this._disposed = false;
 
     const r = this.renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -204,6 +205,18 @@ export class Viewer {
     const v = gltf.userData.vrm;
     if (!v) throw new Error('not a VRM file');
     this._setModel(gltf, v, name);
+    // Use KHR_parallel_shader_compile (when supported) so MToon + shadow shaders compile off the
+    // main thread in parallel before the first render tick, avoiding a multi-second synchronous stall.
+    if (typeof this.renderer.compileAsync === 'function') {
+      this._compiling = true;
+      try {
+        await this.renderer.compileAsync(this.scene, this.camera);
+      } finally {
+        this._compiling = false;
+      }
+      if (gen !== this._loadGen) return null;
+      this.markDirty();
+    }
     return this.info;
   }
 
@@ -219,16 +232,15 @@ export class Viewer {
   }
 
   _restBounds(root) {
-    // At rest pose (after resetNormalizedPose + update(0)), glTF POSITION min/max bounding boxes
-    // match skinned rest bounds in O(meshes) instead of CPU-skinning every vertex via Box3.setFromObject.
+    // Compute rest-pose bounds strictly from base POSITION attributes (never g.boundingBox, which
+    // Three.js inflates with all morph target deltas such as wing-fold / hidden accessories).
     root.updateMatrixWorld(true);
     const box = new THREE.Box3(), tmp = new THREE.Box3();
     root.traverse((o) => {
       if (!o.isMesh || !o.geometry) return;
-      const g = o.geometry;
-      if (!g.boundingBox) g.computeBoundingBox();
-      if (g.boundingBox && !g.boundingBox.isEmpty()) {
-        tmp.copy(g.boundingBox).applyMatrix4(o.matrixWorld);
+      const pos = o.geometry.attributes && o.geometry.attributes.position;
+      if (pos && pos.count > 0) {
+        tmp.setFromBufferAttribute(pos).applyMatrix4(o.matrixWorld);
         box.union(tmp);
       }
     });
@@ -850,7 +862,7 @@ export class Viewer {
   // --------------------------------------------------------------- loop --
   _tick() {
     const dt = Math.min(0.1, this.clock.getDelta());
-    if (document.hidden) return;
+    if (document.hidden || this._compiling) return;
     let needRender = this._dirty;
     if (this.vrm && !this.paused) {
       // motion advances on a 60 Hz grid (like the QA harness); physics steps with real time

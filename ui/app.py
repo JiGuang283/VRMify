@@ -472,7 +472,23 @@ def main(argv=None):
                     except Exception as ex:  # noqa: BLE001  旧版 pywebview：只能用按钮添加
                         backend.log("拖放不可用（%s），请用「添加文件」" % ex, "warn")
 
-                webview.start(on_start, gui="edgechromium" if os.name == "nt" else None)
+                start_kw = {"gui": "edgechromium"} if os.name == "nt" else {}
+                if os.name == "nt":
+                    # 持久化 WebView2 缓存目录以保留 ANGLE D3D11 GPU 着色器缓存（静态资源带 no-store 不缓存旧页面）；
+                    # pywebview 默认 private_mode=True 每次重建空临时目录，会导致每次重开程序首次预览重编译 20+ 着色器
+                    vdata = os.environ.get("VRMIFY_DATA")
+                    if vdata:
+                        wv_cache = os.path.join(vdata, "webview_cache")
+                    else:
+                        local_app = os.environ.get("LOCALAPPDATA")
+                        wv_cache = (os.path.join(local_app, "VRMify", "webview_cache")
+                                    if local_app else os.path.join(server.DATA_DIR, "webview_cache"))
+                    try:
+                        os.makedirs(wv_cache, exist_ok=True)
+                        start_kw.update(private_mode=False, storage_path=wv_cache)
+                    except OSError:
+                        pass
+                webview.start(on_start, **start_kw)
             except Exception as ex:  # noqa: BLE001  窗口建不起来或起不来：退回浏览器
                 import traceback
                 backend.window = None
