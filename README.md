@@ -30,8 +30,9 @@
   is no Blender, Unity or add-on chain to set up.
 - **Looks right out of the box.** MToon toon shading built from the PMX toon textures, transparency decided per
   texture, A-pose raised to T-pose, and VRoid-style emotion presets that move brows, eyes and mouth together.
-- **Physics that moves like a native VRM.** PMX rigid bodies become VRM 1.0 SpringBone chains and colliders, with
-  special care for skirts. Models without physics get hair, skirt and ribbon chains from their bone names.
+- **Physics that moves like a native VRM.** PMX rigid bodies become VRM 1.0 SpringBone chains and colliders with
+  dedicated policies for hair, skirts, ribbons, tails/capes, sleeves and accessories, plus stability guardrails against
+  rest sag and jitter. Models without physics get chains from their bone names.
 - **A clean skeleton.** MMD, VRChat, Mixamo and Unity bone names map to the VRM humanoid; append (付与) bones, IK,
   tip and control bones that do nothing in VRM are merged or removed, leaving a VRoid-like hierarchy.
 - **Feed it what model sites hand out.** Drop a zip, 7z or rar as is: models are found inside, props and
@@ -101,8 +102,9 @@ Output: **VRM 1.0** or **VRM 0.x** (both with SpringBone physics), or **PMX** on
 
 - MMD standard bone names (and common English, VRChat, Mixamo and Unity names) map to the VRM humanoid; missing
   required bones get placeholders so the hierarchy stays valid.
-- Append (付与) bones such as 足D are merged into the bones they follow, together with their weights; helper
-  bones that follow a joint partly (knee or elbow helpers) share their weights with the joint.
+- Append (付与) bones such as 足D are merged into the bones they follow, together with their weights (preserving
+  humanoid slots such as eye-limit rigs); helper bones that follow a joint partly (knee or elbow helpers) share their
+  weights with the joint.
 - The log warns when part of the mesh would not follow the joint it follows in MMD, or when a humanoid bone sits
   clearly in the wrong place.
 - Bones that move nothing in VRM — IK, tip bones, operation centres — are removed. With "Remove control bones"
@@ -116,7 +118,8 @@ Output: **VRM 1.0** or **VRM 0.x** (both with SpringBone physics), or **PMX** on
 <summary><b>Materials</b></summary>
 
 - MToon shading: shadow colour and the light/shadow boundary come from the PMX toon textures.
-- Opaque, cutout or transparent is decided from the textures themselves; materials get unique names.
+- Opaque, cutout or transparent is decided from the textures themselves (ignoring global fade-all morphs); permanently
+  invisible `alpha=0` helper materials are pruned automatically, and materials get unique names.
 - Optional texture slimming (smaller size, JPEG for opaque textures) often halves the file.
 </details>
 
@@ -125,7 +128,8 @@ Output: **VRM 1.0** or **VRM 0.x** (both with SpringBone physics), or **PMX** on
 
 - Blink and the vowels (aa / ih / ou / ee / oh) map from MMD, VRoid, VRChat, ARKit and common Chinese names.
 - Emotion presets (happy, angry, sad, relaxed, surprised) combine brow, eye and mouth morphs like VRoid.
-- Material, bone and UV morphs are converted; gaze expressions are added from the eye bones.
+- Material, bone and UV morphs are converted (pose-calibration bone morphs such as T-Pose/A-Pose are skipped); single-eye
+  winks are matched by vertex displacement, and gaze expressions are added from the eye bones.
 - `hideHighlight` (eye highlights off) and `tongue` are added under fixed names — from the model's own morphs, or
   generated from the eye highlight materials.
 </details>
@@ -133,15 +137,17 @@ Output: **VRM 1.0** or **VRM 0.x** (both with SpringBone physics), or **PMX** on
 <details>
 <summary><b>Physics</b></summary>
 
-- PMX rigid bodies and joints become VRM 1.0 SpringBone chains, colliders and collider groups.
-- Skirt chains get colliders placed so the skirt is pushed as one piece instead of splitting; very short chains on
-  arms and legs follow the bone rigidly instead of jittering.
+- PMX rigid bodies and joints become VRM 1.0 SpringBone chains, colliders and collider groups across seven calibrated
+  categories (hair, bust, skirt, ribbon, tail/cape, arm sleeves and leg accessories).
+- Built-in stability guardrails prevent rest sag on long tails/capes, short-segment jitter and collider bounce while
+  keeping sleeve laces, back ribbons and shoelaces moving naturally; skirt chains get normal-shifted leg colliders so
+  the skirt moves as one piece.
 - Models without rigid bodies (FBX and others) get chains for hair, skirts, sleeves, ribbons and tails from their bone
   names.
 </details>
 
-Details and all options: [PMX → VRM](docs/pmx-to-vrm.md), [Other formats → PMX](docs/other-formats.md)
-(in Chinese).
+Details and all options: [PMX → VRM](docs/pmx-to-vrm.md), [Other formats → PMX](docs/other-formats.md),
+[Custom conversion rules](docs/rules.md) (in Chinese).
 
 ## Using the app
 
@@ -171,6 +177,7 @@ is kept).
 ```bash
 python convert/pmx2vrm.py "model.pmx" -o "model.vrm"     # VRM 1.0
 python convert/pmx2vrm.py "model.pmx" --spec 0x          # VRM 0.x
+python convert/pmx2vrm.py "model.pmx" --rules my.json    # with custom JSON rules (advanced; Alt+Shift+R in the app)
 python convert/fbx2pmx.py "model.fbx" -o "model.pmx"     # other formats → PMX, then VRM
 python tools/qa/check_vrm.py "model.vrm"                 # validate a VRM (structure + official schema)
 ```
@@ -247,8 +254,8 @@ unavailable.
 <summary><b>Project layout and development</b></summary>
 
 ```
-convert/   converters: pmx2vrm.py (PMX → VRM) and its stages in vrmconv/, fbx2pmx / uemodel2pmx / psk2pmx /
-           xps2pmx, pipeline.py (the app's conversion flow), vrm_edit.py (Tune)
+convert/   converters: pmx2vrm.py (PMX → VRM) and its stages in vrmconv/, rules/ (built-in JSON rules engine),
+           fbx2pmx / uemodel2pmx / psk2pmx / xps2pmx, pipeline.py (the app's conversion flow), vrm_edit.py (Tune)
 formats/   file formats: pmxio, vrmio (GLB), fbx_reader, uemodelio, pskio, xpsio, archive
 ui/        desktop app: app.py (entry), server.py (backend), web/ (pages), viewer/ (three-vrm preview)
 tests/     unit tests on small generated models (synth.py)

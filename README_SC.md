@@ -29,8 +29,8 @@
 - **一个窗口，不用安装。** 提供 Windows、macOS、Linux 免安装包，转换器本身是纯 Python，不需要配置 Blender、Unity 或插件。
 - **转出来就好看。** 按 PMX 的 toon 贴图生成 MToon 卡通着色，透明按贴图逐张判定，A-pose 自动抬成 T-pose，
   情绪表情像 VRoid 一样眉、眼、嘴一起变。
-- **物理手感接近原生 VRM。** PMX 刚体换算成 VRM 1.0 SpringBone 链和碰撞体，裙摆做了专门处理；
-  没有物理的模型按骨骼名自动补头发、裙摆、飘带。
+- **物理手感接近原生 VRM。** PMX 刚体按头发、裙摆、飘带、尾/披风、袖口与饰品 7 类独立标定成 VRM 1.0 SpringBone，
+  内置防静止下坠与防短节抖动护栏；没有物理的模型按骨骼名自动补链。
 - **干净的骨架。** MMD、VRChat、Mixamo、Unity 的骨名都能对应 VRM humanoid；付与骨合并，IK、末端骨、
   控制骨这类在 VRM 里不起作用的骨去掉，层级和 VRoid 一样。
 - **模型网站下载的包直接用。** zip / 7z / rar 原样拖进来，自动找出里面的模型，跳过道具和只有衣服的模型，
@@ -99,7 +99,8 @@
 
 - MMD 标准骨名（以及常见的英文、VRChat、Mixamo、Unity 骨名）对应 VRM humanoid；缺少的必需骨位补占位骨，
   保证层级合法。
-- 足D 这类付与骨连同权重并入它跟随的骨；膝盖、手肘的辅助骨这类按比例跟随关节的骨，权重按比例分给关节骨。
+- 足D 这类付与骨连同权重并入它跟随的骨（被合并的核心骨如眼骨限位代理会自动传递 humanoid 槽位）；膝盖、手肘的
+  辅助骨这类按比例跟随关节的骨，权重按比例分给关节骨。
 - 有部分网格在 MMD 里跟着关节动、在 VRM 里却不跟，或者 humanoid 骨位置明显不对时，日志里会提示。
 - 在 VRM 里不起作用的骨（IK、末端骨、操作中心）去掉。「精简控制骨」（默认开）再去掉センター、グルーブ 这类
   没有权重的中间骨，层级是 Root > Hips。蒙皮和动作不受影响。
@@ -110,7 +111,7 @@
 <summary><b>材质</b></summary>
 
 - MToon 着色：阴影色和明暗交界从 PMX 的 toon 贴图换算。
-- 不透明、裁剪、半透明按贴图本身判定；材质名保证不重复。
+- 不透明、裁剪、半透明按贴图本身判定（不受全局淡出表情误伤）；初始完全透明且无表情控制的隐藏材质自动裁剪；材质名保证不重复。
 - 可选贴图瘦身（缩小尺寸、不透明贴图存 JPEG），文件通常能小一半。
 </details>
 
@@ -119,7 +120,8 @@
 
 - 眨眼和口型（aa / ih / ou / ee / oh）按 MMD、VRoid、VRChat、ARKit 和常见中文表情名对应。
 - 情绪预设（开心、生气、悲伤、放松、惊讶）像 VRoid 一样组合眉、眼、嘴。
-- 材质表情、骨骼表情、UV 表情都会转换；有眼骨时补视线表情。
+- 材质表情、骨骼表情、UV 表情都会转换（自动跳过 T-Pose / A-Pose 等调姿骨骼表情）；单眼眨眼按顶点位移加权判定，
+  有眼骨时补视线表情。
 - 补充固定名字的 `hideHighlight`（关掉眼睛高光）和 `tongue`（吐舌）：优先用模型自带的表情，没有关闭高光的
   表情时按眼睛高光材质生成。
 </details>
@@ -127,13 +129,13 @@
 <details>
 <summary><b>物理</b></summary>
 
-- PMX 的刚体和关节换算成 VRM 1.0 SpringBone 的链、碰撞体和碰撞组。
-- 裙摆链的碰撞体会调整位置，被腿推开时整片一起动，不会从中间劈开；手臂、腿上很短的链跟着骨骼刚性移动，
-  避免抖动。
+- PMX 的刚体和关节按头发、胸、裙摆、飘带、尾/披风、手臂袖口、腿部饰品 7 类标定换算为 VRM 1.0 SpringBone。
+- 内置静下坠预算、归一化振荡频率封顶、短节缩球与分叉碰撞一致性等护栏，既防尾巴/披风塌陷与短节炸频，又保留袖口花边、
+  背带和鞋带的自然摆动；裙摆碰撞体会按裙片法线调整，避免腿把裙子劈开。
 - 没有刚体的模型（FBX 等）按骨骼名自动补头发、裙摆、袖子、飘带、尾巴的链。
 </details>
 
-更多细节和全部选项：[PMX → VRM](docs/pmx-to-vrm.md)、[其它格式 → PMX](docs/other-formats.md)。
+更多细节和全部选项：[PMX → VRM](docs/pmx-to-vrm.md)、[其它格式 → PMX](docs/other-formats.md)、[自定义转换规则（进阶）](docs/rules.md)。
 
 ## 使用
 
@@ -161,6 +163,7 @@
 ```bash
 python convert/pmx2vrm.py "model.pmx" -o "model.vrm"     # VRM 1.0
 python convert/pmx2vrm.py "model.pmx" --spec 0x          # VRM 0.x
+python convert/pmx2vrm.py "model.pmx" --rules my.json    # 加载自定义 JSON 规则（进阶；界面内按 Alt+Shift+R）
 python convert/fbx2pmx.py "model.fbx" -o "model.pmx"     # 其它格式 → PMX，再转 VRM
 python tools/qa/check_vrm.py "model.vrm"                 # 检查 VRM（结构 + 官方 Schema）
 ```
@@ -231,8 +234,8 @@ python ui/app.py                                # 或双击 VRMify.bat；--brows
 <summary><b>目录结构和开发</b></summary>
 
 ```
-convert/   转换器：pmx2vrm.py（PMX → VRM）及其各阶段 vrmconv/，fbx2pmx / uemodel2pmx / psk2pmx / xps2pmx，
-           pipeline.py（界面的转换流程），vrm_edit.py（调整）
+convert/   转换器：pmx2vrm.py（PMX → VRM）及其各阶段 vrmconv/，rules/（内置 JSON 规则引擎），
+           fbx2pmx / uemodel2pmx / psk2pmx / xps2pmx，pipeline.py（界面的转换流程），vrm_edit.py（调整）
 formats/   文件格式：pmxio、vrmio（GLB）、fbx_reader、uemodelio、pskio、xpsio、archive
 ui/        桌面程序：app.py（入口）、server.py（后端）、web/（页面）、viewer/（three-vrm 预览）
 tests/     单元测试（用 synth.py 生成的小模型）
