@@ -237,6 +237,9 @@ details.sec > summary:hover { color: var(--text); }
 .chain .field { margin: 2px 0 2px 22px; }
 .chain .field > label { width: 40px; color: var(--muted); }
 .chain.off .field { display: none; }
+.batch-physics { background: var(--hover); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; margin: 4px 0 6px; }
+.batch-physics .field { margin: 2px 0; }
+.batch-physics .field > label { width: 58px; color: var(--muted); }
 .chain-list { margin-top: 4px; }
 .tune-foot { display: flex; align-items: center; gap: 6px; padding-top: 8px; border-top: 1px solid var(--line); margin-top: 6px; }
 .tune-foot .muted { flex: 1; color: var(--muted); font-size: 12px; }

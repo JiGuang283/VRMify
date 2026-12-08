@@ -210,7 +210,13 @@ def _append_aliases(bones, parents, eps, loose=0.5, rules=None):
     mmd_map = rules.mmd_to_vrm if rules is not None else MMD_TO_VRM
     n = len(bones)
     alias, near = {}, {}
+    hm0 = _map_humanoid(bones, True, {}, rules=rules)
+    # 保护已映射的躯干/四肢/头颈人形骨，避免同位 FK/IK 控制骨反吞人形骨导致生成占位臂；
+    # 眼骨（左目/右目 → 左目lim/右目lim）保留原有付与传递，由 _map_humanoid 的 alias_human 接管
+    protected = {idx for slot, idx in hm0.items() if slot not in ("leftEye", "rightEye")}
     for i, b in enumerate(bones):
+        if i in protected:
+            continue
         ir = b.get("inherit_rot")
         if not ir:
             continue
@@ -234,7 +240,7 @@ def _append_aliases(bones, parents, eps, loose=0.5, rules=None):
             seen.add(i)
             i = alias[i]
         return i
-    hset = set(_map_humanoid(bones, True, {}, rules=rules).values()) if near else set()
+    hset = set(hm0.values()) if near else set()
 
     def anchor(i):                   # 往上第一根 humanoid 骨（并入的骨按付与親算）
         seen = set()

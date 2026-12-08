@@ -111,6 +111,8 @@ TEMPLATES = {
     "权重：左右对称的 %d 对顶点，右侧主要绑在 %s（%s），左侧却绑在 %s（%s），动作时这部分会变形。可能是模型的权重错误，建议在 PmxEditor 中检查":
         "Weights: in {0} mirrored vertex pairs the right side follows {1} ({2}) but the left follows {3} ({4}), "
         "so this part will deform when moving. Probably a weight mistake in the model; check it in PmxEditor",
+    "面部权重修复：%d 个顶点从远离面部的头发骨改为跟随头部":
+        "Face weights: reassigned {0} vertices from distant hair bones to head",
     "绕序自动判定（手性修正后）：与法线同向 %d 面 / 反向 %d 面 → %s":
         "Winding (after the handedness fix): {0} faces agree with the normals / {1} oppose → {2}",
     "需要反转": "flip",

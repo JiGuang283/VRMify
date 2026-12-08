@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
 """材质与网格单元测试：透明模式/UV覆盖、死alpha=0裁剪、单面描边壳、双层半透明布料、按表情分网格、权重快路。"""
+import copy
 import math
 import os
 import random
 import sys
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -431,6 +433,211 @@ class GroupMeshesAndWeightsTest(TempDirMixin, unittest.TestCase):
             want = [self._reference_weights(v, 6, alias) for v in verts]
             self.assertEqual(mesh.vertex_weights(verts, 6, alias), want, alias)
             self.assertEqual(mesh.vertex_weights(verts, 6, alias, base=base), want, alias)
+
+
+class PhaseA1MaterialsAndMeshTest(ConvertBase):
+    """Phase A1 专项：孤立顶点缩放(E1)、面部远端头发权重修复(E5)、皮肤近不透明/眼部envmap/口腔描边保护(E6)。"""
+
+    def test_orphan_vertices_ignored_for_scale_compact_and_legacy(self):
+        """E1：未被任何三角面引用的离群孤立顶点不污染身高 scale，且 compact/legacy 缩放一致。"""
+        src = synth.build(os.path.join(self.tmp, "orphan_base"), "孤立顶点")
+        m = pmxio.read_pmx(src)
+        base_out = os.path.join(self.tmp, "orphan_clean.vrm")
+        pmx2vrm.convert(src, base_out)
+        g_clean = vrmio.read_glb(base_out)[0]
+
+        orphan = copy.deepcopy(m["vertices"][0])
+        orphan["pos"] = (0.0, 5000.0, 0.0)
+        m["vertices"].append(orphan)
+        pmx_path = os.path.join(self.tmp, "orphan_base", "with_orphan.pmx")
+        pmxio.write_pmx(m, pmx_path)
+
+        out_compact = os.path.join(self.tmp, "orphan_compact.vrm")
+        pmx2vrm.convert(pmx_path, out_compact)
+        g_compact = vrmio.read_glb(out_compact)[0]
+
+        m_legacy = pmxio.read_pmx(pmx_path, compact=False)
+        out_legacy = os.path.join(self.tmp, "orphan_legacy.vrm")
+        pmx2vrm.convert(pmx_path, out_legacy, model=m_legacy)
+        g_legacy = vrmio.read_glb(out_legacy)[0]
+
+        # 节点位置与原无孤立顶点模型保持一致（不被 5000 单位压扁成几毫米）
+        self.assertEqual(g_compact["nodes"], g_clean["nodes"])
+        self.assertEqual(g_legacy["nodes"], g_clean["nodes"])
+
+    def test_repair_face_weights_compact_and_legacy(self):
+        """E5：脸部材质上高于颈骨却误绑低位远端头发骨的顶点归回 head，保留眼/睫毛/发片/共享面，且兼容紧凑顶点。"""
+        src = synth.build(os.path.join(self.tmp, "face_w"), "脸权重")
+        m_disk = pmxio.read_pmx(src)
+        # 构造最小合成模型测试 legacy 与 compact 双路径
+        bones = [
+            {"name": n, "pos": p}
+            for n, p in (
+                ("neck", (0.0, 10.0, 0.0)),
+                ("head", (0.0, 11.0, 0.0)),
+                ("eye", (0.3, 12.0, 0.0)),
+                ("右髪3", (0.0, 1.0, 1.0)),
+                ("local hair", (0.0, 11.0, 1.0)),
+                ("lash", (0.0, 12.0, 0.0)),
+            )
+        ]
+        base_verts = [{"pos": (0.0, 12.0, 0.0), "normal": (0.0, 0.0, -1.0), "uv": (0.0, 0.0),
+                       "wtype": 0, "wbones": [3], "wweights": []} for _ in range(6)]
+        model = {
+            "bones": bones,
+            "vertices": copy.deepcopy(base_verts),
+            "faces": [0, 1, 2, 3, 4, 5],
+            "materials": [{"name": "mat_mod_face", "name_en": "", "faces": 3},
+                          {"name": "hair", "name_en": "", "faces": 3}],
+        }
+        bs = SimpleNamespace(human_b={"neck": 0, "head": 1, "leftEye": 2}, alias={}, parents=[-1, 0, 1, 1, 1, 1])
+        weights = [[(3, 0.4), (2, 0.35), (5, 0.25)], [(3, 1.0)], [(4, 1.0)], [(3, 1.0)], [(3, 1.0)], [(3, 1.0)]]
+        logs = []
+        out = mesh.repair_face_weights(model, bs, weights, logs.append)
+        self.assertEqual(dict(out[0]), {1: 0.4, 2: 0.35, 5: 0.25})
+        self.assertEqual(out[1], [(1, 1.0)])
+        self.assertEqual(out[2:], weights[2:])
+        self.assertTrue(logs)
+
+        # 边界拒绝条件：低于颈骨 / 非头后代 / 脸发共享顶点 / 缺 head
+        for cond in ("below", "unrelated", "shared", "missing_head"):
+            mc = copy.deepcopy(model)
+            bsc = copy.deepcopy(bs)
+            if cond == "below":
+                mc["vertices"][0]["pos"] = (0.0, 9.0, 0.0)
+            elif cond == "unrelated":
+                bsc.parents[3] = -1
+            elif cond == "shared":
+                mc["faces"][3] = 0
+            elif cond == "missing_head":
+                del bsc.human_b["head"]
+            out_c = mesh.repair_face_weights(mc, bsc, weights, lambda *_: None)
+            self.assertEqual(out_c[0], weights[0], cond)
+
+        # 紧凑 VertexTable 路径验证（通过真实 PMX 落盘读回 compact=True）
+        m_disk["bones"].append(copy.deepcopy(m_disk["bones"][0]))
+        head_i = next(i for i, b in enumerate(m_disk["bones"]) if b["name"] == "頭")
+        neck_i = next(i for i, b in enumerate(m_disk["bones"]) if b["name"] == "首")
+        bad_hair_i = len(m_disk["bones"]) - 1
+        m_disk["bones"][bad_hair_i].update(name="後ろ髪3", name_en="", parent=head_i, pos=(0.0, 1.0, 1.0),
+                                           inherit_rot=None, inherit_mov=None)
+        face_mi = next((i for i, mt in enumerate(m_disk["materials"]) if "顔" in mt["name"] or "face" in mt["name"].lower()), 0)
+        m_disk["materials"][face_mi]["name"] = "Face"
+        f0 = sum(mt["faces"] for mt in m_disk["materials"][:face_mi])
+        v0 = m_disk["faces"][f0]
+        m_disk["vertices"][v0]["pos"] = (0.0, m_disk["bones"][head_i]["pos"][1] + 0.5, -0.5)
+        m_disk["vertices"][v0]["wtype"] = 0
+        m_disk["vertices"][v0]["wbones"] = [bad_hair_i]
+        m_disk["vertices"][v0]["wweights"] = []
+        pmx_p = os.path.join(self.tmp, "face_w", "bad_face.pmx")
+        pmxio.write_pmx(m_disk, pmx_p)
+        mc = pmxio.read_pmx(pmx_p, compact=True)
+        ml = pmxio.read_pmx(pmx_p, compact=False)
+        self.assertTrue(getattr(mc["vertices"], "is_compact", False))
+        bs_real = SimpleNamespace(human_b={"head": head_i, "neck": neck_i}, alias={},
+                                  parents=[b["parent"] for b in mc["bones"]])
+        wc = mesh.vertex_weights(mc["vertices"], len(mc["bones"]), {})
+        wl = mesh.vertex_weights(ml["vertices"], len(ml["bones"]), {})
+        rc = mesh.repair_face_weights(mc, bs_real, wc, lambda *_: None)
+        rl = mesh.repair_face_weights(ml, bs_real, wl, lambda *_: None)
+        self.assertEqual(rc, rl)
+        self.assertEqual(rc[v0], [(head_i, 1.0)])
+
+    @unittest.skipUnless(textures.available(), "需要 Pillow")
+    def test_near_opaque_skin_and_morph_guard(self):
+        """E6a：近不透明皮肤（0.98~0.999）无透明贴图且无半透明表情时转 OPAQUE（全隐表情转 MASK），有半透明表情保持 BLEND。"""
+        tmp = self.make_tempdir("vrmify_skin_")
+        from PIL import Image
+        # 1) 全不透明 RGBA PNG；2) 纯 RGB PNG（无 alpha 通道，tex_alpha[idx]=None）；3) 带透明像素 RGBA PNG
+        with open(os.path.join(tmp, "opaque_rgba.png"), "wb") as f:
+            f.write(_png(lambda x, y: 255, size=16))
+        Image.new("RGB", (16, 16), (240, 210, 195)).save(os.path.join(tmp, "opaque_rgb.png"))
+        with open(os.path.join(tmp, "trans_rgba.png"), "wb") as f:
+            f.write(_png(lambda x, y: 0 if x < 8 else 255, size=16))
+
+        def make_mat(name, alpha, tex):
+            return {"name": name, "name_en": "", "diffuse": (1.0, 0.9, 0.85, alpha),
+                    "specular": (0, 0, 0), "spec_pow": 1, "ambient": (0.4, 0.4, 0.4),
+                    "flag": 0, "edge_color": (0, 0, 0, 1), "edge_size": 0.0,
+                    "tex": tex, "sph": -1, "sph_mode": 0, "toon_flag": 0, "toon": -1,
+                    "memo": "", "faces": 3}
+
+        model = {
+            "textures": ["opaque_rgba.png", "opaque_rgb.png", "trans_rgba.png"],
+            "vertices": [{"pos": (0, 0, 0), "normal": (0, 0, -1), "uv": (0.1, 0.1)},
+                         {"pos": (1, 0, 0), "normal": (0, 0, -1), "uv": (0.9, 0.1)},
+                         {"pos": (0, 1, 0), "normal": (0, 0, -1), "uv": (0.1, 0.9)}],
+            "faces": [0, 1, 2] * 6,
+            "bones": [],
+            "materials": [
+                make_mat("肌_RGBA", 0.99, 0),            # 0: 全不透明 RGBA 皮肤 → OPAQUE
+                make_mat("Skin_RGB", 0.99, 1),           # 1: 纯 RGB 皮肤 → OPAQUE
+                make_mat("皮肤_全隐", 0.99, 0),           # 2: 带 alpha→0 表情 → MASK
+                make_mat("皮肤_半隐", 0.99, 0),           # 3: 带 alpha→0.5 表情 → BLEND
+                make_mat("皮肤_透明贴图", 0.99, 2),       # 4: 贴图含透明像素 → BLEND
+                make_mat("肌影", 0.99, 0),               # 5: 名字含「影」排除 → BLEND
+            ],
+            "morphs": [],
+        }
+        # 材质表情格式：(name, name_en, ops)，其中 op = (mat_idx, op_mode, vals_28, rate)
+        op_hide = (2, 0, (1.0, 1.0, 1.0, 0.0) + (1.0,) * 24, 1.0)
+        op_half = (3, 0, (1.0, 1.0, 1.0, 0.5) + (1.0,) * 24, 1.0)
+        flat = [("hide_skin", "", [op_hide]), ("fade_skin", "", [op_half])]
+
+        gb = vrmio.GLBBuilder()
+        mb = materials.MaterialBuilder(model, tmp, gb, True, flat)
+        modes = []
+        alphas = []
+        for mi, mat in enumerate(model["materials"]):
+            idx = mb.make(mi, mat)
+            modes.append(mb.materials[idx]["alphaMode"])
+            alphas.append(mb.materials[idx]["pbrMetallicRoughness"]["baseColorFactor"][3])
+        self.assertEqual(modes, ["OPAQUE", "OPAQUE", "MASK", "BLEND", "BLEND", "BLEND"])
+        self.assertEqual(alphas[0], 1.0)
+        self.assertEqual(alphas[1], 1.0)
+
+    @unittest.skipUnless(textures.available(), "需要 Pillow")
+    def test_eye_envmap_in_toon_slot_fallback(self):
+        """E6b：眼部正方形 envmap/matcap 误放在 toon 槽（上下黑边、中间亮）时回退为无 toon，普通 toon 保留。"""
+        tmp = self.make_tempdir("vrmify_eye_toon_")
+        from PIL import Image
+        # 正方形眼部 envmap：上下边界全黑，中央偏亮
+        im_env = Image.new("RGB", (32, 32), (0, 0, 0))
+        for y in range(10, 22):
+            for x in range(10, 22):
+                im_env.putpixel((x, y), (220, 220, 255))
+        im_env.save(os.path.join(tmp, "eye_envmap.png"))
+        # 普通渐变 toon：上白下粉
+        im_toon = Image.new("RGB", (32, 32), (255, 255, 255))
+        for y in range(16, 32):
+            for x in range(32):
+                im_toon.putpixel((x, y), (220, 180, 180))
+        im_toon.save(os.path.join(tmp, "skin_toon.png"))
+
+        model = {"textures": ["eye_envmap.png", "skin_toon.png"], "vertices": [], "faces": [], "bones": [], "materials": [], "morphs": []}
+        mb = materials.MaterialBuilder(model, tmp, vrmio.GLBBuilder(), True, [])
+        self.assertIsNone(mb.toon_params({"toon_flag": 0, "toon": 0}))
+        tp = mb.toon_params({"toon_flag": 0, "toon": 1})
+        self.assertIsNotNone(tp)
+        self.assertGreater(tp[0][0], 0.95)
+
+    def test_inner_mouth_and_keep_one_sided_outline_protection(self):
+        """E6c：口腔内层识别准确；已识别的单面描边外壳不叠加第二层 MToon 描边。"""
+        for name in ("口内", "口腔", "口", "teeth", "tongue", "inner_mouth", "口裏"):
+            self.assertTrue(materials._is_inner_mouth({"name": name, "name_en": ""}), name)
+        for name in ("顔", "Face", "Hair", "口紅", "袖口"):
+            self.assertFalse(materials._is_inner_mouth({"name": name, "name_en": ""}), name)
+
+        mat = {"name": "outline_shell", "name_en": "", "diffuse": (0.1, 0.1, 0.1, 1.0),
+               "specular": (0, 0, 0), "spec_pow": 1, "ambient": (0.0, 0.0, 0.0),
+               "flag": 0x10, "edge_color": (0, 0, 0, 1), "edge_size": 1.0,
+               "tex": -1, "sph": -1, "sph_mode": 0, "toon_flag": 0, "toon": -1, "memo": "", "faces": 3}
+        model = {"textures": [], "vertices": [], "faces": [], "bones": [], "materials": [mat], "morphs": []}
+        mb = materials.MaterialBuilder(model, self.tmp, vrmio.GLBBuilder(), True, [], outline=True)
+        mb.keep_one_sided = {0: (1.0, 1.0)}
+        gi = mb.make(0, mat)
+        mt = mb.materials[gi]["extensions"]["VRMC_materials_mtoon"]
+        self.assertEqual(mt["outlineWidthMode"], "none")
 
 
 if __name__ == "__main__":

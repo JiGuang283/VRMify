@@ -301,6 +301,61 @@ class LegAndAppendAliasTest(ConvertBase):
         for k in ("lookUp", "lookDown", "lookLeft", "lookRight"):
             self.assertIn(k, ex)
 
+    def test_coincident_arm_control_chain_preserves_humanoid(self):
+        """E2：同位 FK/IK 控制骨驱动映射人形臂骨时，人形骨不被反吞，保持正确槽位与 T-pose。"""
+        b = _grant_bone
+        for side, sign in (("左", 1), ("右", -1)):
+            bones = [
+                b("上半身", -1, (0, 12, 0)),
+                b(side + "肩", 0, (sign, 15, 0)),
+                b(side + "腕f", 1, (2 * sign, 15, 0)),
+                b(side + "ひじf", 2, (4 * sign, 13, 0)),
+                b(side + "腕", 1, (2 * sign, 15, 0), 2),
+                b(side + "ひじ", 4, (4 * sign, 13, 0), 3),
+                b(side + "手首", 5, (6 * sign, 11, 0)),
+            ]
+            bs = skeleton.prepare_bones(bones, True, lambda *a: None, {4, 5, 6})
+            prefix = "left" if sign == 1 else "right"
+            self.assertEqual(bs.human_b[prefix + "UpperArm"], 4)
+            self.assertEqual(bs.human_b[prefix + "LowerArm"], 5)
+            self.assertNotIn(4, bs.alias)
+            self.assertNotIn(5, bs.alias)
+            _, positions, _, _, _ = skeleton.apply_tpose([], bones, bs, [], True, lambda *a: None)
+            for i in (4, 5, 6):
+                self.assertAlmostEqual(positions[i][1], 15.0)
+
+        # 英文人形骨同样受保护
+        en_bones = [
+            b("Spine", -1, (0, 12, 0)),
+            b("LeftArm_FK", 0, (2, 15, 0)),
+            b("LeftArm", 0, (2, 15, 0), 1),
+        ]
+        bs_en = skeleton.prepare_bones(en_bones, True, lambda *a: None, {2})
+        self.assertEqual(bs_en.human_b.get("leftUpperArm"), 2)
+        self.assertNotIn(2, bs_en.alias)
+
+    def test_default_json_extra_en_limb_and_eye_aliases(self):
+        """default.json 补充的 armupper/legfoot 与 EyeBallRoot_Lf/Rt_Joint 在 name 和 name_en 下均可命中。"""
+        b = _grant_bone
+        bones = [
+            b("Hips", -1, (0, 10, 0)),
+            b("L_ArmUpper", 0, (1, 14, 0)),
+            b("L_ArmLower", 1, (2, 14, 0)),
+            b("R_LegUpper", 0, (-1, 9, 0)),
+            b("R_LegLower", 3, (-1, 5, 0)),
+            b("R_LegFoot", 4, (-1, 1, 0)),
+            b("EyeBallRoot_Lf_Joint", 0, (0.3, 16, -0.2)),
+            dict(b("右眼球", 0, (-0.3, 16, -0.2)), name_en="EyeBallRoot_Rt_Joint"),
+        ]
+        hm = humanoid._map_humanoid(bones, True, {})
+        self.assertEqual(hm.get("leftUpperArm"), 1)
+        self.assertEqual(hm.get("leftLowerArm"), 2)
+        self.assertEqual(hm.get("rightUpperLeg"), 3)
+        self.assertEqual(hm.get("rightLowerLeg"), 4)
+        self.assertEqual(hm.get("rightFoot"), 5)
+        self.assertEqual(hm.get("leftEye"), 6)
+        self.assertEqual(hm.get("rightEye"), 7)
+
 
 class SkeletonHierarchyTest(ConvertBase):
     """下半身/上半身重合下移、chest/upperChest 按层级分配、占位骨与唯一材质名。"""

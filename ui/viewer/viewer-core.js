@@ -367,9 +367,13 @@ export class Viewer {
 
   // ------------------------------------------------------------ motion --
   setMotion(m) {
-    if (MOTIONS[m]) {
-      this.motion = m; this.t = 0;
-      if (this.paused && this.vrm) { this._applyMotion(0); this.vrm.update(0); }
+    if (!Object.hasOwn(MOTIONS, m)) return;
+    this.motion = m; this.t = 0;
+    // A pose jump must not retain the previous motion's spring velocities.
+    if (this.vrm) {
+      this._applyMotion(0);
+      this.resetPhysics();
+    } else {
       this.markDirty();
     }
   }
@@ -383,11 +387,19 @@ export class Viewer {
     this.springOn = on;
     if (!this.vrm) return;
     this.vrm.springBoneManager = on ? this.springManager : undefined;
-    if (on && this.springManager) this.springManager.reset();
-    this.markDirty();
+    if (on) this.resetPhysics();
+    else this.markDirty();
   }
   resetPhysics() {
-    if (this.springManager) this.springManager.reset();
+    // Synchronize normalized animation bones before resetting world-space tails,
+    // then rebuild cached world matrices (including non-spring intervening bones)
+    // and reset once more to clear any stale or NaN tail states.
+    if (this.vrm) this.vrm.humanoid.update();
+    if (this.springManager) {
+      this.springManager.reset();
+      if (this.vrm) this.vrm.scene.updateMatrixWorld(true);
+      this.springManager.reset();
+    }
     this.markDirty();
   }
 
@@ -405,16 +417,19 @@ export class Viewer {
   setSpringParams(list) {
     const m = this._joints(), mgr = this.springManager;
     if (!mgr) return;
-    let readded = false;
+    let changed = false;
     for (const p of list) {
       const j = m.get(p.node);
       if (!j) continue;
+      if (j.settings.stiffness !== p.stiffness || j.settings.gravityPower !== p.gravityPower || j.settings.dragForce !== p.dragForce) {
+        changed = true;
+      }
       Object.assign(j.settings, { stiffness: p.stiffness, gravityPower: p.gravityPower, dragForce: p.dragForce });
       if (p.enabled === false && !this._removedJoints.has(j)) { mgr.deleteJoint(j); this._removedJoints.add(j); }
-      else if (p.enabled !== false && this._removedJoints.has(j)) { mgr.addJoint(j); this._removedJoints.delete(j); readded = true; }
+      else if (p.enabled !== false && this._removedJoints.has(j)) { mgr.addJoint(j); this._removedJoints.delete(j); changed = true; }
     }
-    if (readded) mgr.reset();
-    this.markDirty();
+    if (changed) this.resetPhysics();
+    else this.markDirty();
   }
 
   _applyMotion(f) {

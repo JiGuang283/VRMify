@@ -833,6 +833,42 @@ class PskUemodelXpsEndToEndTest(ConvertBase):
         for rel in ("模型/莱亚_祈星.txt", "café/测试.txt", "普通/legacy_旧包.txt"):
             self.assertTrue(os.path.isfile(os.path.join(dest, *rel.split("/"))), rel)
 
+    def test_zip_cp932_backslash_trailing_byte_0x5c(self):
+        """E8：CP932 尾字节为 0x5C（如 表 / ソ / 能）时通过 orig_filename 还原原始字节，不被 \\→/ 破坏。"""
+        z = os.path.join(self.tmp, "cp932_5c.zip")
+        entries = [
+            (r"表情\表.pmx".encode("cp932"), b"pmx1"),
+            ("ソ.txt".encode("cp932"), b"txt1"),
+            ("能力/能.txt".encode("cp932"), b"txt2"),
+        ]
+        # 确认测试样本确实包含 0x5C 尾字节
+        self.assertIn(0x5C, "表".encode("cp932"))
+        self.assertIn(0x5C, "ソ".encode("cp932"))
+        local_parts, cd_parts = [], []
+        offset = 0
+        for raw_name, payload in entries:
+            crc = zlib.crc32(payload) & 0xFFFFFFFF
+            lfh = struct.pack("<IHHHHHIIIHH", 0x04034B50, 20, 0, 0, 0, 0,
+                              crc, len(payload), len(payload), len(raw_name), 0) + raw_name
+            local_parts.append(lfh + payload)
+            cdh = struct.pack("<IHHHHHHIIIHHHHHII", 0x02014B50, 20, 20, 0, 0, 0, 0,
+                              crc, len(payload), len(payload), len(raw_name), 0, 0, 0, 0, 0, offset) + raw_name
+            cd_parts.append(cdh)
+            offset += len(lfh) + len(payload)
+        cd = b"".join(cd_parts)
+        eocd = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, len(entries), len(entries), len(cd), offset, 0)
+        with open(z, "wb") as f:
+            f.write(b"".join(local_parts) + cd + eocd)
+
+        with zipfile.ZipFile(z) as zf:
+            names = [cands[0] for _, cands in pipeline.zip_members(zf)]
+        self.assertEqual(names, ["表情/表.pmx", "ソ.txt", "能力/能.txt"])
+
+        dest = os.path.join(self.tmp, "cp932_5c_out")
+        self.assertEqual(pipeline.extract_zip(z, dest), 3)
+        for rel in ("表情/表.pmx", "ソ.txt", "能力/能.txt"):
+            self.assertTrue(os.path.isfile(os.path.join(dest, *rel.split("/"))), rel)
+
 
 if __name__ == "__main__":
     unittest.main()

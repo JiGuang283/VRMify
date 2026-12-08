@@ -3,6 +3,7 @@
 import array
 import heapq
 import math
+import re
 import struct
 import sys
 
@@ -513,6 +514,78 @@ def vertex_weights(verts, nb, alias, base=None):
                 app(_weights_of(v, nb, alias))
         return out
     return [_weights_of(v, nb, alias) for v in verts]
+
+
+_FACE_MAT_RE = re.compile(
+    r"(?:^|[^a-z])(?:face|brow|eyelash|eyelid)(?:[^a-z]|$)|顔|眉|まつげ|睫|脸|面部", re.I)
+_HAIR_BONE_RE = re.compile(r"hair|髪|髮|发", re.I)
+
+
+def repair_face_weights(model, bs, weights, log=None):
+    """修复脸部材质上误绑到远端低位头发骨的顶点权重（归回 head）。
+
+    仅针对同时满足以下条件的顶点：
+      * 仅属于脸/眉/睫毛材质（不与头发或身体材质共享顶点）；
+      * 静止 Y 坐标高于颈骨；
+      * 绑在映射 head 的头发后代骨上，且该头发骨枢轴显著低于颈骨。
+    保留眼/睫毛骨、正常发片和局部面部控制骨。兼容紧凑 VertexTable 与列表顶点。
+    """
+    bones = model["bones"]
+    head, neck = bs.human_b.get("head"), bs.human_b.get("neck")
+    if head is None or neck is None:
+        return weights
+    neck_y = bones[neck]["pos"][1]
+    margin = max(math.dist(bones[head]["pos"], bones[neck]["pos"]) * 0.5, 1e-6)
+    human_vals = set(bs.human_b.values())
+    bad = set()
+    nb = len(bones)
+    for i, bone in enumerate(bones):
+        if i in human_vals or i in bs.alias or bone["pos"][1] >= neck_y - margin:
+            continue
+        if not _HAIR_BONE_RE.search(bone.get("name") or ""):
+            continue
+        anc, seen = i, set()
+        while 0 <= anc < nb and anc not in seen:
+            if anc == head:
+                bad.add(i)
+                break
+            seen.add(anc)
+            anc = bs.parents[anc]
+    if not bad:
+        return weights
+    faces = model["faces"]
+    facial, other, offset = set(), set(), 0
+    for mat in model["materials"]:
+        ids = faces[offset:offset + mat["faces"]]
+        offset += mat["faces"]
+        name = (mat.get("name") or "") + " " + (mat.get("name_en") or "")
+        (facial if _FACE_MAT_RE.search(name) else other).update(ids)
+    candidates = facial - other
+    if not candidates:
+        return weights
+    verts = model["vertices"]
+    nvert = len(verts)
+    compact = getattr(verts, "is_compact", False)
+    pnu = verts.pnu if compact else None
+    out = None
+    changed = 0
+    for i in candidates:
+        if not (0 <= i < nvert):
+            continue
+        vy = pnu[i * 8 + 1] if compact else verts[i]["pos"][1]
+        if vy < neck_y or not any(b in bad and w > 0.0 for b, w in weights[i]):
+            continue
+        if out is None:
+            out = list(weights)
+        merged = {}
+        for b, w in weights[i]:
+            dst = head if b in bad else b
+            merged[dst] = merged.get(dst, 0.0) + w
+        out[i] = sorted(merged.items(), key=lambda x: -x[1])
+        changed += 1
+    if changed and log:
+        log("面部权重修复：%d 个顶点从远离面部的头发骨改为跟随头部" % changed)
+    return out if out is not None else weights
 
 
 LIMB_PART = {"Shoulder": "肩", "UpperArm": "上臂", "LowerArm": "前臂", "Hand": "手",

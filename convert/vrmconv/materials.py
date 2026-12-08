@@ -7,10 +7,26 @@
 import io
 import math
 import os
+import re
 
 from formats import imgio, vrmio
 
 ALPHA_GRID = 1024     # 统计 UV 覆盖区域的透明度时，贴图 alpha 缩到的最长边（像素）
+_SKIN_MAT_RE = re.compile(r"(?<![a-z])skin(?![a-z])|皮肤|皮膚|肌", re.I)
+_SKIN_TRANS_EXCL_RE = re.compile(r"transparent|shadow|透|影", re.I)
+_EYE_ENVMAP_RE = re.compile(r"env(?:ironment)?[_ -]?map|matcap|sphere", re.I)
+_EYE_NAME_RE = re.compile(r"eye|瞳|眼", re.I)
+_INNER_MOUTH_RE = re.compile(r"口内|口腔|口中|口[^ ]*(?:裏|背面)|inner.?mouth|mouth.?inside", re.I)
+_INNER_MOUTH_EXACT_RE = re.compile(r"口|mouth|teeth|tongue|歯|牙|舌", re.I)
+
+
+def _is_inner_mouth(mat):
+    """识别口腔内层/牙齿/舌头材质，防止自动新增描边将黑壳胀出嘴唇。"""
+    n1 = (mat.get("name") or "").strip()
+    n2 = (mat.get("name_en") or "").strip()
+    if _INNER_MOUTH_RE.search(n1 + " " + n2):
+        return True
+    return any(_INNER_MOUTH_EXACT_RE.fullmatch(s) for s in (n1, n2) if s)
 
 
 def _alpha_grid_channel(a, resample):
@@ -89,8 +105,8 @@ def _toon_column(rows, w, h):
             for y in range(h)]
 
 
-def _toon_column_bytes(data, max_pixels=4 << 20):
-    """贴图字节 → toon 垂直采样列（与 _toon_column 数值一致）。
+def _toon_column_info(data, max_pixels=4 << 20):
+    """贴图字节 → (w, h, toon 垂直采样列)（与 _toon_column 数值一致）。
     装了 Pillow 时直接从 RGB 字节抽样 5 列，免构造 w×h 个逐像素元组。"""
     if not data:
         return None
@@ -121,11 +137,17 @@ def _toon_column_bytes(data, max_pixels=4 << 20):
                     g += raw[p + 1]
                     b += raw[p + 2]
                 out.append((r / denom, g / denom, b / denom))
-            return out
+            return w, h, out
         except Exception:  # noqa: BLE001
             pass
     img = vrmio.decode_rgba(data, max_pixels=max_pixels)
-    return _toon_column(img[2], img[0], img[1]) if img else None
+    return (img[0], img[1], _toon_column(img[2], img[0], img[1])) if img else None
+
+
+def _toon_column_bytes(data, max_pixels=4 << 20):
+    """贴图字节 → toon 垂直采样列（与 _toon_column 数值一致）。"""
+    info = _toon_column_info(data, max_pixels=max_pixels)
+    return info[2] if info else None
 
 
 def _toon_shading(col):
@@ -861,8 +883,19 @@ class MaterialBuilder:
         if not path:
             return None
         with open(path, "rb") as f:
-            col = _toon_column_bytes(f.read())
-        return _toon_shading(col) if col else None
+            info = _toon_column_info(f.read())
+        if not info:
+            return None
+        w, h, col = info
+        r = _toon_shading(col)
+        # 部分 MME 模型把眼部反射图（envmap/matcap/sphere）误放进 toon 槽：
+        # 正方形贴图四周为黑边、中央有高光，按 toon 取上下两端会乘出全黑眼睛，回退为无 toon
+        name = os.path.basename(path).lower()
+        if (r and w == h and _EYE_ENVMAP_RE.search(name) and _EYE_NAME_RE.search(name)
+                and max(r[0]) < 0.01 and max(r[1]) < 0.01
+                and any(max(rgb) > 0.1 for rgb in col)):
+            return None
+        return r
 
     def _has_tex_path(self, idx):
         """贴图槽是否有非空路径（或调用方直传路径）；PMX 的空字符串占位槽视同无贴图。"""
@@ -1021,6 +1054,20 @@ class MaterialBuilder:
         """
         da = mat["diffuse"][3]
         morph_reveal = da <= 0.001 and self.morph_max_alpha.get(mi_, 0.0) > 0.5
+        if 0.98 <= da < 0.999:
+            skin_name = (mat.get("name") or "") + " " + (mat.get("name_en") or "")
+            morph_alpha = self.morph_min_alpha.get(mi_, 1.0)
+            if ((morph_alpha <= 0.001 or morph_alpha >= da - 1e-6)
+                    and _SKIN_MAT_RE.search(skin_name)
+                    and not _SKIN_TRANS_EXCL_RE.search(skin_name)):
+                st = self.used_alpha(mi_, mat)
+                if self._see_through(self.tex_alpha.get(mat["tex"])) and not self._see_through(st):
+                    self.alpha_by_uv += 1
+                # 近不透明皮肤（如 0.99）常仅用于 MMD 绘制排序；在 VRM 走 BLEND 会关深度写引发穿帮。
+                # 贴图已加载且无透明像素、且无半透明过渡材质表情时转为 OPAQUE（有隐藏表情则 MASK）
+                if mat["tex"] in self.tex_alpha and (st is None or (st[0] > 0 and st[1] == 0)):
+                    return "MASK" if morph_alpha <= 0.001 else "OPAQUE"
+            return "BLEND"
         if da < 0.999 and not morph_reveal:
             return "BLEND"
         st = self.used_alpha(mi_, mat)
@@ -1050,6 +1097,8 @@ class MaterialBuilder:
         # 几乎看不出来，星铁、鸣潮的脸又白又平；原生 VRoid 皮肤的阴影是粉色的
         diff, shade, shift, toony = self.lit_shade(mat, _mmd_color(mat["diffuse"], mat["ambient"]))
         mode = self.alpha_mode(mi_, mat)
+        if mode == "OPAQUE":
+            diff[3] = 1.0
         double = bool(mat["flag"] & 0x01) or (self.force_double_sided and mi_ not in self.keep_one_sided)
         # 加算球面贴图（sph_mode 2）≈ MToon 的 matcap（同样是加算）；
         # 乘算（1）没有对应项，跳过
@@ -1062,7 +1111,10 @@ class MaterialBuilder:
         if mode == "BLEND":         # 半透明按 PMX 材质顺序排绘制顺序
             rq = min(9, self.blend_rank)
             self.blend_rank += 1
-        edge = self.outline and bool(mat["flag"] & 0x10) and mat["edge_size"] > 0
+        authored_edge = bool(mat["flag"] & 0x10)
+        edge = (self.outline and authored_edge and mat["edge_size"] > 0
+                and mi_ not in self.keep_one_sided
+                and not (_is_inner_mouth(mat) and not authored_edge))
         # 材质名在模型内唯一：有的程序按材质名找材质，
         # PMX 允许重名，重名时只会找到第一个
         name = mat["name"] or ("mat%d" % mi_)

@@ -125,13 +125,13 @@ def _decodings(raw, first):
     for r in tries:
         for enc in (first, "gbk", "cp932", "utf-8"):
             try:
-                name = r.decode(enc)
+                name = r.decode(enc).replace("\\", "/")
             except UnicodeDecodeError:
                 continue
             if name not in out:
                 out.append(name)
     if not out:
-        return [raw.decode(first, "replace")]
+        return [raw.decode(first, "replace").replace("\\", "/")]
 
     def common(n):
         k = 0
@@ -191,14 +191,20 @@ def zip_members(zf):
             # Python 3.12+ 已通过 0x7075 将 i.filename 解为 UTF-8（含落在 cp437 内的拉丁字符如 café）
             resolved[key] = i.filename
             continue
+        orig = getattr(i, "orig_filename", i.filename)
+        if i.filename != orig.replace("\\", "/"):
+            # 若差异不止是 \ → / 规范化（如调用方显式传了 metadata_encoding），直接保留 filename
+            resolved[key] = i.filename
+            continue
         try:
-            raw = i.filename.encode("cp437")
+            # 从 orig_filename 还原原始字节，避免 CP932 尾字节 0x5C（如 表 / ソ / 能）被 \ → / 破坏
+            raw = orig.encode("cp437")
         except UnicodeEncodeError:
             # 标准库已将文件名解为非 cp437 Unicode，直接保留
             resolved[key] = i.filename
             continue
         if up is not None and (zlib.crc32(raw) & 0xFFFFFFFF) == up[0]:
-            # Python 3.11 及更早版本未解码 0x7075：CRC32 匹配时直接采用无损 UTF-8 名
+            # Python 3.11 及更早版本未解码 0x7075：CRC32 匹配原始字节时直接采用无损 UTF-8 名
             resolved[key] = up[1]
             continue
         raw_bytes[key] = raw

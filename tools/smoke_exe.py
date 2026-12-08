@@ -36,7 +36,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 APP = "VRMify"
 STATIC = ["/", "/app.css", "/icon.png", "/app.js", "/core.js", "/files.js", "/options.js", "/run.js",
-          "/preview.js", "/tune.js", "/layout.js", "/rules.js", "/thumbs.js", "/i18n.js",
+          "/preview.js", "/tune.js", "/spring-batch.js", "/layout.js", "/rules.js", "/thumbs.js", "/i18n.js",
           "/viewer/viewer-core.js", "/viewer/vendor/three/three.module.min.js",
           "/viewer/vendor/three-vrm/three-vrm.module.min.js"]
 

@@ -4,6 +4,7 @@
 // switching to another file, so edits aren't lost when "Save" is forgotten.
 import { $, S, api, clone, errText, esc, num, presetLabel, t, toast } from './core.js';
 import { loadModel, modelUrl, showPanel, viewer } from './preview.js';
+import { batchTargets, setBatchValue } from './spring-batch.js';
 
 export const T = {
   fid: null, info: null, edits: {}, dirty: false,
@@ -230,11 +231,49 @@ function renderPhysics(sec) {
   const flt = document.createElement('div'); flt.className = 'field';
   flt.innerHTML = `<input class="input" placeholder="${esc(t('filter'))}" aria-label="${esc(t('filter'))}">`;
   const list = document.createElement('div'); list.className = 'chain-list';
-  chains.append(flt, list);
+  const batch = document.createElement('div'); batch.className = 'batch-physics';
+  const batchCount = hint('');
+  const targets = () => batchTargets(T.info.springs, sp.chains, flt.querySelector('input').value);
+  const controls = {};
+  const syncBatch = () => {
+    const selected = targets();
+    batchCount.textContent = t('batchChains', { n: selected.length });
+    for (const [key, field] of Object.entries(controls)) {
+      const fallback = key === 'stiffness' ? 1 : 0;
+      const values = selected.map((c) => num((sp.chains[c.key] || {})[key], fallback));
+      const mixed = values.some((v) => v !== values[0]);
+      const value = values.length && !mixed ? values[0] : fallback;
+      const inp = field.querySelector('input');
+      inp.value = value;
+      inp.disabled = !selected.length;
+      field.querySelector('output').textContent = mixed ? t('batchMixed') : (key === 'stiffness' ? fmtMul : fmtAdd)(value);
+    }
+  };
+  for (const key of ['stiffness', 'gravity']) {
+    const isStiff = key === 'stiffness', fmt = isStiff ? fmtMul : fmtAdd;
+    controls[key] = slider(t(isStiff ? 'batchStiff' : 'batchGrav'), isStiff ? 1 : 0,
+      isStiff ? 0.2 : 0, isStiff ? 3 : 1, isStiff ? 0.05 : 0.02, (v) => {
+        const selected = targets();
+        if (!selected.length) return;
+        setBatchValue(sp.chains, selected, key, v);
+        const keySet = new Set(selected.map((c) => c.key));
+        for (const row of list.children) {
+          if (!keySet.has(row.dataset.key)) continue;
+          const field = row.querySelector(`[data-param="${key}"]`);
+          if (!field) continue;
+          field.querySelector('input').value = v;
+          field.querySelector('output').textContent = fmt(v);
+        }
+        syncBatch(); live();
+      }, fmt);
+  }
+  batch.append(batchCount, controls.stiffness, controls.gravity, hint(t('batchHint')));
+  chains.append(flt, batch, list);
   for (const c of T.info.springs) {
     const e = sp.chains[c.key] || {};
     const get = () => (sp.chains[c.key] = sp.chains[c.key] || {});
-    const row = document.createElement('div'); row.className = 'chain' + (e.off ? ' off' : ''); row.dataset.name = c.name.toLowerCase();
+    const row = document.createElement('div'); row.className = 'chain' + (e.off ? ' off' : '');
+    row.dataset.name = c.name.toLowerCase(); row.dataset.key = c.key;
     const nodes = c.joints.map((j) => j.node);
     row.classList.toggle('pinned', !!pinned && pinned.fid === T.fid && pinned.key === c.key);
     const head = document.createElement('div'); head.className = 'chain-head';
@@ -252,19 +291,25 @@ function renderPhysics(sec) {
     aim.onclick = () => viewer.focusChain(nodes);
     const sw = document.createElement('label'); sw.className = 'switch';
     sw.innerHTML = `<input type="checkbox" ${e.off ? '' : 'checked'}><span title="${esc(c.name)}">${esc(c.name)} · ${c.joints.length}</span>`;
-    sw.querySelector('input').addEventListener('change', (ev) => { get().off = !ev.target.checked; row.classList.toggle('off', !ev.target.checked); live(); });
+    sw.querySelector('input').addEventListener('change', (ev) => {
+      get().off = !ev.target.checked; row.classList.toggle('off', !ev.target.checked); syncBatch(); live();
+    });
     head.append(sw, pin, aim);
-    row.append(head,
-      slider(t('stiffMul'), num(e.stiffness, 1), 0.2, 3, 0.05, (v) => { get().stiffness = v; live(); }, fmtMul),
-      slider(t('gravAdd'), num(e.gravity, 0), 0, 1, 0.02, (v) => { get().gravity = v; live(); }, fmtAdd));
+    const stiffField = slider(t('stiffMul'), num(e.stiffness, 1), 0.2, 3, 0.05, (v) => { get().stiffness = v; syncBatch(); live(); }, fmtMul);
+    stiffField.dataset.param = 'stiffness';
+    const gravField = slider(t('gravAdd'), num(e.gravity, 0), 0, 1, 0.02, (v) => { get().gravity = v; syncBatch(); live(); }, fmtAdd);
+    gravField.dataset.param = 'gravity';
+    row.append(head, stiffField, gravField);
     // hovering a chain shows it in the preview (joints, hit radius, its colliders)
     row.addEventListener('pointerenter', () => viewer.highlightChain(nodes));
     row.addEventListener('pointerleave', () => viewer.highlightChain(pinnedNodes()));
     list.append(row);
   }
+  syncBatch();
   flt.querySelector('input').addEventListener('input', (ev) => {
     const q = ev.target.value.trim().toLowerCase();
     for (const r of list.children) r.style.display = !q || r.dataset.name.includes(q) ? '' : 'none';
+    syncBatch();
   });
 }
 

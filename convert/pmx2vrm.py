@@ -20,6 +20,7 @@ VRM 1.0      正面 +Z，角色左手侧 +X，Y 向上
     python pmx2vrm.py model.pmx --spec 0x --title "名字" --author "作者"
 """
 import argparse
+import math
 import os
 import sys
 
@@ -105,15 +106,32 @@ def convert(pmx_path, vrm_path, spec="1.0", scale_mode="auto",
 
     # ---- 缩放
     if scale_mode in ("auto", "mmd", None, ""):
+        # 孤立顶点不会被渲染；部分 PMX 残留删除几何体的极远顶点，不能把角色缩成几厘米
+        nvert = len(verts)
+        used = {i for i in faces if 0 <= i < nvert}
         if getattr(verts, "is_compact", False):
-            if verts.count:
+            if nvert and (not used or len(used) == nvert):
                 ys = verts.pnu[1::8]
                 height = max(ys) - min(ys)
+            elif used:
+                pnu = verts.pnu
+                ymin = math.inf
+                ymax = -math.inf
+                for i in used:
+                    y = pnu[i * 8 + 1]
+                    if y < ymin:
+                        ymin = y
+                    if y > ymax:
+                        ymax = y
+                height = ymax - ymin
             else:
                 height = 0.0
         else:
-            ys = [v["pos"][1] for v in verts] or [0.0]
-            height = max(ys) - min(ys)
+            if used and len(used) < nvert:
+                ys = [verts[i]["pos"][1] for i in used]
+            else:
+                ys = [v["pos"][1] for v in verts]
+            height = (max(ys) - min(ys)) if ys else 0.0
         scale = (1.6 / height) if height > 1e-6 else 0.08
     else:
         scale = float(scale_mode)
@@ -157,6 +175,7 @@ def convert(pmx_path, vrm_path, spec="1.0", scale_mode="auto",
     bs = skeleton.prepare_bones(bones, is1, _log,
                                 weighted={b for wl in raw_weights for b, w in wl if w > 0}, rules=rs)
     vweights = mesh.vertex_weights(verts, len(bones), bs.alias, base=raw_weights)
+    vweights = mesh.repair_face_weights(model, bs, vweights, _log)
     for n, rb, rp, lb, lp in mesh.mirror_mismatches(verts, raw_weights, vweights, bs.human_b):
         _log("权重：左右对称的 %d 对顶点，右侧主要绑在 %s（%s），左侧却绑在 %s（%s），"
              "动作时这部分会变形。可能是模型的权重错误，建议在 PmxEditor 中检查"
