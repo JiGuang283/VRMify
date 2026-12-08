@@ -18,9 +18,8 @@ is_linux = sys.platform.startswith('linux')
 app_name = 'VRMify'
 icon_file = 'ui/icon.ico' if is_win else ('ui/icon.icns' if is_mac else None)      # 由 tools/make_icon.py 生成
 
-# Windows 目标架构（与 ui/app.py 一致），用于剔除 pywebview / clr_loader 附带的异架构 DLL
+# Windows 目标架构（与 ui/app.py 一致），用于剔除 clr_loader 附带的异架构 DLL
 _win_plat = sysconfig.get_platform() if is_win else ''
-_wv2_arch = {'win-amd64': 'win-x64', 'win-arm64': 'win-arm64'}.get(_win_plat, 'win-x86')
 _clr_arch = {'win-amd64': 'amd64', 'win-arm64': 'arm64'}.get(_win_plat, 'x86')
 
 # ---- 打包瘦身排除表（不削减转换/预览功能，禁用 UPX 防杀软误报）
@@ -143,10 +142,10 @@ def _keep_bundled_item(entry):
         # Windows 10/11 原生内置 UCRT，剔除 Windows Kits 误收集的转发 DLL（保留 vcruntime140*.dll）
         if base == 'ucrtbase.dll' or base.startswith('api-ms-win-'):
             return False
-        # 强制使用 Edge WebView2，不需要遗留 IE/MSHTML 互操作 DLL
+        # 强制使用 Edge WebView2，不需要遗留 IE/MSHTML 互操作 DLL；
+        # 注意：pywebview edgechromium.py 导入时会无条件遍历 ('win-arm64', 'win-x64', 'win-x86')
+        # 调 interop_dll_path()，任一目录缺失即抛 FileNotFoundError，必须完整保留 3 个 runtimes 目录
         if base in ('webbrowserinterop.x86.dll', 'webbrowserinterop.x64.dll'):
-            return False
-        if norm.startswith('webview/lib/runtimes/') and not norm.startswith(f'webview/lib/runtimes/{_wv2_arch}/'):
             return False
         if norm.startswith('clr_loader/ffi/dlls/') and not norm.startswith(f'clr_loader/ffi/dlls/{_clr_arch}/'):
             return False

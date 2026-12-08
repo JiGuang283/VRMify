@@ -51,18 +51,25 @@ def make_inputs(folder):
     from formats import fbxout, pmxio
     from tests import _synth_formats, synth
 
-    # PMX：额外塞入 BMP 与 TGA 贴图，供 tex_max + tex_jpeg 验证瘦身后的 Pillow 插件白名单
+    # PMX：额外塞入 160×160 BMP 与 TGA 贴图（> tex_max=128），供 tex_max + tex_jpeg 验证瘦身后的 Pillow 插件白名单
     pmx = synth.build(os.path.join(folder, "pmx"), "合成")
     pmx_dir = os.path.dirname(pmx)
     m = pmxio.read_pmx(pmx)
-    w, h = 8, 8
-    bmp_px = bytes([180, 140, 110, 255]) * (w * h)
+    w, h = 160, 160
+    bmp_px = bytearray(w * h * 4)
+    tga_px = bytearray(w * h * 3)
+    for y in range(h):
+        for x in range(w):
+            o4 = (y * w + x) * 4
+            bmp_px[o4:o4 + 4] = bytes(((x * 2) & 255, (y * 2) & 255, ((x + y) * 3) & 255, 255))
+            o3 = (y * w + x) * 3
+            tga_px[o3:o3 + 3] = bytes((((x * 3) ^ y) & 255, (y * 2) & 255, (x * 2) & 255))
     bmp_hdr = struct.pack("<IiiHHIIiiII", 40, w, -h, 1, 32, 0, len(bmp_px), 0, 0, 0, 0)
     with open(os.path.join(pmx_dir, "tex", "skin.bmp"), "wb") as f:
         f.write(b"BM" + struct.pack("<IHHI", 14 + len(bmp_hdr) + len(bmp_px), 0, 0, 14 + len(bmp_hdr)) + bmp_hdr + bmp_px)
     tga_hdr = struct.pack("<BBBHHBHHHHBB", 0, 0, 2, 0, 0, 0, 0, 0, w, h, 24, 0x20)
     with open(os.path.join(pmx_dir, "tex", "cloth.tga"), "wb") as f:
-        f.write(tga_hdr + bytes([150, 160, 200]) * (w * h))
+        f.write(tga_hdr + tga_px)
     m["textures"].extend(["tex/skin.bmp", "tex/cloth.tga"])
     if len(m["materials"]) >= 2:
         m["materials"][0]["tex"] = len(m["textures"]) - 2
@@ -174,6 +181,17 @@ def run(exe, inputs, tmp, report, timeout):
     from tools.qa import check_vrm
     from ui.version import __version__
 
+    if sys.platform.startswith("win"):
+        # pywebview edgechromium.py 导入时会无条件调用 interop_dll_path(arch) 遍历 3 个架构目录
+        rt_root = os.path.join(os.path.dirname(exe), "_internal", "webview", "lib", "runtimes")
+        missing_rt = [
+            arch for arch in ("win-arm64", "win-x64", "win-x86")
+            if not os.path.isfile(os.path.join(rt_root, arch, "native", "WebView2Loader.dll"))
+        ]
+        if missing_rt:
+            raise Failed("Windows 打包缺失 WebView2 runtimes 目录（独立窗口会启动失败）：%s" % ", ".join(missing_rt))
+        report("Windows WebView2 全部 3 个架构加载器目录完整")
+
     port = free_port()
     env = dict(os.environ, VRMIFY_DATA=os.path.join(tmp, "data"))
     out_log = open(os.path.join(tmp, "exe.log"), "wb")
@@ -263,10 +281,10 @@ def run(exe, inputs, tmp, report, timeout):
         report("转换 %.1f 秒：成功 %s、失败 %s" % (time.time() - t0, finished.get("done"), finished.get("failed")))
         if errors:
             raise Failed("日志里有错误：\n" + "\n".join(errors)[-3000:])
-        # 几个文件会同时转：子进程也是这个 exe（靠 ui/app.py 的 freeze_support）；退回一个一个转说明多进程坏了
-        if any("没法同时转换" in m for m in msgs):
-            raise Failed("打包后的 exe 开不起转换子进程（退回了一个一个转）")
-        report(next((m for m in msgs if m.startswith("同时转换")), "一个一个转（这台机器的 CPU / 内存只够一个）"))
+        # 几个文件会同时转：子进程也是这个 exe（靠 ui/app.py 的 freeze_support）；退回逐个转说明多进程坏了
+        if any("无法启动子进程" in m for m in msgs):
+            raise Failed("打包后的 exe 开不起转换子进程（退回了逐个转换）")
+        report(next((m for m in msgs if m.startswith("并行转换")), "一个一个转（这台机器的 CPU / 内存只够一个）"))
 
         validators, why = check_vrm.load_validators()
         if why:
@@ -301,8 +319,9 @@ def run(exe, inputs, tmp, report, timeout):
         g_pmx = vrmio.read_glb(pmx_vrm)[0]
         if g_pmx["extensions"]["VRMC_vrm"]["meta"]["name"] != "SmokeTuned":
             raise Failed("/api/tune/save 未更新 VRM 标题")
-        if not any(im.get("mimeType") == "image/jpeg" for im in g_pmx.get("images", [])):
-            raise Failed("开启 tex_jpeg 后 BMP/TGA 贴图未转为 JPEG（Pillow 插件可能缺漏）")
+        jpegs = [im for im in g_pmx.get("images", []) if im.get("mimeType") == "image/jpeg"]
+        if len(jpegs) < 2:
+            raise Failed("开启 tex_jpeg 后 BMP/TGA 贴图未全部转为 JPEG（仅 %d 张；Pillow 插件可能缺漏）" % len(jpegs))
         report("预览、调整写回与 Pillow JPEG/BMP/TGA 编码正常")
 
         # 再跑一次单文件 VRM 0.x 转换并通过官方 VRM 0.0 Schema 校验
