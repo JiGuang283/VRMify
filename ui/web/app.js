@@ -10,7 +10,7 @@ import { applyOptsToForm, renderOutFolder, setOnOptsChange, syncDependents } fro
 import { appendLog, relocalizeLog, renderStatus } from './run.js';
 import { applyLayout } from './layout.js';
 import { fillPreviewPanels, loadModel, previewFile, showBusy, syncPreviewBar, syncPreviewStale, viewer } from './preview.js';
-import { T, loadTune, renderTune } from './tune.js';
+import { T, applyAutoThumb, loadTune, renderTune } from './tune.js';
 import { queueThumb, setOnThumb } from './thumbs.js';
 import { renderRulesModal, syncRulesBtn } from './rules.js';
 
@@ -115,8 +115,8 @@ function handleEvent(ev) {
   }
 }
 
-// an automatic thumbnail was written: refresh the Tune panel when it shows that file (and has nothing unsaved)
-setOnThumb((id) => { if (T.fid === id && !$('tunePanel').hidden && !T.dirty) loadTune(); });
+// an automatic thumbnail was written: update Tune panel thumbnail in-place without re-fetching /api/tune
+setOnThumb((id, model, url) => applyAutoThumb(id, model, url));
 
 async function pollEvents() {
   for (;;) {

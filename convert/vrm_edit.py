@@ -248,7 +248,7 @@ def _label(sid):
 # -------------------------------------------------------------- describe --
 def describe(path):
     """→ 界面要的信息（都按转换时的原始值，不含已套用的调整）。"""
-    g, _ = vrmio.read_glb(path)
+    g = vrmio.read_glb_json(path)
     ext = g.get("extensions", {})
     if "VRMC_vrm" not in ext and "VRM" not in ext:
         raise ValueError("不是 VRM 文件")

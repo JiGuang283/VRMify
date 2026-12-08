@@ -42,6 +42,16 @@ export async function loadTune() {
   if (!$('tunePanel').hidden) renderTune();
 }
 
+// Update only the thumbnail field in-place when background auto-thumbnail finishes (no extra /api/tune round-trip)
+export function applyAutoThumb(id, model, url) {
+  if (T.fid !== id || !T.info || !T.info.ready) return;
+  if (model && T.info.model && T.info.model !== model) return;
+  if (!url || (T.info.thumbnail && !T.info.thumbnail_auto)) return;
+  T.info.thumbnail = url;
+  T.info.thumbnail_auto = true;
+  if (!$('tunePanel').hidden && !T.dirty) renderTune();
+}
+
 function assigned(p, edits) {
   const e = (edits || T.edits).expressions || {};
   return p in e ? e[p] : (T.info.assign[p] || '');

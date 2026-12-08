@@ -270,6 +270,23 @@ class EditTest(ConvertBase):
         self.assertTrue(vrm_edit.is_empty({"spring": {"stiffness": 1.0, "chains": {"a": {}}}, "title": ""}))
         self.assertFalse(vrm_edit.is_empty({"spring": {"chains": {"a": {"off": True}}}}))
 
+    def test_read_glb_json_matches_read_glb_without_reading_bin(self):
+        g_full, _ = vrmio.read_glb(self.v1)
+        g_fast = vrmio.read_glb_json(self.v1)
+        self.assertEqual(g_fast, g_full)
+        bad = os.path.join(self.tmp, "bad.glb")
+        with open(bad, "wb") as f:
+            f.write(b"NOT_GLB")
+        with self.assertRaises(ValueError):
+            vrmio.read_glb_json(bad)
+        # 构造不含 JSON chunk 的最小 GLB（仅含 4 字节 BIN chunk）
+        import struct
+        no_json = os.path.join(self.tmp, "no_json.glb")
+        with open(no_json, "wb") as f:
+            f.write(struct.pack("<IIIII", vrmio.GLB_MAGIC, 2, 24, 4, vrmio.CHUNK_BIN) + b"\x00\x00\x00\x00")
+        with self.assertRaises(ValueError):
+            vrmio.read_glb_json(no_json)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,24 @@ import { T, leaveTune, loadTune, modelOf, springParams } from './tune.js';
 export const viewer = new Viewer($('pv'));
 export let modelUrl = null;
 
+// Foreground-first gate: background tasks (e.g. auto-thumbnails) wait until the main preview
+// finishes loading and has painted its first frame, preventing dual WebGL / shader-compile contention.
+let activeLoads = 0;
+const idleWaiters = [];
+function flushIdle() {
+  if (activeLoads > 0 || !idleWaiters.length) return;
+  requestAnimationFrame(() => {
+    if (activeLoads > 0) return;
+    while (idleWaiters.length) idleWaiters.shift()();
+  });
+}
+export function waitPreviewIdle() {
+  return activeLoads === 0 ? Promise.resolve() : new Promise((r) => idleWaiters.push(r));
+}
+export function currentPreviewInfo() {
+  return { fid: S.current, url: modelUrl, model: S.pv.model, source: S.pv.source };
+}
+
 viewer.onLoad = (info) => {
   fillPreviewPanels(info);
   fillLegend();
@@ -68,29 +86,36 @@ export async function previewFile(id, opts) {
   renderFile(id);
   // the tune panel opens with the preview once there is a VRM to tune, unless another panel is open
   if (!openPanel()) S.autoTune = true;
-  if (!sameFile) loadTune();
-  await flushOpts();
-  const reqSig = previewOptsSig();
-  const body = { id };
-  if (o.output !== undefined) body.output = o.output;
-  if (o.member !== undefined && o.member !== null) body.member = o.member;
-  if (o.forceTemp) body.force_temp = true;
-  const r = await api('/api/preview', body);
-  if (id !== S.current) return;
-  if (r.url) {
-    S.pendingKeepView = false;
-    S.pendingOptsSig = null;
-    await loadModel(r.url, r.name, !!o.keepView, { ...r, optsSig: reqSig });
-  } else if (r.pending) {
-    S.pendingKeepView = !!o.keepView;
-    S.pendingOptsSig = reqSig;
-    const f = S.files.find((x) => x.id === id);
-    showBusy(t(f && f.container && !f.members ? 'pvExtracting' : 'pvMaking'));
-  } else if (r.error) {
-    S.pendingKeepView = false;
-    S.pendingOptsSig = null;
-    showBusy(null);
-    toast(errText(r.error, r.error_en));
+  activeLoads++;
+  try {
+    await flushOpts();
+    const reqSig = previewOptsSig();
+    const body = { id };
+    if (o.output !== undefined) body.output = o.output;
+    if (o.member !== undefined && o.member !== null) body.member = o.member;
+    if (o.forceTemp) body.force_temp = true;
+    const r = await api('/api/preview', body);
+    if (id !== S.current) return;
+    if (r.url) {
+      S.pendingKeepView = false;
+      S.pendingOptsSig = null;
+      await loadModel(r.url, r.name, !!o.keepView, { ...r, optsSig: reqSig });
+    } else if (r.pending) {
+      S.pendingKeepView = !!o.keepView;
+      S.pendingOptsSig = reqSig;
+      if (!sameFile) loadTune();
+      const f = S.files.find((x) => x.id === id);
+      showBusy(t(f && f.container && !f.members ? 'pvExtracting' : 'pvMaking'));
+    } else if (r.error) {
+      S.pendingKeepView = false;
+      S.pendingOptsSig = null;
+      if (!sameFile) loadTune();
+      showBusy(null);
+      toast(errText(r.error, r.error_en));
+    }
+  } finally {
+    activeLoads--;
+    flushIdle();
   }
 }
 
@@ -102,6 +127,7 @@ export async function loadModel(url, name, keepView, meta) {
     const h = viewer.height || 1;
     S.keepView = { pos: viewer.camera.position.clone().divideScalar(h), tgt: viewer.controls.target.clone().divideScalar(h) };
   } else S.keepView = null;
+  activeLoads++;
   try {
     const info = await viewer.loadUrl(url, name);
     if (!info || seq !== loadSeq) return;
@@ -132,8 +158,11 @@ export async function loadModel(url, name, keepView, meta) {
   } catch (e) {
     if (seq !== loadSeq) return;
     toast(t('pvFailed', { err: e.message }));
+  } finally {
+    if (seq === loadSeq) showBusy(null);
+    activeLoads--;
+    flushIdle();
   }
-  if (seq === loadSeq) showBusy(null);
 }
 
 // ---- side column: one panel at a time; the preview narrows instead of being covered

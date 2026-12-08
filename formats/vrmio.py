@@ -195,6 +195,34 @@ def write_glb(gltf, bin_bytes, path):
     return total
 
 
+def read_glb_json(path):
+    """只读 GLB 的 JSON chunk（跳过几十 MB 的 BIN 负载），供元数据查询使用。"""
+    with open(path, "rb") as f:
+        hdr = f.read(12)
+        if len(hdr) < 12 or struct.unpack_from("<I", hdr, 0)[0] != GLB_MAGIC:
+            raise ValueError("不是 GLB/VRM 文件：%s" % path)
+        total = struct.unpack_from("<I", hdr, 8)[0]
+        if total < 20:
+            raise ValueError("不是 GLB/VRM 文件：%s" % path)
+        pos = 12
+        while pos + 8 <= total:
+            ch = f.read(8)
+            if len(ch) < 8:
+                break
+            clen, ctype = struct.unpack_from("<II", ch, 0)
+            pos += 8
+            if pos + clen > total:
+                break
+            if ctype == CHUNK_JSON:
+                chunk = f.read(clen)
+                if len(chunk) < clen:
+                    break
+                return json.loads(chunk.decode("utf-8"))
+            f.seek(clen, os.SEEK_CUR)
+            pos += clen
+    raise ValueError("GLB 里没有 JSON chunk")
+
+
 def read_glb(path):
     with open(path, "rb") as f:
         d = f.read()

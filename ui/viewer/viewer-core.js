@@ -56,8 +56,9 @@ export const MOTIONS = {
 };
 
 export class Viewer {
-  // loop: false → no render loop of its own (offscreen use: load, frame, snapshot); pixelRatio overrides the screen's
-  constructor(container, { background = '#8a8f98', loop = true, pixelRatio = null } = {}) {
+  // loop: false → no render loop of its own (offscreen use: load, frame, snapshot); pixelRatio overrides the screen's;
+  // shadows: false skips the 2048px shadow map & floor mesh (used by background thumbnail viewer)
+  constructor(container, { background = '#8a8f98', loop = true, pixelRatio = null, shadows = true } = {}) {
     this.container = container;
     this.vrm = null;
     this.name = '';
@@ -65,7 +66,8 @@ export class Viewer {
     this.height = 1.6; this.headY = 1.45; this.chestY = 1.2;
     this.motion = 'idle'; this.t = 0; this.acc = 0; this.speed = 1; this.paused = false;
     this.springOn = true; this.springManager = null;
-    this.light = { az: 35, el: 40, intensity: 1.4, ambient: 0.6, shadow: true };
+    this._shadows = !!shadows;
+    this.light = { az: 35, el: 40, intensity: 1.4, ambient: 0.6, shadow: this._shadows };
     this.onLoad = null;
     this._loadGen = 0;
     this._dirty = true;
@@ -75,8 +77,8 @@ export class Viewer {
 
     const r = this.renderer = new THREE.WebGLRenderer({ antialias: true });
     r.setPixelRatio(pixelRatio || Math.min(2, window.devicePixelRatio || 1));
-    r.shadowMap.enabled = true;
-    r.shadowMap.type = THREE.PCFSoftShadowMap;
+    r.shadowMap.enabled = this._shadows;
+    if (this._shadows) r.shadowMap.type = THREE.PCFSoftShadowMap;
     r.domElement.style.display = 'block';
     r.domElement.style.width = '100%';
     r.domElement.style.height = '100%';
@@ -102,15 +104,21 @@ export class Viewer {
 
     this.ambient = new THREE.AmbientLight(0xffffff, 0.6);
     this.sun = new THREE.DirectionalLight(0xffffff, 1.4);
-    this.sun.castShadow = true;
-    this.sun.shadow.mapSize.set(2048, 2048);
-    this.sun.shadow.bias = -0.0003;
-    this.sun.shadow.normalBias = 0.003;
+    this.sun.castShadow = this._shadows;
+    if (this._shadows) {
+      this.sun.shadow.mapSize.set(2048, 2048);
+      this.sun.shadow.bias = -0.0003;
+      this.sun.shadow.normalBias = 0.003;
+    }
     this.scene.add(this.ambient, this.sun, this.sun.target);
-    this.floor = new THREE.Mesh(new THREE.CircleGeometry(1.2, 48), new THREE.ShadowMaterial({ opacity: 0.25 }));
-    this.floor.rotation.x = -Math.PI / 2;
-    this.floor.receiveShadow = true;
-    this.scene.add(this.floor);
+    if (this._shadows) {
+      this.floor = new THREE.Mesh(new THREE.CircleGeometry(1.2, 48), new THREE.ShadowMaterial({ opacity: 0.25 }));
+      this.floor.rotation.x = -Math.PI / 2;
+      this.floor.receiveShadow = true;
+      this.scene.add(this.floor);
+    } else {
+      this.floor = null;
+    }
 
     this.loader = new GLTFLoader();
     this.loader.register((p) => new VRMLoaderPlugin(p));
@@ -155,8 +163,10 @@ export class Viewer {
     if (this._ro) { this._ro.disconnect(); this._ro = null; }
     this.clear();
     this.controls.dispose();
-    this.floor.geometry.dispose();
-    this.floor.material.dispose();
+    if (this.floor) {
+      this.floor.geometry.dispose();
+      this.floor.material.dispose();
+    }
     this.renderer.dispose();
     this.renderer.domElement.remove();
   }
@@ -208,19 +218,39 @@ export class Viewer {
     this.markDirty();
   }
 
+  _restBounds(root) {
+    // At rest pose (after resetNormalizedPose + update(0)), glTF POSITION min/max bounding boxes
+    // match skinned rest bounds in O(meshes) instead of CPU-skinning every vertex via Box3.setFromObject.
+    root.updateMatrixWorld(true);
+    const box = new THREE.Box3(), tmp = new THREE.Box3();
+    root.traverse((o) => {
+      if (!o.isMesh || !o.geometry) return;
+      const g = o.geometry;
+      if (!g.boundingBox) g.computeBoundingBox();
+      if (g.boundingBox && !g.boundingBox.isEmpty()) {
+        tmp.copy(g.boundingBox).applyMatrix4(o.matrixWorld);
+        box.union(tmp);
+      }
+    });
+    return box.isEmpty() ? new THREE.Box3().setFromObject(root) : box;
+  }
+
   _setModel(gltf, v, name) {
     this.clear();
-    VRMUtils.removeUnnecessaryVertices(gltf.scene);
+    const gen = gltf.parser?.json?.asset?.generator || '';
+    if (!gen.startsWith('VRMify')) VRMUtils.removeUnnecessaryVertices(gltf.scene);
     VRMUtils.combineSkeletons(gltf.scene);
     if (v.meta && v.meta.metaVersion === '0') VRMUtils.rotateVRM0(v);
-    v.scene.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; o.frustumCulled = false; } });
+    v.scene.traverse((o) => {
+      if (o.isMesh) { o.castShadow = this._shadows; o.receiveShadow = this._shadows; o.frustumCulled = false; }
+    });
     this.scene.add(v.scene);
     this.vrm = v; this.name = name; this.gltf = gltf;
     this.springManager = v.springBoneManager || null;
     if (!this.springOn) v.springBoneManager = undefined;
     v.humanoid.resetNormalizedPose();
     v.update(0);
-    const box = new THREE.Box3().setFromObject(v.scene);
+    const box = this._restBounds(v.scene);
     this.height = Math.max(0.3, box.max.y - box.min.y);
     // 道具之类又宽又扁的模型：取景距离按最大边长算，不然镜头会怼到模型里
     const sz = box.getSize(new THREE.Vector3());
@@ -270,8 +300,7 @@ export class Viewer {
   }
 
   // ------------------------------------------------------------- camera --
-  frame(kind) {
-    this.frameKind = kind;
+  _framePreset(kind) {
     const H = this.height, c = this.chestY, h = this.headY, E = this.extent || H, cy = this.centerY ?? H * 0.52;
     const presets = {
       body: [[0, cy + E * 0.03, E * 2.4], [0, cy, 0]],
@@ -279,7 +308,12 @@ export class Viewer {
       face: [[0, h, H * 0.42], [0, h - 0.01, 0]],
       back: [[0, cy + E * 0.08, -E * 2.2], [0, cy + E * 0.03, 0]],
     };
-    const [pos, tgt] = presets[kind] || presets.body;
+    return presets[kind] || presets.body;
+  }
+
+  frame(kind) {
+    this.frameKind = kind;
+    const [pos, tgt] = this._framePreset(kind);
     this._focus = null;
     this.camera.position.set(...pos); this.controls.target.set(...tgt); this.controls.update();
     this.markDirty();
@@ -349,17 +383,19 @@ export class Viewer {
     this.sun.target.position.set(0, cy, 0);
     this.sun.intensity = L.intensity;
     this.ambient.intensity = L.ambient;
-    this.sun.castShadow = !!L.shadow;
+    this.sun.castShadow = this._shadows && !!L.shadow;
     this.markDirty();
   }
 
   _fitShadow() {
-    const c = this.sun.shadow.camera, r = this.height * 0.75;
-    c.left = -r; c.right = r; c.top = r; c.bottom = -r; c.near = 0.1; c.far = this.height * 6;
-    c.updateProjectionMatrix();
-    this.floor.scale.setScalar(this.height / 1.6);
-    this.sun.shadow.bias = -0.0003;
-    this.sun.shadow.normalBias = 0.003 * this.height / 1.6;
+    if (this._shadows) {
+      const c = this.sun.shadow.camera, r = this.height * 0.75;
+      c.left = -r; c.right = r; c.top = r; c.bottom = -r; c.near = 0.1; c.far = this.height * 6;
+      c.updateProjectionMatrix();
+      if (this.floor) this.floor.scale.setScalar(this.height / 1.6);
+      this.sun.shadow.bias = -0.0003;
+      this.sun.shadow.normalBias = 0.003 * this.height / 1.6;
+    }
     this.setLight({});
   }
 
@@ -757,18 +793,58 @@ export class Viewer {
     return { index: best, name: b.name, kind: b.kind, parent: b.parent >= 0 ? list[b.parent].name : null };
   }
 
+  hasActiveExpressions() {
+    const em = this.vrm && this.vrm.expressionManager;
+    return !!(em && em.expressions && em.expressions.some((e) => (em.getValue(e.expressionName) || 0) > 1e-3));
+  }
+
   snapshot() { this.renderer.render(this.scene, this.camera); return this.renderer.domElement.toDataURL('image/png'); }
 
   // centre square of the current view, scaled to size×size (VRM thumbnails are square)
   snapshotSquare(size = 1024) {
     const gfx = [this._boneGfx, this._chainGfx].filter(Boolean);   // a thumbnail never shows the overlays
+    const vis = gfx.map((o) => o.visible);
     gfx.forEach((o) => { o.visible = false; });
-    this.renderer.render(this.scene, this.camera);
-    gfx.forEach((o) => { o.visible = true; });
-    const src = this.renderer.domElement, s = Math.min(src.width, src.height);
-    const c = document.createElement('canvas'); c.width = c.height = size;
-    c.getContext('2d').drawImage(src, (src.width - s) / 2, (src.height - s) / 2, s, s, 0, 0, size, size);
-    return c.toDataURL('image/png');
+    try {
+      this.renderer.render(this.scene, this.camera);
+      const src = this.renderer.domElement, s = Math.min(src.width, src.height);
+      const c = document.createElement('canvas'); c.width = c.height = size;
+      c.getContext('2d').drawImage(src, (src.width - s) / 2, (src.height - s) / 2, s, s, 0, 0, size, size);
+      return c.toDataURL('image/png');
+    } finally {
+      gfx.forEach((o, i) => { o.visible = vis[i]; });
+      if (vis.some(Boolean)) this.renderer.render(this.scene, this.camera);
+    }
+  }
+
+  // Render a square preset view (e.g. 'face') using this Viewer's existing WebGL context and compiled shaders,
+  // restoring the main camera render synchronously before returning (zero flicker, zero duplicate load).
+  capturePreset(kind = 'face', size = 512) {
+    if (!this.loaded) return null;
+    const src = this.renderer.domElement;
+    const s = Math.min(src.width, src.height);
+    if (s < 256) return null;
+    const [pos, tgt] = this._framePreset(kind);
+    const aspect = src.width / src.height;
+    const fov = aspect < 1
+      ? 2 * Math.atan(Math.tan(THREE.MathUtils.degToRad(30) / 2) / aspect) * THREE.MathUtils.RAD2DEG
+      : 30;
+    const cam = new THREE.PerspectiveCamera(fov, aspect, 0.02, 100);
+    cam.position.set(...pos);
+    cam.lookAt(...tgt);
+    cam.updateMatrixWorld();
+    const gfx = [this._boneGfx, this._chainGfx].filter(Boolean);
+    const vis = gfx.map((o) => o.visible);
+    gfx.forEach((o) => { o.visible = false; });
+    try {
+      this.renderer.render(this.scene, cam);
+      const c = document.createElement('canvas'); c.width = c.height = size;
+      c.getContext('2d').drawImage(src, (src.width - s) / 2, (src.height - s) / 2, s, s, 0, 0, size, size);
+      return c.toDataURL('image/png');
+    } finally {
+      gfx.forEach((o, i) => { o.visible = vis[i]; });
+      this.renderer.render(this.scene, this.camera);
+    }
   }
 
   // --------------------------------------------------------------- loop --
