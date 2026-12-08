@@ -8,12 +8,12 @@
 
 合并语义（增量补丁）：
   * 开放词典（骨名映射、表情映射、combos、classify、autophys 等）：递归合并；值为 None（JSON null）时删除对应键
-  * 定型结构体可空字段（physics.policies.*.omega_max 与 physics.guards 可空护栏）：值为 None 时显式保留 None 以关闭该护栏
+  * 定型结构体可空字段（materials.outline_width_mm、physics.policies.*.omega_max 与 physics.guards 可空护栏）：值为 None 时显式保留 None 以关闭该项
   * list：直接写数组表示整表替换；写 {"append": [...], "prepend": [...], "remove": [...]} 做增量编辑（prepend 会把已有项提到最前）
 
 条件指纹（when，可选）：
-  * 顶层 "when": {"bone_re": "...", "mat_re": "...", "morph_re": "...", "comment_re": "...", "name_re": "..."}
-  * 默认 null（始终生效）；设置后在 pmx2vrm.convert() 读完 model 时按模型内部结构匹配（全部条件 AND）。
+  * 顶层 "when": {"bone_re", "mat_re", "morph_re", "comment_re", "name_re", "file_re", "mat_all", "bone_all"}
+  * 默认 null（始终生效）；设置后在 pmx2vrm.convert() 读完 model 时按模型内部结构（及可选文件名）匹配（全部条件 AND）。
 
 跨多进程：
   * 仅传递纯 JSON 可序列化的 spec dict（{"dir": ..., "disabled": [...], "extra": [...]}）给子进程，
@@ -32,9 +32,12 @@ SUPPORTED_VERSION = 1
 TOP_KEYS = frozenset({"version", "name", "description", "when", "bones", "expressions", "materials", "physics"})
 META_KEYS = frozenset({"version", "name", "description", "when"})
 SECTION_KEYS = ("bones", "expressions", "materials", "physics")
-WHEN_KEYS = frozenset({"bone_re", "mat_re", "morph_re", "comment_re", "name_re"})
+WHEN_RE_KEYS = frozenset({"bone_re", "mat_re", "morph_re", "comment_re", "name_re", "file_re"})
+WHEN_ALL_KEYS = frozenset({"mat_all", "bone_all"})
+WHEN_KEYS = WHEN_RE_KEYS | WHEN_ALL_KEYS
 BONE_MAP_KEYS = frozenset({"mmd_to_vrm", "alt_to_vrm", "en_bones", "en_limbs", "en_fingers"})
-BONE_KEYS = BONE_MAP_KEYS | {"en_prefixes"}
+BONE_KEYS = BONE_MAP_KEYS | {"en_prefixes", "reparent"}
+_REPARENT_KEYS = frozenset({"match", "exclude", "to"})
 EXPR_MAP_KEYS = frozenset({"preset_1_0", "preset_0_x", "preset_cn"})
 EXPR_KEYS = EXPR_MAP_KEYS | {"combos", "extras"}
 COMBO_PRESETS = frozenset({"happy", "angry", "sad", "relaxed", "surprised"})
@@ -44,10 +47,23 @@ EXPR_EXTRA_RE_KEYS = frozenset({
 })
 EXPR_EXTRA_LIST_KEYS = frozenset({"hide_highlight_exact_mats", "tongue"})
 EXPR_EXTRA_KEYS = EXPR_EXTRA_RE_KEYS | EXPR_EXTRA_LIST_KEYS
-MAT_BOOL_KEYS = frozenset({"prune_dead_alpha0", "ignore_global_alpha_morph"})
-PHYS_KEYS = frozenset({"classify", "policies", "guards", "autophys"})
+MAT_BOOL_KEYS = frozenset({"prune_dead_alpha0", "ignore_global_alpha_morph", "outline_skip_transparent"})
+MAT_KEYS = MAT_BOOL_KEYS | {"outline_width_mm", "overrides"}
+_MAT_ALPHA_MODES = frozenset({"OPAQUE", "MASK", "BLEND"})
+_MAT_OV_KEYS = frozenset({
+    "match", "exclude", "double_sided", "alpha_mode",
+    "outline", "outline_width_mm", "outline_color",
+    "shade_shift", "shade_toony", "shade_scale",
+})
+PHYS_KEYS = frozenset({"classify", "policies", "guards", "autophys", "chain_overrides"})
 CLASSIFY_KEYS = frozenset({"bust", "soft_tissue", "tail_cape", "ribbon", "skirt", "sleeve"})
 POLICY_KINDS = frozenset({"hair", "bust", "skirt", "ribbon", "tail_cape", "arm", "leg"})
+_COLLIDER_ROLE_BUCKETS = frozenset({"head", "torso", "arm", "hand", "leg", "foot"})
+_CHAIN_OV_NUM_KEYS = ("omega", "drag", "gravity", "hit_max")
+_CHAIN_OV_KEYS = frozenset({
+    "match", "exclude", "enabled", "kind", "pin_roots", "center",
+    "exclude_collider_roles", "collide", "omega", "drag", "gravity", "hit_max",
+})
 AUTOPHYS_KEYS = frozenset({"swing_re", "never_re", "face_re", "hair_re", "skirt_re"})
 PANEL_NUM = {"brow": 1, "eye": 2, "mouth": 3, "1": 1, "2": 2, "3": 3}
 
@@ -214,6 +230,103 @@ def _validate_combo_item(it, where, errors):
         errors.append("%s[1] 权重应在 0～2 之间" % where)
 
 
+def _check_num(val, lo, hi, where, errors, must_int=False):
+    bad_t = (not isinstance(val, int) or isinstance(val, bool)) if must_int else (
+        not isinstance(val, (int, float)) or isinstance(val, bool))
+    if bad_t or not (lo <= float(val) <= hi):
+        errors.append("%s 应在 %g～%g 之间" % (where, lo, hi))
+
+
+def _validate_reparent_item(it, where, errors):
+    if not isinstance(it, dict):
+        errors.append("%s 应为对象" % where)
+        return
+    bad = sorted(set(it) - _REPARENT_KEYS)
+    if bad:
+        errors.append("%s 包含未知字段：%s" % (where, ", ".join(bad)))
+    m = it.get("match")
+    if not isinstance(m, str) or not m:
+        errors.append("%s.match 应为非空正则字符串" % where)
+    else:
+        _check_regex(m, "%s.match" % where, errors)
+    if it.get("exclude") is not None:
+        _check_regex(it["exclude"], "%s.exclude" % where, errors)
+    _check_nonempty_str(it.get("to"), "%s.to" % where, errors)
+
+
+def _validate_mat_override(it, where, errors):
+    if not isinstance(it, dict):
+        errors.append("%s 应为对象" % where)
+        return
+    bad = sorted(set(it) - _MAT_OV_KEYS)
+    if bad:
+        errors.append("%s 包含未知字段：%s" % (where, ", ".join(bad)))
+    m = it.get("match")
+    if not isinstance(m, str) or not m:
+        errors.append("%s.match 应为非空正则字符串" % where)
+    else:
+        _check_regex(m, "%s.match" % where, errors)
+    if it.get("exclude") is not None:
+        _check_regex(it["exclude"], "%s.exclude" % where, errors)
+    for bk in ("double_sided", "outline"):
+        if bk in it and it[bk] is not None and not isinstance(it[bk], bool):
+            errors.append("%s.%s 应为布尔值" % (where, bk))
+    if "alpha_mode" in it and it["alpha_mode"] is not None:
+        if it["alpha_mode"] not in _MAT_ALPHA_MODES:
+            errors.append("%s.alpha_mode 应为 OPAQUE / MASK / BLEND" % where)
+    if "outline_width_mm" in it and it["outline_width_mm"] is not None:
+        _check_num(it["outline_width_mm"], 0.0, 3.0, "%s.outline_width_mm" % where, errors)
+    if "outline_color" in it and it["outline_color"] is not None:
+        oc = it["outline_color"]
+        if not (isinstance(oc, list) and len(oc) == 3
+                and all(isinstance(x, (int, float)) and not isinstance(x, bool) and 0.0 <= float(x) <= 1.0 for x in oc)):
+            errors.append("%s.outline_color 应为 3 个 0～1 数值的 RGB 列表" % where)
+    if "shade_shift" in it and it["shade_shift"] is not None:
+        _check_num(it["shade_shift"], -1.0, 1.0, "%s.shade_shift" % where, errors)
+    if "shade_toony" in it and it["shade_toony"] is not None:
+        _check_num(it["shade_toony"], 0.0, 1.0, "%s.shade_toony" % where, errors)
+    if "shade_scale" in it and it["shade_scale"] is not None:
+        _check_num(it["shade_scale"], 0.0, 1.0, "%s.shade_scale" % where, errors)
+
+
+def _validate_chain_override(it, where, errors):
+    if not isinstance(it, dict):
+        errors.append("%s 应为对象" % where)
+        return
+    bad = sorted(set(it) - _CHAIN_OV_KEYS)
+    if bad:
+        errors.append("%s 包含未知字段：%s" % (where, ", ".join(bad)))
+    m = it.get("match")
+    if not isinstance(m, str) or not m:
+        errors.append("%s.match 应为非空正则字符串" % where)
+    else:
+        _check_regex(m, "%s.match" % where, errors)
+    if it.get("exclude") is not None:
+        _check_regex(it["exclude"], "%s.exclude" % where, errors)
+    for bk in ("enabled", "collide"):
+        if bk in it and it[bk] is not None and not isinstance(it[bk], bool):
+            errors.append("%s.%s 应为布尔值" % (where, bk))
+    if "kind" in it and it["kind"] is not None:
+        _check_policy_kind(it["kind"], "%s.kind" % where, errors)
+    if "pin_roots" in it and it["pin_roots"] is not None:
+        _check_num(it["pin_roots"], 0, 8, "%s.pin_roots" % where, errors, must_int=True)
+    if "center" in it and it["center"] is not None:
+        _check_nonempty_str(it["center"], "%s.center" % where, errors)
+    if "exclude_collider_roles" in it and it["exclude_collider_roles"] is not None:
+        roles = it["exclude_collider_roles"]
+        if not isinstance(roles, list):
+            errors.append("%s.exclude_collider_roles 应为列表" % where)
+        else:
+            for j, r in enumerate(roles):
+                if not isinstance(r, str) or r not in _COLLIDER_ROLE_BUCKETS:
+                    errors.append("%s.exclude_collider_roles[%d] 应为 %s"
+                                  % (where, j, "/".join(sorted(_COLLIDER_ROLE_BUCKETS))))
+    for nk in _CHAIN_OV_NUM_KEYS:
+        if nk in it and it[nk] is not None:
+            lo, hi, _ = _POLICY_NUM_RANGES[nk]
+            _check_num(it[nk], lo, hi, "%s.%s" % (where, nk), errors)
+
+
 def validate_overlay(data):
     """校验单份规则 JSON，返回错误消息列表（空列表表示通过）。"""
     errors = []
@@ -237,8 +350,13 @@ def validate_overlay(data):
             if bad_w:
                 errors.append("when 包含未知字段：%s" % ", ".join(bad_w))
             for k, v in when.items():
-                if k in WHEN_KEYS and v is not None:
+                if v is None:
+                    continue
+                if k in WHEN_RE_KEYS:
                     _check_regex(v, "when.%s" % k, errors)
+                elif k in WHEN_ALL_KEYS:
+                    if not (isinstance(v, list) and bool(v) and all(isinstance(x, str) and x.strip() for x in v)):
+                        errors.append("when.%s 应为非空字符串列表" % k)
 
     bones = data.get("bones")
     if bones is not None:
@@ -253,6 +371,8 @@ def validate_overlay(data):
                     _check_str_map(bones[k], "bones.%s" % k, errors)
             if "en_prefixes" in bones and bones["en_prefixes"] is not None:
                 _validate_list_or_patch(bones["en_prefixes"], "bones.en_prefixes", errors, _check_en_prefix)
+            if "reparent" in bones and bones["reparent"] is not None:
+                _validate_list_or_patch(bones["reparent"], "bones.reparent", errors, _validate_reparent_item)
 
     expr = data.get("expressions")
     if expr is not None:
@@ -308,12 +428,16 @@ def validate_overlay(data):
         if not isinstance(mats, dict):
             errors.append("materials 应为对象")
         else:
-            bad_m = sorted(set(mats) - MAT_BOOL_KEYS)
+            bad_m = sorted(set(mats) - MAT_KEYS)
             if bad_m:
                 errors.append("materials 包含未知字段：%s" % ", ".join(bad_m))
             for k in MAT_BOOL_KEYS:
                 if k in mats and not isinstance(mats[k], bool):
                     errors.append("materials.%s 应为布尔值" % k)
+            if "outline_width_mm" in mats and mats["outline_width_mm"] is not None:
+                _check_num(mats["outline_width_mm"], 0.0, 3.0, "materials.outline_width_mm", errors)
+            if "overrides" in mats and mats["overrides"] is not None:
+                _validate_list_or_patch(mats["overrides"], "materials.overrides", errors, _validate_mat_override)
 
     phys = data.get("physics")
     if phys is not None:
@@ -396,6 +520,9 @@ def validate_overlay(data):
                     for k, v in ap.items():
                         if k in AUTOPHYS_KEYS and v is not None:
                             _check_regex(v, "physics.autophys.%s" % k, errors)
+            covs = phys.get("chain_overrides")
+            if covs is not None:
+                _validate_list_or_patch(covs, "physics.chain_overrides", errors, _validate_chain_override)
 
     return errors
 
@@ -403,6 +530,8 @@ def validate_overlay(data):
 # ------------------------------------------------------------------ 合并 --
 def _is_nullable_record_field(path):
     """定型结构体中的可空字段：JSON null 表示显式置空/关闭，而非从字典删除键。"""
+    if path == ("materials", "outline_width_mm"):
+        return True
     if len(path) == 3 and path[0] == "physics" and path[1] == "guards" and path[2] in _NULLABLE_GUARD_KEYS:
         return True
     if len(path) == 4 and path[0] == "physics" and path[1] == "policies" and path[3] == "omega_max":
@@ -496,6 +625,14 @@ class RuleSet:
         self.en_bones = dict(b.get("en_bones") or {})
         self.en_limbs = dict(b.get("en_limbs") or {})
         self.en_fingers = dict(b.get("en_fingers") or {})
+        self.bone_reparent = []
+        for it in (b.get("reparent") or ()):
+            if isinstance(it, dict) and it.get("match") and it.get("to"):
+                self.bone_reparent.append({
+                    "match": re.compile(it["match"], re.I),
+                    "exclude": re.compile(it["exclude"], re.I) if it.get("exclude") else None,
+                    "to": str(it["to"]).strip(),
+                })
 
         # ---- expressions
         e = data.get("expressions") or {}
@@ -519,12 +656,53 @@ class RuleSet:
         m = data.get("materials") or {}
         self.prune_dead_alpha0 = bool(m.get("prune_dead_alpha0", True))
         self.ignore_global_alpha_morph = bool(m.get("ignore_global_alpha_morph", True))
+        ow = m.get("outline_width_mm")
+        self.outline_width_mm = None if ow is None else float(ow)
+        self.outline_skip_transparent = bool(m.get("outline_skip_transparent", False))
+        self.mat_overrides = []
+        for it in (m.get("overrides") or ()):
+            if not (isinstance(it, dict) and it.get("match")):
+                continue
+            ov = {
+                "match": re.compile(it["match"], re.I),
+                "exclude": re.compile(it["exclude"], re.I) if it.get("exclude") else None,
+            }
+            for k in ("double_sided", "alpha_mode", "outline", "outline_width_mm",
+                      "outline_color", "shade_shift", "shade_toony", "shade_scale"):
+                if k in it and it[k] is not None:
+                    ov[k] = [float(x) for x in it[k]] if k == "outline_color" else (
+                        bool(it[k]) if k in ("double_sided", "outline") else (
+                            str(it[k]) if k == "alpha_mode" else float(it[k])))
+            self.mat_overrides.append(ov)
 
         # ---- physics
         p = data.get("physics") or {}
         self.phys_classify = {k: re.compile(v, re.I) for k, v in (p.get("classify") or {}).items() if v}
         self.phys_policies = copy.deepcopy(p.get("policies") or {})
         self.phys_guards = copy.deepcopy(p.get("guards") or {})
+        self.phys_chain_overrides = []
+        for it in (p.get("chain_overrides") or ()):
+            if not (isinstance(it, dict) and it.get("match")):
+                continue
+            cov = {
+                "match": re.compile(it["match"], re.I),
+                "exclude": re.compile(it["exclude"], re.I) if it.get("exclude") else None,
+            }
+            for k in ("enabled", "collide"):
+                if k in it and it[k] is not None:
+                    cov[k] = bool(it[k])
+            if it.get("kind") is not None:
+                cov["kind"] = str(it["kind"])
+            if it.get("pin_roots") is not None:
+                cov["pin_roots"] = int(it["pin_roots"])
+            if it.get("center") is not None:
+                cov["center"] = str(it["center"]).strip()
+            if it.get("exclude_collider_roles") is not None:
+                cov["exclude_collider_roles"] = frozenset(str(x) for x in it["exclude_collider_roles"])
+            for nk in _CHAIN_OV_NUM_KEYS:
+                if nk in it and it[nk] is not None:
+                    cov[nk] = float(it[nk])
+            self.phys_chain_overrides.append(cov)
         ap = p.get("autophys") or {}
         self.auto_swing_re = re.compile(ap.get("swing_re") or "(?!)", re.I)
         self.auto_never_re = re.compile(ap.get("never_re") or "(?!)", re.I)
@@ -540,21 +718,44 @@ def default_ruleset():
 
 
 # ------------------------------------------------------------ 条件指纹匹配 --
-def matches_when(when, model):
+def matches_when(when, model, path=None):
     """判定条件指纹 when 是否匹配当前 PMX/内存模型（全部指定条件 AND）。"""
     if not when:
         return True
+    if when.get("file_re"):
+        if not path:
+            return False
+        if not re.compile(when["file_re"], re.I).search(os.path.basename(path)):
+            return False
     if not model:
-        return False
+        return not any(when.get(k) for k in ("bone_re", "mat_re", "morph_re", "comment_re", "name_re", "mat_all", "bone_all"))
     if when.get("bone_re"):
         pat = re.compile(when["bone_re"], re.I)
         if not any(pat.search(b.get("name") or "") or pat.search(b.get("name_en") or "")
                    for b in (model.get("bones") or ())):
             return False
+    if when.get("bone_all"):
+        have_b = set()
+        for b in (model.get("bones") or ()):
+            for k in ("name", "name_en"):
+                s = (b.get(k) or "").strip().lower()
+                if s:
+                    have_b.add(s)
+        if not all(x.strip().lower() in have_b for x in when["bone_all"]):
+            return False
     if when.get("mat_re"):
         pat = re.compile(when["mat_re"], re.I)
         if not any(pat.search(m.get("name") or "") or pat.search(m.get("name_en") or "")
                    for m in (model.get("materials") or ())):
+            return False
+    if when.get("mat_all"):
+        have_m = set()
+        for m in (model.get("materials") or ()):
+            for k in ("name", "name_en"):
+                s = (m.get(k) or "").strip().lower()
+                if s:
+                    have_m.add(s)
+        if not all(x.strip().lower() in have_m for x in when["mat_all"]):
             return False
     if when.get("morph_re"):
         pat = re.compile(when["morph_re"], re.I)
@@ -731,7 +932,7 @@ class RuleBundle:
                 })
         return cls(entries)
 
-    def resolve_for_model(self, model=None, log=None):
+    def resolve_for_model(self, model=None, path=None, log=None):
         """针对给定模型合并所有启用且命中条件指纹的规则层，返回不可变 RuleSet。"""
         if not self.entries:
             return default_ruleset()
@@ -744,7 +945,7 @@ class RuleBundle:
                     log("规则：%s 格式有误已跳过（%s）" % (it["file"], "；".join(it["errors"][:2])), "warn")
                 continue
             when = (it["data"] or {}).get("when")
-            if when and not matches_when(when, model):
+            if when and not matches_when(when, model, path=path):
                 continue
             active_ok.append(it)
         if not active_ok:
@@ -765,10 +966,10 @@ class RuleBundle:
         return rs
 
 
-def resolve(rules=None, model=None, log=None):
+def resolve(rules=None, model=None, path=None, log=None):
     """统一入口：将 None / RuleSet / RuleBundle / spec dict / 路径解析为 RuleSet。"""
     if isinstance(rules, RuleSet):
         return rules
     if rules is None:
         return default_ruleset()
-    return RuleBundle.from_spec(rules).resolve_for_model(model=model, log=log)
+    return RuleBundle.from_spec(rules).resolve_for_model(model=model, path=path, log=log)

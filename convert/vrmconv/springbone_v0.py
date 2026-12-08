@@ -62,6 +62,10 @@ def fold(tree, bones, vweights, spring_ext, keep_nodes, log=None):
             bone_of.setdefault(n, b)
     sim, tails, _ = _joint_sets(spring_ext)
     keep_set = set(keep_nodes)
+    for sp in spring_ext["springs"]:
+        c = sp.get("center")
+        if isinstance(c, int):
+            keep_set.add(c)
     # 1.0 按碰撞掩码切链时会在切分边界生成与下游首节点重合的虚拟尾节点；0.x 会将同链合并成一组，
     # 这里把该虚拟尾节点回指到重合的真实子关节，随后由 _prune_nodes 清理，避免 0.x 出现多余死分支
     for sp in spring_ext["springs"]:
@@ -168,7 +172,7 @@ def _v3(v):
     return {"x": round(v[0], 6), "y": round(v[1], 6), "z": round(-v[2], 6) or 0.0}
 
 
-def to_secondary(spring_ext, nodes, center=None, log=None):
+def to_secondary(spring_ext, nodes, center=None, log=None, root_node=None):
     """1.0 的 VRMC_springBone（节点号已是最终的）→ 0.x 的 secondaryAnimation。"""
     pos, parent = _world(nodes)
     sim, _, _ = _joint_sets(spring_ext)
@@ -236,13 +240,23 @@ def to_secondary(spring_ext, nodes, center=None, log=None):
             else:
                 n_dropped += 1
         gd = js[0].get("gravityDir", [0.0, -1.0, 0.0])
+        top_sp = next((sp for sp in sps if sp["joints"][0]["node"] == top), sps[0])
+        sp_center = top_sp.get("center")
+        if sp_center is None:
+            sp_center = next((sp.get("center") for sp in sps if "center" in sp), None)
+        if sp_center == "root":
+            grp_center = root_node if root_node is not None else center
+        elif isinstance(sp_center, int):
+            grp_center = sp_center
+        else:
+            grp_center = center
         bone_groups.append({
             "comment": sps[0].get("name") or "spring%d" % len(bone_groups),
             "stiffiness": round(med("stiffness", 1.0), 4),
             "gravityPower": round(med("gravityPower", 0.0), 4),
             "gravityDir": _v3(gd),
             "dragForce": round(med("dragForce", 0.5), 4),
-            "center": -1 if center is None else center,
+            "center": -1 if grp_center is None else grp_center,
             "hitRadius": round(hit, 5),
             "bones": [top],
             "colliderGroups": sorted(set(ids)),

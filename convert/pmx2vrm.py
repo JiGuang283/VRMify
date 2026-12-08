@@ -95,7 +95,7 @@ def convert(pmx_path, vrm_path, spec="1.0", scale_mode="auto",
 
     if model is None:
         model = pmxio.read_pmx(pmx_path, compact=True)
-    rs = rules_mod.resolve(rules, model=model, log=_log)
+    rs = rules_mod.resolve(rules, model=model, path=pmx_path, log=_log)
     skeleton.fix_facing(model, _log, rules=rs)
     base_dir = os.path.dirname(os.path.abspath(pmx_path)) if pmx_path else ""
     verts = model["vertices"]
@@ -356,18 +356,22 @@ def convert(pmx_path, vrm_path, spec="1.0", scale_mode="auto",
         gltf["extensions"] = {"VRMC_vrm": vrm_ext.build_vrm1(meta, title, human,
                                                              mesh_nodes, expr, look)}
         if spring_ext:
-            if spring_center:
-                # center = 根节点：在模型自身的空间里模拟。应用里人物整体移动（走路的
-                # 根运动、平移）时，头发/裙摆不会因惯性被甩、往后拖压到腿上，只对身体本身
-                # 的动作有反应。实测走路时头发摆幅 0.73→0.15、胸部配饰 0.28→0.05、
-                # 裙摆穿进大腿的顶点 10→3。规范要求 center 是链首关节或其祖先，根节点满足
-                for sp in spring_ext["springs"]:
+            # center = 根节点：在模型自身的空间里模拟。应用里人物整体移动（走路的
+            # 根运动、平移）时，头发/裙摆不会因惯性被甩、往后拖压到腿上，只对身体本身
+            # 的动作有反应。实测走路时头发摆幅 0.73→0.15、胸部配饰 0.28→0.05、
+            # 裙摆穿进大腿的顶点 10→3。规范要求 center 是链首关节或其祖先，根节点满足；
+            # 若 chain_overrides 已指定单链 center（int 节点号或 "root"），优先按规则保留
+            for sp in spring_ext["springs"]:
+                if sp.get("center") == "root":
+                    sp["center"] = root_index
+                elif spring_center and "center" not in sp:
                     sp["center"] = root_index
             gltf["extensionsUsed"].append("VRMC_springBone")
             gltf["extensions"]["VRMC_springBone"] = spring_ext
     else:
         gltf["extensionsUsed"] = ["VRM"]
-        secondary = (springbone_v0.to_secondary(spring_ext, nodes, root_index if spring_center else None, _log)
+        secondary = (springbone_v0.to_secondary(spring_ext, nodes, root_index if spring_center else None, _log,
+                                                root_node=root_index)
                      if spring_ext else None)
         gltf["extensions"] = {"VRM": vrm_ext.build_vrm0(meta, title, human, expr,
                                                         mats.props_0x, look, len(gltf_meshes),
@@ -405,10 +409,19 @@ def _prune_nodes(tree, bones, vweights, human, spring_ext, collapse, log):
     if spring_ext:
         refs = [j for sp in spring_ext["springs"] for j in sp["joints"]] + spring_ext.get("colliders", [])
         core.update(o["node"] for o in refs)
+        for sp in spring_ext["springs"]:
+            c = sp.get("center")
+            if isinstance(c, int):
+                core.add(c)
     before = len(tree.names)
     new = tree.prune(core, collapse)
     for o in refs:
         o["node"] = new[o["node"]]
+    if spring_ext:
+        for sp in spring_ext["springs"]:
+            c = sp.get("center")
+            if isinstance(c, int):
+                sp["center"] = new[c]
     if before > len(tree.names):
         log("骨骼：已去掉 %d 个不起作用的节点（%s），保留 %d 个"
             % (before - len(tree.names),

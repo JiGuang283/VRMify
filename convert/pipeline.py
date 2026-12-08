@@ -492,7 +492,7 @@ def _to_vrm(pmx, out_dir, opts, log, name=None, edits=None, model=None, step=Non
         if model is None:
             model = pmxio.read_pmx(pmx, compact=True)
         weights = mesh.vertex_weights(model["vertices"], len(model["bones"]), {})
-        why = not_an_avatar(model, weights, rules=opts.get("rules"))
+        why = not_an_avatar(model, weights, rules=opts.get("rules"), path=pmx)
         if why:
             log("跳过 %s：%s（如需转换，请在「转换」页关闭「只转换人物」）"
                 % (name or os.path.splitext(os.path.basename(pmx))[0], why), "warn")
@@ -786,7 +786,7 @@ def _convert_model(path, kind, out_dir, opts, log, edits=None, name=None, extrac
                    step="PMX → VRM：%s.pmx" % stem)
 
 
-def not_an_avatar(model, weights=None, rules=None):
+def not_an_avatar(model, weights=None, rules=None, path=None):
     """看起来不是人物时返回原因，否则 None（「只转换人物」用）。
 
     * 道具：骨架里认不出头或腰（剑、椅子、请柬……一般只有一两根骨）。模之屋的模型包里常带着。
@@ -799,7 +799,8 @@ def not_an_avatar(model, weights=None, rules=None):
     from convert.vrmconv import mesh
     from convert.vrmconv.humanoid import _map_humanoid
     m = model if isinstance(model, dict) else pmxio.read_pmx(model, compact=True)
-    rs = rules_mod.resolve(rules, model=m) if rules else None
+    p = path if path is not None else (None if isinstance(model, dict) else model)
+    rs = rules_mod.resolve(rules, model=m, path=p) if rules else None
     human = _map_humanoid(m["bones"], True, {}, rules=rs)
     parents = [b["parent"] for b in m["bones"]]
 

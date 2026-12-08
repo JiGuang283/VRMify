@@ -109,9 +109,52 @@ def prepare_bones(bones, is1, log, weighted=(), rules=None):
     _fix_humanoid_hierarchy(human_b, parents, bones, set(required), log)
     _attach_waist_skirts(bones, parents, human_b, log)
     ik_follow = _attach_limb_ik_helpers(bones, parents, human_b, log)
+    _apply_rule_reparent(bones, parents, alias, human_b, rules, log)
     order, remap = _topo_bones(parents)
     return SimpleNamespace(parents=parents, alias=alias, required=required,
                            human_b=human_b, order=order, remap=remap, ik_follow=ik_follow)
+
+
+def _apply_rule_reparent(bones, parents, alias, human_b, rules, log):
+    """按 rules.bone_reparent 调整非人形辅助骨的父骨骼（禁止改动人形骨及其祖先，自动防环）。"""
+    items = getattr(rules, "bone_reparent", None) if rules is not None else None
+    if not items:
+        return
+    nb = len(bones)
+    protected = set()
+    for h in human_b.values():
+        cur = h
+        while 0 <= cur < nb and cur not in protected:
+            protected.add(cur)
+            cur = parents[cur]
+
+    changed = set()
+    for rule in items:
+        to = rule["to"]
+        dst = human_b.get(to)
+        if dst is None:
+            for i, b in enumerate(bones):
+                if b.get("name") == to or b.get("name_en") == to:
+                    dst = alias.get(i, i)
+                    if i not in alias:
+                        break
+        if dst is None or not (0 <= dst < nb):
+            continue
+        pat = rule["match"]
+        excl = rule.get("exclude")
+        for i, b in enumerate(bones):
+            if i in protected or i in alias or i == dst or parents[i] == dst:
+                continue
+            n1 = b.get("name") or ""
+            n2 = b.get("name_en") or ""
+            if not (pat.search(n1) or pat.search(n2)):
+                continue
+            if excl is not None and (excl.search(n1) or excl.search(n2)):
+                continue
+            if _reparent(parents, i, dst):
+                changed.add(i)
+    if changed and log:
+        log("规则改挂：%d 根非人形骨已按规则调整父骨骼" % len(changed))
 
 
 def _alias_weighted_foot_ik(bones, parents, human, weighted, alias, log):

@@ -138,7 +138,8 @@
       "ring": "Ring",
       "pinky": "Little",
       "little": "Little"
-    }
+    },
+    "reparent": []
   },
   "expressions": {
     "preset_1_0": {
@@ -337,7 +338,10 @@
   },
   "materials": {
     "prune_dead_alpha0": true,
-    "ignore_global_alpha_morph": true
+    "ignore_global_alpha_morph": true,
+    "outline_width_mm": null,
+    "outline_skip_transparent": false,
+    "overrides": []
   },
   "physics": {
     "classify": {
@@ -386,6 +390,7 @@
       "face_re": "eye|目|jaw|顎|tongue|舌|teeth|tooth|歯|mouth|口|brow|眉|lid|瞼|cheek|頬|nose|鼻|face|顔|lip|唇|chin|smile|crease|corner|nostril|temple|forehead|lash|pupil|iris|dimple|hat|cap|crown|glass|megane|眼鏡|horn|角|acc|ear|耳|head_?end|headtop|top$",
       "hair_re": "hair|kami|髪|bang|fringe|pony|twin|braid",
       "skirt_re": "skirt|スカート|suso|裾|dress"
-    }
+    },
+    "chain_overrides": []
   }
 }

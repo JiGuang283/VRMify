@@ -193,6 +193,138 @@ class MergeAndValidationTest(TempDirMixin, unittest.TestCase):
         self.assertTrue(rs_miss.prune_dead_alpha0)
         self.assertEqual(rs_miss.applied, ())
 
+    def test_phase_b_primitives_validation_and_merge(self):
+        base = rules.default_raw()
+        good = {
+            "version": 1,
+            "name": "Phase B 全原语",
+            "when": {
+                "mat_all": ["Face", "Hair"],
+                "bone_all": ["左袖_0"],
+                "file_re": r"^hero_.*\.pmx$",
+            },
+            "bones": {
+                "reparent": [
+                    {"match": r"^袖章_", "exclude": r"右", "to": "leftLowerArm"},
+                ],
+            },
+            "materials": {
+                "outline_width_mm": 0.4,
+                "outline_skip_transparent": True,
+                "overrides": [
+                    {
+                        "match": r"^Face$",
+                        "double_sided": False,
+                        "alpha_mode": "OPAQUE",
+                        "outline": False,
+                        "shade_shift": 0.15,
+                        "shade_toony": 0.2,
+                        "shade_scale": 0.95,
+                    },
+                    {
+                        "match": r"Hair$",
+                        "outline": True,
+                        "outline_width_mm": 0.25,
+                        "outline_color": [0.1, 0.2, 0.3],
+                    },
+                ],
+            },
+            "physics": {
+                "chain_overrides": [
+                    {"match": r"^邪魔", "enabled": False},
+                    {
+                        "match": r"^左袖_",
+                        "pin_roots": 1,
+                        "center": "parent",
+                        "exclude_collider_roles": ["arm", "hand"],
+                        "kind": "ribbon",
+                        "collide": True,
+                        "omega": 0.8,
+                        "drag": 0.72,
+                        "gravity": 0.05,
+                        "hit_max": 0.02,
+                    },
+                ],
+            },
+        }
+        self.assertEqual(rules.validate_overlay(good), [])
+        m1 = rules.merge_data(base, good)
+        rs1 = rules.RuleSet(m1)
+        self.assertEqual(len(rs1.bone_reparent), 1)
+        self.assertAlmostEqual(rs1.outline_width_mm, 0.4)
+        self.assertTrue(rs1.outline_skip_transparent)
+        self.assertEqual(len(rs1.mat_overrides), 2)
+        self.assertEqual(len(rs1.phys_chain_overrides), 2)
+        self.assertEqual(rs1.phys_chain_overrides[1]["exclude_collider_roles"], frozenset({"arm", "hand"}))
+
+        # 可空字段 materials.outline_width_mm: null 显式置空而非回退；列表支持 append/prepend/remove
+        patch2 = {
+            "version": 1,
+            "bones": {"reparent": {"append": [{"match": r"^徽章$", "to": "chest"}]}},
+            "materials": {"outline_width_mm": None},
+            "physics": {"chain_overrides": {"prepend": [{"match": r"^特链", "enabled": False}]}},
+        }
+        self.assertEqual(rules.validate_overlay(patch2), [])
+        m2 = rules.merge_data(m1, patch2)
+        self.assertIsNone(m2["materials"]["outline_width_mm"])
+        self.assertEqual(len(m2["bones"]["reparent"]), 2)
+        self.assertEqual(m2["physics"]["chain_overrides"][0]["match"], r"^特链")
+
+        bad_cases = [
+            {"when": {"mat_all": []}},
+            {"when": {"mat_all": [123]}},
+            {"when": {"bone_all": [""]}},
+            {"when": {"file_re": "[unclosed"}},
+            {"when": {"model_hash": "deadbeef"}},
+            {"bones": {"reparent": [{"match": "^a"}]}},
+            {"bones": {"reparent": [{"match": "[bad", "to": "head"}]}},
+            {"bones": {"reparent": [{"match": "^a", "to": "head", "extra": 1}]}},
+            {"materials": {"outline_width_mm": 5.0}},
+            {"materials": {"outline_skip_transparent": "yes"}},
+            {"materials": {"overrides": [{"match": "^a", "alpha_mode": "ADD"}]}},
+            {"materials": {"overrides": [{"match": "^a", "outline_color": [0.5, 0.5]}]}},
+            {"materials": {"overrides": [{"match": "^a", "outline_color": [1.5, 0.0, 0.0]}]}},
+            {"materials": {"overrides": [{"match": "^a", "shade_scale": 1.2}]}},
+            {"materials": {"overrides": [{"match": "^a", "outline_width_mm": -0.1}]}},
+            {"materials": {"overrides": [{"match": "^a", "double_sided": "no"}]}},
+            {"physics": {"chain_overrides": [{"match": "^a", "pin_roots": 1.5}]}},
+            {"physics": {"chain_overrides": [{"match": "^a", "pin_roots": 9}]}},
+            {"physics": {"chain_overrides": [{"match": "^a", "kind": "unknown"}]}},
+            {"physics": {"chain_overrides": [{"match": "^a", "exclude_collider_roles": ["wing"]}]}},
+            {"physics": {"chain_overrides": [{"match": "^a", "center": ""}]}},
+            {"physics": {"chain_overrides": [{"match": "^a", "drag": 1.1}]}},
+            {"physics": {"chain_overrides": [{"match": "^a", "unknown_k": 1}]}},
+        ]
+        for case in bad_cases:
+            self.assertTrue(rules.validate_overlay(case), case)
+
+    def test_when_mat_all_bone_all_and_file_re(self):
+        when = {"mat_all": ["face", "hair_en"], "bone_all": ["左袖_0", "root_en"], "file_re": r"^hero_v\d+\.pmx$"}
+        m_ok = {
+            "materials": [{"name": "Face", "name_en": ""}, {"name": "髪", "name_en": "Hair_EN"}],
+            "bones": [{"name": "左袖_0", "name_en": ""}, {"name": "根", "name_en": "Root_EN"}],
+        }
+        self.assertTrue(rules.matches_when(when, m_ok, path=r"C:\models\Hero_v2.pmx"))
+        self.assertFalse(rules.matches_when(when, m_ok, path=None))
+        self.assertFalse(rules.matches_when(when, m_ok, path=r"C:\hero_v2\other.pmx"))
+        m_miss_mat = copy.deepcopy(m_ok)
+        m_miss_mat["materials"].pop()
+        self.assertFalse(rules.matches_when(when, m_miss_mat, path="Hero_v2.pmx"))
+        m_miss_bone = copy.deepcopy(m_ok)
+        m_miss_bone["bones"].pop()
+        self.assertFalse(rules.matches_when(when, m_miss_bone, path="Hero_v2.pmx"))
+
+    def test_docs_rules_json_examples_are_valid(self):
+        import re as _re
+        doc_path = os.path.join(_ROOT, "docs", "rules.md")
+        with open(doc_path, encoding="utf-8") as f:
+            text = f.read()
+        blocks = _re.findall(r"```json\s*\n(.*?)```", text, _re.S)
+        self.assertGreaterEqual(len(blocks), 4)
+        for i, blk in enumerate(blocks):
+            data = json.loads(blk)
+            self.assertEqual(rules.validate_overlay(data), [], "docs/rules.md json block #%d invalid" % (i + 1))
+
 
 class EndToEndRulesConvertTest(ConvertBase):
     @classmethod
@@ -250,6 +382,216 @@ class EndToEndRulesConvertTest(ConvertBase):
         self.assertIn("out_cli.vrm", buf.getvalue())
         g3 = vrmio.read_glb(out3)[0]
         self.assertIn("hideHighlight", g3["extensions"]["VRMC_vrm"]["expressions"]["custom"])
+
+    def test_phase_b_reparent_material_and_chain_overrides_vrm1_and_vrm0(self):
+        m = pmxio.read_pmx(self.pmx)
+        # 材质重命名以覆盖 4 类材质覆写场景：Face / Hair / EyeHi / Glass(BLEND)
+        m["materials"][0]["name"] = "Face"
+        m["materials"][0]["flag"] |= 0x01 | 0x10
+        m["materials"][1]["name"] = "Hair"
+        m["materials"][1]["flag"] |= 0x10
+        m["materials"][2]["name"] = "EyeHi"
+        m["materials"][2]["flag"] |= 0x10
+        m["materials"][2]["edge_size"] = 1.2
+        m["materials"][3]["name"] = "Glass"
+        m["materials"][3]["diffuse"] = (1.0, 1.0, 1.0, 0.5)
+        m["materials"][3]["flag"] |= 0x01 | 0x10
+        m["materials"][3]["edge_size"] = 1.0
+
+        bidx = {b["name"]: i for i, b in enumerate(m["bones"])}
+        b_flag = 0x0002 | 0x0008 | 0x0010
+
+        def add_bone(name, parent, pos):
+            idx = len(m["bones"])
+            m["bones"].append({
+                "name": name, "name_en": name, "parent": parent, "pos": tuple(pos),
+                "layer": 0, "flag": b_flag, "tail_kind": 0, "tail": (0.0, -1.0, 0.0),
+            })
+            return idx
+
+        def add_rb(name, bone, pos, mode, group=1, mask=0xFFFF, r=0.4):
+            m["rigid_bodies"].append({
+                "name": name, "name_en": name, "bone": bone, "group": group, "mask": mask,
+                "shape": 0, "size": (r, 0.0, 0.0), "pos": tuple(pos), "rot": (0.0, 0.0, 0.0),
+                "mass": 1.0, "move_damp": 0.5, "rot_damp": 0.5, "repulsion": 0.0, "friction": 0.5, "mode": mode,
+            })
+
+        # 1) 挂错父骨的非人形配饰（挂在 センター 下，测试 bones.reparent → leftLowerArm 及防环/人形保护）
+        badge = add_bone("袖飾り", bidx["センター"], (3.3, 13.5, 0.2))
+        add_bone("袖飾り先", badge, (3.3, 12.8, 0.2))
+        m["faces"] = synth._box(m, (3.3, 13.5, 0.2), 0.15, badge) + m["faces"]
+        m["materials"][0]["faces"] += 36
+
+        # 2) 左袖物理链（3 节动态骨挂在 左ひじ 下；测试 pin_roots=1 且 center="parent" 保留无权重父骨 左袖_0）
+        s0 = add_bone("左袖_0", bidx["左ひじ"], (3.2, 12.6, 0.2))
+        s1 = add_bone("左袖_1", s0, (3.2, 11.0, 0.2))
+        s2 = add_bone("左袖_2", s1, (3.2, 9.4, 0.2))
+        for nm, bi, y in (("rb_s0", s0, 12.6), ("rb_s1", s1, 11.0), ("rb_s2", s2, 9.4)):
+            add_rb(nm, bi, (3.2, y, 0.2), mode=1, group=1, mask=0xFFFF, r=0.25)
+
+        # 3) 外套后摆链（挂在 下半身 下，测试 exclude_collider_roles=["arm"] 与单链参数覆写）
+        add_rb("col_arm", bidx["左腕"], (1.4, 15.0, 0.0), mode=0, group=2, mask=0xFFFF, r=0.5)
+        add_rb("col_leg", bidx["左足"], (0.9, 8.5, 0.0), mode=0, group=3, mask=0xFFFF, r=0.5)
+        c0 = add_bone("コート_0", bidx["下半身"], (0.9, 10.5, 2.2))
+        c1 = add_bone("コート_1", c0, (0.9, 8.6, 2.2))
+        c2 = add_bone("コート_2", c1, (0.9, 6.7, 2.2))
+        coat_mask = (1 << 2) | (1 << 3)
+        for nm, bi, y in (("rb_c0", c0, 10.5), ("rb_c1", c1, 8.6), ("rb_c2", c2, 6.7)):
+            add_rb(nm, bi, (0.9, y, 2.2), mode=1, group=4, mask=coat_mask, r=0.5)
+
+        # 4) 待停用链（挂在 頭 下，测试 enabled=False）
+        d0 = add_bone("邪魔骨_0", bidx["頭"], (-0.8, 16.5, 0.8))
+        d1 = add_bone("邪魔骨_1", d0, (-0.8, 14.5, 0.8))
+        add_rb("rb_d0", d0, (-0.8, 16.5, 0.8), mode=1, group=1, mask=0xFFFF, r=0.2)
+        add_rb("rb_d1", d1, (-0.8, 14.5, 0.8), mode=1, group=1, mask=0xFFFF, r=0.2)
+
+        hit_pmx = os.path.join(self.tmp, "src_rules", "spec_target_v2.pmx")
+        miss_pmx = os.path.join(self.tmp, "src_rules", "other_model.pmx")
+        pmxio.write_pmx(m, hit_pmx)
+        pmxio.write_pmx(m, miss_pmx)
+
+        rule_v1 = {
+            "version": 1,
+            "when": {
+                "mat_all": ["face", "Glass"],
+                "bone_all": ["袖飾り", "左袖_0"],
+                "file_re": r"^spec_target_.*\.pmx$",
+            },
+            "bones": {
+                "reparent": [
+                    {"match": r"^(?:頭|袖飾り)$", "to": "leftLowerArm"},
+                    {"match": r"^袖飾り$", "to": "袖飾り先"},
+                ],
+            },
+            "materials": {
+                "outline_skip_transparent": True,
+                "overrides": [
+                    {
+                        "match": r"^Face$",
+                        "double_sided": False,
+                        "shade_shift": 0.15,
+                        "shade_toony": 0.2,
+                        "shade_scale": 0.9,
+                    },
+                    {
+                        "match": r"^Hair$",
+                        "alpha_mode": "OPAQUE",
+                        "outline": True,
+                        "outline_width_mm": 0.3,
+                        "outline_color": [0.2, 0.1, 0.05],
+                    },
+                    {"match": r"^EyeHi$", "outline": False},
+                    {"match": r"^Glass$", "double_sided": True},
+                ],
+            },
+            "physics": {
+                "chain_overrides": [
+                    {"match": r"^邪魔骨_", "enabled": False},
+                    {"match": r"^左袖_", "pin_roots": 1, "center": "parent"},
+                    {
+                        "match": r"^コート_",
+                        "kind": "skirt",
+                        "exclude_collider_roles": ["arm"],
+                        "drag": 0.77,
+                        "gravity": 0.06,
+                        "hit_max": 0.015,
+                    },
+                    {"match": r"^髪", "center": "leftUpperLeg"},
+                ],
+            },
+        }
+        rule_p = os.path.join(self.tmp, "phase_b_v1.json")
+        with open(rule_p, "w", encoding="utf-8") as f:
+            json.dump(rule_v1, f)
+
+        # 未命中 file_re 时规则不应触发
+        out_miss = os.path.join(self.tmp, "phase_b_miss.vrm")
+        pmx2vrm.convert(miss_pmx, out_miss, rules=rule_p, outline=True)
+        g_miss = vrmio.read_glb(out_miss)[0]
+        sp_names_miss = {s["name"] for s in g_miss["extensions"]["VRMC_springBone"]["springs"]}
+        self.assertIn("邪魔骨_0", sp_names_miss)
+
+        # VRM 1.0 全原语验证
+        logs_v1 = []
+        out_v1 = os.path.join(self.tmp, "phase_b_v1.vrm")
+        pmx2vrm.convert(hit_pmx, out_v1, spec="1.0", rules=rule_p, outline=True,
+                        log=lambda msg, tag=None: logs_v1.append((tag, msg)))
+        self.assertValid(out_v1)
+        g1 = vrmio.read_glb(out_v1)[0]
+        nodes1 = g1["nodes"]
+        parent_of1 = {c: pi for pi, nd in enumerate(nodes1) for c in nd.get("children", ())}
+        node_idx1 = {nd["name"]: i for i, nd in enumerate(nodes1)}
+
+        # bones.reparent：袖飾り 已改挂到左前臂，頭（人形骨）受保护未移动，袖飾り→袖飾り先 成环被拒
+        self.assertEqual(parent_of1[node_idx1["袖飾り"]], g1["extensions"]["VRMC_vrm"]["humanoid"]["humanBones"]["leftLowerArm"]["node"])
+        self.assertEqual(parent_of1[node_idx1["頭"]], g1["extensions"]["VRMC_vrm"]["humanoid"]["humanBones"]["neck"]["node"])
+        self.assertTrue(any("规则改挂" in msg for _, msg in logs_v1), logs_v1)
+
+        # materials.overrides
+        mats1 = {mt["name"]: mt for mt in g1["materials"]}
+        face_mt = mats1["Face"]["extensions"]["VRMC_materials_mtoon"]
+        self.assertFalse(mats1["Face"]["doubleSided"])
+        self.assertAlmostEqual(face_mt["shadingShiftFactor"], 0.15, places=4)
+        self.assertAlmostEqual(face_mt["shadingToonyFactor"], 0.2, places=4)
+
+        hair_mt = mats1["Hair"]["extensions"]["VRMC_materials_mtoon"]
+        self.assertEqual(mats1["Hair"]["alphaMode"], "OPAQUE")
+        self.assertAlmostEqual(mats1["Hair"]["pbrMetallicRoughness"]["baseColorFactor"][3], 1.0, places=5)
+        self.assertEqual(hair_mt["outlineWidthMode"], "worldCoordinates")
+        self.assertAlmostEqual(hair_mt["outlineWidthFactor"], 0.0003, places=6)
+        self.assertGreater(hair_mt["outlineColorFactor"][0], hair_mt["outlineColorFactor"][2])
+
+        self.assertEqual(mats1["EyeHi"]["extensions"]["VRMC_materials_mtoon"]["outlineWidthMode"], "none")
+        self.assertEqual(mats1["Glass"]["extensions"]["VRMC_materials_mtoon"]["outlineWidthMode"], "none")
+        self.assertTrue(mats1["Glass"]["doubleSided"])
+
+        # physics.chain_overrides
+        sb1 = g1["extensions"]["VRMC_springBone"]
+        sp_by_name1 = {s["name"]: s for s in sb1["springs"]}
+        self.assertNotIn("邪魔骨_0", sp_by_name1)
+        self.assertNotIn("左袖_0", sp_by_name1)
+        self.assertIn("左袖_1", sp_by_name1)
+        self.assertEqual(sp_by_name1["左袖_1"]["center"], node_idx1["左袖_0"])
+
+        coat_sp = sp_by_name1["コート_0"]
+        self.assertAlmostEqual(coat_sp["joints"][0]["dragForce"], 0.77, places=4)
+        self.assertAlmostEqual(coat_sp["joints"][0]["gravityPower"], 0.06, places=4)
+        self.assertLessEqual(coat_sp["joints"][0]["hitRadius"], 0.015 + 1e-6)
+        cols1 = sb1.get("colliders", [])
+        cgs1 = sb1.get("colliderGroups", [])
+        coat_col_nodes = {cols1[ci]["node"] for g in coat_sp.get("colliderGroups", ()) for ci in cgs1[g]["colliders"]}
+        self.assertNotIn(node_idx1["左腕"], coat_col_nodes)
+        self.assertIn(node_idx1["左足"], coat_col_nodes)
+
+        # 非祖先 center="leftUpperLeg" 记警告并优雅回退到 root
+        self.assertTrue(any(tag == "warn" and "center=leftUpperLeg" in msg for tag, msg in logs_v1), logs_v1)
+        root_idx1 = g1["scenes"][0]["nodes"][0]
+        self.assertEqual(sp_by_name1["髪2"]["center"], root_idx1)
+
+        # VRM 0.x 同步验证（含 spring_center=False 时单链 center="root" 生效、center="parent" 生效、材质覆写生效）
+        rule_v0 = copy.deepcopy(rule_v1)
+        rule_v0["physics"]["chain_overrides"][3] = {"match": r"^髪", "center": "root"}
+        rule_p0 = os.path.join(self.tmp, "phase_b_v0.json")
+        with open(rule_p0, "w", encoding="utf-8") as f:
+            json.dump(rule_v0, f)
+
+        out_v0 = os.path.join(self.tmp, "phase_b_v0.vrm")
+        pmx2vrm.convert(hit_pmx, out_v0, spec="0.x", rules=rule_p0, outline=True, spring_center=False)
+        self.assertValid(out_v0)
+        g0 = vrmio.read_glb(out_v0)[0]
+        node_idx0 = {nd["name"]: i for i, nd in enumerate(g0["nodes"])}
+        root_idx0 = g0["scenes"][0]["nodes"][0]
+        props0 = {p["name"]: p for p in g0["extensions"]["VRM"]["materialProperties"]}
+        self.assertAlmostEqual(props0["Hair"]["floatProperties"]["_OutlineWidth"], 0.03, places=5)
+        self.assertEqual(props0["Hair"]["vectorProperties"]["_OutlineColor"], [0.2, 0.1, 0.05, 1.0])
+        self.assertEqual(props0["EyeHi"]["floatProperties"]["_OutlineWidthMode"], 0.0)
+        self.assertEqual(props0["Glass"]["floatProperties"]["_OutlineWidthMode"], 0.0)
+        self.assertEqual(props0["Glass"]["floatProperties"]["_CullMode"], 0.0)
+        bgs0 = {bg["comment"]: bg for bg in g0["extensions"]["VRM"]["secondaryAnimation"]["boneGroups"]}
+        self.assertNotIn("邪魔骨_0", bgs0)
+        self.assertEqual(bgs0["左袖_1"]["center"], node_idx0["左袖_0"])
+        self.assertEqual(bgs0["髪2"]["center"], root_idx0)
+        self.assertEqual(bgs0["コート_0"]["center"], -1)
 
 
 class HiddenRulesServerApiTest(TempDirMixin, unittest.TestCase):

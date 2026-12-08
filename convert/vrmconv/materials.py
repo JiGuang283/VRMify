@@ -768,6 +768,10 @@ class MaterialBuilder:
         self.gb = gb
         self.is1 = is1
         self.outline = outline
+        self.outline_width_mm = rules.outline_width_mm if rules is not None else None
+        self.outline_skip_transparent = rules.outline_skip_transparent if rules is not None else False
+        self.mat_overrides = tuple(rules.mat_overrides) if rules is not None else ()
+        self._double_overridden = set()
         self.force_double_sided = force_double_sided
         self.dead_mats = dead_alpha0_materials(model, flat) if prune_dead_alpha0 else set()
         # 「所有材质双面」时仍保持单面的：描边外壳、内侧面（one_sided_layers）
@@ -1089,17 +1093,48 @@ class MaterialBuilder:
             return "MASK"
         return "OPAQUE"
 
+    def _match_override(self, mat):
+        """按顺序匹配 materials.overrides，合并命中的逐材质覆写字段。"""
+        if not self.mat_overrides:
+            return {}
+        n1 = mat.get("name") or ""
+        n2 = mat.get("name_en") or ""
+        merged = {}
+        for ov in self.mat_overrides:
+            pat = ov["match"]
+            if not (pat.search(n1) or pat.search(n2)):
+                continue
+            excl = ov.get("exclude")
+            if excl is not None and (excl.search(n1) or excl.search(n2)):
+                continue
+            for k, v in ov.items():
+                if k not in ("match", "exclude"):
+                    merged[k] = v
+        return merged
+
     def make(self, mi_, mat):
         """生成一个 glTF 材质，返回它在 self.materials 里的序号。"""
+        ov = self._match_override(mat)
         ti = self.resolve_tex(mat["tex"])
         # 亮部 / 阴影色和明暗交界按 PMX 的 toon 渐变换算（MMD 的暗部和自阴影都取
         # toon 最下端的颜色）。以前一律「阴影 = 亮部 × 0.8」：灰色的阴影叠在浅色皮肤上
         # 几乎看不出来，星铁、鸣潮的脸又白又平；原生 VRoid 皮肤的阴影是粉色的
         diff, shade, shift, toony = self.lit_shade(mat, _mmd_color(mat["diffuse"], mat["ambient"]))
-        mode = self.alpha_mode(mi_, mat)
+        if "shade_scale" in ov:
+            s = ov["shade_scale"]
+            shade = [min(1.0, max(0.0, diff[k] * s)) for k in range(3)]
+        if "shade_shift" in ov:
+            shift = ov["shade_shift"]
+        if "shade_toony" in ov:
+            toony = ov["shade_toony"]
+        mode = ov["alpha_mode"] if "alpha_mode" in ov else self.alpha_mode(mi_, mat)
         if mode == "OPAQUE":
             diff[3] = 1.0
-        double = bool(mat["flag"] & 0x01) or (self.force_double_sided and mi_ not in self.keep_one_sided)
+        if "double_sided" in ov:
+            double = ov["double_sided"]
+            self._double_overridden.add(mi_)
+        else:
+            double = bool(mat["flag"] & 0x01) or (self.force_double_sided and mi_ not in self.keep_one_sided)
         # 加算球面贴图（sph_mode 2）≈ MToon 的 matcap（同样是加算）；
         # 乘算（1）没有对应项，跳过
         si = -1
@@ -1112,9 +1147,25 @@ class MaterialBuilder:
             rq = min(9, self.blend_rank)
             self.blend_rank += 1
         authored_edge = bool(mat["flag"] & 0x10)
-        edge = (self.outline and authored_edge and mat["edge_size"] > 0
-                and mi_ not in self.keep_one_sided
-                and not (_is_inner_mouth(mat) and not authored_edge))
+        if "outline_width_mm" in ov:
+            edge_mm = ov["outline_width_mm"]
+        elif self.outline_width_mm is not None:
+            edge_mm = self.outline_width_mm
+        else:
+            edge_mm = mat["edge_size"]
+        if "outline" in ov:
+            if ov["outline"]:
+                if edge_mm <= 0.0 and "outline_width_mm" not in ov and self.outline_width_mm is None:
+                    edge_mm = 1.0
+                edge = edge_mm > 0.0
+            else:
+                edge = False
+        else:
+            edge = (self.outline and authored_edge and edge_mm > 0.0
+                    and mi_ not in self.keep_one_sided
+                    and not (self.outline_skip_transparent and mode != "OPAQUE")
+                    and not (_is_inner_mouth(mat) and not authored_edge))
+        edge_color = ov["outline_color"] if "outline_color" in ov else mat["edge_color"][:3]
         # 材质名在模型内唯一：有的程序按材质名找材质，
         # PMX 允许重名，重名时只会找到第一个
         name = mat["name"] or ("mat%d" % mi_)
@@ -1154,8 +1205,8 @@ class MaterialBuilder:
                 "parametricRimLiftFactor": 0.0,
                 "rimLightingMixFactor": 1.0,
                 "outlineWidthMode": "worldCoordinates" if edge else "none",
-                "outlineWidthFactor": (mat["edge_size"] * 0.001) if edge else 0.0,
-                "outlineColorFactor": _lin_rgb(mat["edge_color"][:3]),
+                "outlineWidthFactor": (edge_mm * 0.001) if edge else 0.0,
+                "outlineColorFactor": _lin_rgb(edge_color),
                 "outlineLightingMixFactor": 1.0,
             }
             if ti >= 0:
@@ -1186,7 +1237,7 @@ class MaterialBuilder:
                     "_IndirectLightIntensity": 0.1, "_RimLightingMix": 0.0,
                     "_RimFresnelPower": 1.0, "_RimLift": 0.0,
                     # 0.x 世界坐标模式的线宽单位是厘米
-                    "_OutlineWidth": (mat["edge_size"] * 0.1) if edge else 0.0,
+                    "_OutlineWidth": (edge_mm * 0.1) if edge else 0.0,
                     "_OutlineScaledMaxDistance": 1.0,
                     "_OutlineLightingMix": 1.0, "_UvAnimScrollX": 0.0,
                     "_UvAnimScrollY": 0.0, "_UvAnimRotation": 0.0,
@@ -1209,7 +1260,7 @@ class MaterialBuilder:
                     "_Color": [diff[0], diff[1], diff[2], diff[3]],
                     "_ShadeColor": shade + [1.0],
                     "_EmissionColor": [0.0, 0.0, 0.0, 1.0],
-                    "_OutlineColor": list(mat["edge_color"][:3]) + [1.0],
+                    "_OutlineColor": list(edge_color[:3]) + [1.0],
                     "_RimColor": [0.0, 0.0, 0.0, 1.0],
                 },
                 "textureProperties": tex_props,
@@ -1230,7 +1281,8 @@ class MaterialBuilder:
 
     def finalize(self):
         """所有材质建完后收尾：检测自带内外双层表面的双面 BLEND 材质并关闭双面，避免内层盖住外层。"""
-        targets = [mi for mi, gi in self.blend_mats.items() if self.materials[gi]["doubleSided"]]
+        targets = [mi for mi, gi in self.blend_mats.items()
+                   if self.materials[gi]["doubleSided"] and mi not in self._double_overridden]
         if targets:
             self.double_walled = double_walled_blend(self.model, targets, pool=set(self.blend_mats), scale=self.scale)
             for mi in self.double_walled:

@@ -306,6 +306,7 @@ class SpringConfig:
     policies: dict = field(default_factory=lambda: dict(DEFAULT_POLICIES))
     classify: dict = field(default_factory=lambda: dict(DEFAULT_CLASSIFY))
     guards: SpringGuards = field(default_factory=lambda: DEFAULT_GUARDS)
+    chain_overrides: tuple = ()
 
     @classmethod
     def from_rules(
@@ -339,6 +340,8 @@ class SpringConfig:
 
         raw_g = (rules.phys_guards if rules is not None else None) or {}
         guards = _guards_from_dict(raw_g, base=DEFAULT_GUARDS)
+        chain_overrides = (tuple(rules.phys_chain_overrides)
+                           if (rules is not None and rules.phys_chain_overrides) else ())
         cfg = cls(
             include_lower=include_lower,
             stiffness_mul=stiffness_mul,
@@ -349,6 +352,7 @@ class SpringConfig:
             policies=policies,
             classify=classify,
             guards=guards,
+            chain_overrides=chain_overrides,
         )
         if spring_opts:
             # 保留旧参数扫描入口，并将显式参数叠在 rules 结果之上（不再丢弃 rules）
@@ -374,6 +378,7 @@ class _Chain:
     anchor: str                               # 最近的 humanoid 祖先骨位名，没有为空串
     limb: tuple                               # (side, "arm"|"leg") 或 None
     flat_group: int                           # 若链内包含平铺连链骨，记其平铺父骨号，否则 None
+    override: dict = field(default_factory=dict)  # 命中的 physics.chain_overrides 合并结果
 
 
 @dataclass
@@ -389,6 +394,7 @@ class _ChainPlan:
     collider_ids: list                        # 指向 _ColliderBank 的碰撞体索引
     flat_group: int                           # 所属平铺父骨组（没有为 None）
     next_node: int = None                     # 掩码切链时紧随本段末节的下游首节点（保持父子连接）
+    center: object = None                     # 单链自定义 center（int 节点号或 "root"，None 用全局默认）
 
 
 @dataclass
@@ -417,6 +423,99 @@ def _limb_of(role):
             if any(k in role for k in _LEG_PARTS):
                 return side, "leg"
     return None
+
+
+def _collider_role_bucket(role):
+    """碰撞体挂载骨位 → 6 区域桶名（head / torso / arm / hand / leg / foot），未知为空串。"""
+    if not role:
+        return ""
+    if role in _HEAD:
+        return "head"
+    if role in _TORSO:
+        return "torso"
+    if any(k in role for k in ("Hand", "Thumb", "Index", "Middle", "Ring", "Little")):
+        return "hand"
+    if any(k in role for k in ("Shoulder", "Arm")):
+        return "arm"
+    if any(k in role for k in ("Foot", "Toes")):
+        return "foot"
+    if "Leg" in role:
+        return "leg"
+    return ""
+
+
+def _match_chain_overrides(chain_bones, bones, overrides):
+    """按顺序匹配 physics.chain_overrides（逐骨比对 name / name_en），返回合并后的覆写字典。"""
+    if not overrides or bones is None:
+        return {}
+    names = []
+    for b in chain_bones:
+        if 0 <= b < len(bones):
+            for k in ("name", "name_en"):
+                s = bones[b].get(k) or ""
+                if s:
+                    names.append(s)
+    if not names:
+        return {}
+    merged = {}
+    for ov in overrides:
+        pat = ov["match"]
+        if not any(pat.search(s) for s in names):
+            continue
+        excl = ov.get("exclude")
+        if excl is not None and any(excl.search(s) for s in names):
+            continue
+        for k, v in ov.items():
+            if k not in ("match", "exclude"):
+                merged[k] = v
+    return merged
+
+
+def _resolve_chain_center(center_spec, root_bone, flat_group, bones, parents, link, alias, human_b, bone_node, log):
+    """解析 chain_overrides.center；严格校验为链首祖先节点，不满足时记警告并忽略。"""
+    if not center_spec:
+        return None
+    if center_spec == "root":
+        return "root"
+    nb = len(bones)
+
+    def eff_parent(b):
+        if flat_group is not None and b in link and parents[b] == flat_group:
+            p = link[b]
+        else:
+            p = parents[b]
+        return alias.get(p, p) if p in alias else p
+
+    c_bone = None
+    if center_spec == "parent":
+        p = eff_parent(root_bone)
+        if 0 <= p < nb:
+            c_bone = p
+    elif human_b and center_spec in human_b:
+        c_bone = human_b[center_spec]
+    else:
+        for i, b in enumerate(bones):
+            if b.get("name") == center_spec or b.get("name_en") == center_spec:
+                c_bone = alias.get(i, i)
+                if i not in alias:
+                    break
+    valid = False
+    if c_bone is not None and c_bone != root_bone and 0 <= c_bone < nb:
+        cur = eff_parent(root_bone)
+        seen = {root_bone}
+        while 0 <= cur < nb and cur not in seen:
+            if cur == c_bone:
+                valid = True
+                break
+            seen.add(cur)
+            cur = eff_parent(cur)
+    c_node = bone_node(c_bone) if valid else None
+    if c_node is None:
+        if log:
+            log("SpringBone 规则：%s 的 center=%s 不是链首祖先节点，已忽略"
+                % (bones[root_bone]["name"] or ("bone%d" % root_bone), center_spec), "warn")
+        return None
+    return c_node
 
 
 def _euler_yxz(r):
@@ -892,18 +991,24 @@ def _discover_chains(nb, dyn, parents, link, bpos, human_b, vrm_of, include_lowe
         anc = anchor(r)
         limb = _limb_of(anc)
         flat_group = parents[r] if any(b in link for b in chain_bones) else None
+        ov = _match_chain_overrides(chain_bones, bones, cfg.chain_overrides if cfg is not None else ())
+        if ov.get("enabled") is False:
+            continue
         clen = (_est_chain_len_m(chain_bones, bones, bpos, parents, children, dyn, hset, aset, up, link, glob, scale)
                 if bones is not None else None)
         kind = _classify_chain(chain_bones, anc, limb, bpos, hips_y, is_flat=flat_group is not None,
                                bones=bones, chain_len_m=clen, classify=classify, guards=guards)
-        if kind == "skip":
+        if "kind" in ov:
+            kind = ov["kind"]
+        elif kind == "skip":
             continue
         if kind not in policies:
             kind = "hair"
         if kind == "skirt" and not include_lower:
             skipped_lower += 1
             continue
-        chains.append(_Chain(bones=chain_bones, kind=kind, anchor=anc, limb=limb, flat_group=flat_group))
+        chains.append(_Chain(bones=chain_bones, kind=kind, anchor=anc, limb=limb, flat_group=flat_group,
+                             override=ov))
     return chains, skipped_lower, up
 
 
@@ -1075,11 +1180,18 @@ def _segment_joint(seg_bones, length, policy, stiffness_mul, dyn, rbs, scale,
 def _plan_chain(chain, cfg, bones, rbs, dyn, parents, children, human_set, alias,
                 bpos, glob, scale, xf, bone_node, node_pos, up_fn, link,
                 bank, cloth_normals, hips_pos, stats, joint_limits=None, hips_y_vrm=None,
-                kept_base_by_bone=None):
+                kept_base_by_bone=None, human_b=None, log=None):
     """单条物理链的纯计算规划（抽稀、硬度、五条护栏、按碰撞掩码切链、碰撞筛选、腿部代理与半径收缩）。返回 list[_ChainPlan]。"""
     policy = cfg.policies[chain.kind]
     guards = cfg.guards
+    ov = chain.override or {}
     chain_bones = chain.bones
+    orig_root = chain_bones[0]
+    pin = ov.get("pin_roots", 0)
+    if pin > 0:
+        if pin >= len(chain_bones):
+            return []
+        chain_bones = chain_bones[pin:]
     if any(bone_node(b) is None for b in chain_bones):
         return []
     last = chain_bones[-1]
@@ -1100,7 +1212,7 @@ def _plan_chain(chain, cfg, bones, rbs, dyn, parents, children, human_set, alias
     length = math.dist(pos[last], tpos) + sum(
         math.dist(pos[a], pos[b]) for a, b in zip(chain_bones, chain_bones[1:]))
     min_len = (min(policy.min_len, _SKIRT_BRANCH_MIN_LEN)
-               if (chain.kind == "skirt" and up_fn(chain_bones[0]) >= 0) else policy.min_len)
+               if (chain.kind == "skirt" and up_fn(orig_root) >= 0) else policy.min_len)
     if length < min_len:
         stats.tiny += 1
         return []
@@ -1123,6 +1235,16 @@ def _plan_chain(chain, cfg, bones, rbs, dyn, parents, children, human_set, alias
             hit_ratio_ov = (min(guards.hit_len_ratio, guards.short_skirt_hit_ratio)
                             if guards.hit_len_ratio is not None else guards.short_skirt_hit_ratio)
 
+    # 逐链规则覆写（在短裙自动软化之后叠加，仍受 Guard 1/2/3 数学稳定性护栏保护）
+    pol_kw = {k: ov[k] for k in ("omega", "drag", "gravity", "hit_max", "collide") if k in ov}
+    if "omega" in pol_kw and policy.omega_max is not None and pol_kw["omega"] > policy.omega_max:
+        pol_kw["omega_max"] = pol_kw["omega"]
+    if "hit_max" in pol_kw and pol_kw["hit_max"] < policy.hit_min:
+        pol_kw["hit_min"] = pol_kw["hit_max"]
+    if pol_kw:
+        policy = replace(policy, **pol_kw)
+
+    excl_roles = ov.get("exclude_collider_roles") or ()
     on_head = chain.anchor in _HEAD
     is_lower_anchor = chain.anchor == "hips" or (chain.limb is not None and chain.limb[1] == "leg")
     split_by_mask = policy.collide and chain.kind in _MASK_SPLIT_KINDS
@@ -1136,6 +1258,9 @@ def _plan_chain(chain, cfg, bones, rbs, dyn, parents, children, human_set, alias
                 if guards.prune_unreachable_colliders and is_lower_anchor:
                     raw_ids = [ci for ci in raw_ids
                                if (bank.items[ci].anchor or bank.items[ci].role) not in ("head", "neck")]
+                if excl_roles:
+                    raw_ids = [ci for ci in raw_ids
+                               if _collider_role_bucket(bank.items[ci].anchor or bank.items[ci].role) not in excl_roles]
                 sig = tuple(raw_ids)
                 mask_cache[b] = sig
             return sig
@@ -1154,10 +1279,11 @@ def _plan_chain(chain, cfg, bones, rbs, dyn, parents, children, human_set, alias
     joints = []
     for i, b in enumerate(kept):
         drag_i = policy.drag
-        if narrow_drag:
-            drag_i = max(drag_i, guards.narrow_joint_drag)
-        if long_chain and i >= half_idx:
-            drag_i = max(drag_i, guards.long_chain_drag)
+        if "drag" not in ov:
+            if narrow_drag:
+                drag_i = max(drag_i, guards.narrow_joint_drag)
+            if long_chain and i >= half_idx:
+                drag_i = max(drag_i, guards.long_chain_drag)
         jt = _segment_joint(segs[i], math.dist(pts[i], pts[i + 1]), policy, cfg.stiffness_mul,
                             dyn, rbs, scale, guards=guards, drag_override=drag_i,
                             hit_ratio_override=hit_ratio_ov)
@@ -1187,9 +1313,12 @@ def _plan_chain(chain, cfg, bones, rbs, dyn, parents, children, human_set, alias
     for seg in segs:
         bounds.append(bounds[-1] + len(seg))
 
-    parent_dyn = up_fn(chain_bones[0])
+    parent_dyn = -1 if pin > 0 else up_fn(chain_bones[0])
     parent_kept = (kept_base_by_bone.get(parent_dyn)
                    if (kept_base_by_bone is not None and parent_dyn >= 0) else None)
+    chain_center = _resolve_chain_center(
+        ov.get("center"), chain_bones[0], chain.flat_group,
+        bones, parents, link, alias, human_b, bone_node, log)
     run_dropped_overlap = set()
     whole_normal = None
     if chain.kind == "skirt" and cloth_normals:
@@ -1221,6 +1350,8 @@ def _plan_chain(chain, cfg, bones, rbs, dyn, parents, children, human_set, alias
             ci = base_ci
             col = bank.items[ci]
             col_role = col.anchor or col.role
+            if excl_roles and _collider_role_bucket(col_role) in excl_roles:
+                continue
             if chain.limb and _limb_of(col_role) == chain.limb:
                 continue
             if on_head and not cfg.hair_arm_collide and (_limb_of(col_role) or ("", ""))[1] == "arm":
@@ -1303,6 +1434,7 @@ def _plan_chain(chain, cfg, bones, rbs, dyn, parents, children, human_set, alias
             collider_ids=ids,
             flat_group=chain.flat_group,
             next_node=run_next_node,
+            center=chain_center,
         ))
 
     return plans
@@ -1392,6 +1524,8 @@ def _emit_springs(plans, link, parents, bone_node, add_node, set_parent, bank, s
                 if last_n is not None:
                     set_parent(plan.next_node, last_n)
         sp = {"name": plan.name or ("spring%d" % len(springs)), "joints": joints}
+        if plan.center is not None:
+            sp["center"] = plan.center
         cg = bank.groups_for(plan.collider_ids)
         if cg:
             sp["colliderGroups"] = cg
@@ -1458,7 +1592,7 @@ def build_springs(model, parents, alias, human_b, glob, bpos, scale, xf,
             bpos, glob, scale, xf, bone_node, node_pos, up_fn, link,
             bank, cloth_normals, hips_pos, stats,
             joint_limits=joint_limits, hips_y_vrm=hips_y_vrm,
-            kept_base_by_bone=kept_base_by_bone,
+            kept_base_by_bone=kept_base_by_bone, human_b=human_b, log=log,
         ))
 
     if not plans:

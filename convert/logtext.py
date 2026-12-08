@@ -123,6 +123,10 @@ TEMPLATES = {
         "Limb IK helpers: reparented {0} helper bone(s) to follow their driving joint",
     "膝部累计付与：%d 根累计 100%% 的小腿辅助骨改为跟随膝盖，保留末端配饰物理":
         "Knee cumulative grants: reparented {0} 100%-grant shin helper(s) to the knee while preserving distal physics",
+    "规则改挂：%d 根非人形骨已按规则调整父骨骼":
+        "Rule reparent: reparented {0} non-humanoid bone(s) per rules",
+    "SpringBone 规则：%s 的 center=%s 不是链首祖先节点，已忽略":
+        "SpringBone rule: center={1} for {0} is not an ancestor of the chain root; ignored",
     "绕序自动判定（手性修正后）：与法线同向 %d 面 / 反向 %d 面 → %s":
         "Winding (after the handedness fix): {0} faces agree with the normals / {1} oppose → {2}",
     "需要反转": "flip",
