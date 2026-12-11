@@ -111,7 +111,7 @@ DATA_DIR = _data_dir()
 # Unity 资源包解出的深层目录树超过 260 字符时 open / makedirs 才不会报 FileNotFoundError
 import formats.longpath  # noqa: E402,F401
 from formats import archive, vrmio  # noqa: E402
-from convert import logtext, parallel, pipeline, rules as rules_mod, vrm_edit  # noqa: E402
+from convert import logtext, parallel, pipeline, pmx_preview, rules as rules_mod, vrm_edit  # noqa: E402
 from convert.vrmconv import textures  # noqa: E402
 from ui.version import __version__  # noqa: E402
 
@@ -200,15 +200,21 @@ _PREVIEW_KEEP = 3
 _EXTRACT_KEEP = 3
 
 
-def _opts_sig(opts):
-    sig = json.dumps({k: v for k, v in opts.items() if k not in _PREVIEW_IGNORE}, sort_keys=True,
-                     ensure_ascii=False)
+def _opts_sig(opts, mode="vrm"):
+    if mode == "pmx":
+        sub = {k: opts.get(k) for k in ("fbx", "uemodel", "psk", "xps")}
+        sub["double_sided"] = bool((opts.get("vrm") or {}).get("double_sided"))
+    else:
+        sub = {k: v for k, v in opts.items() if k not in _PREVIEW_IGNORE}
+    sig = json.dumps(sub, sort_keys=True, ensure_ascii=False)
     return hashlib.md5(sig.encode("utf-8")).hexdigest()[:12]
 
 
-def _preview_key(src, opts, member=None, rules_sig=""):
-    """临时预览 VRM 的缓存键：源文件 + 修改时间 + 转换设置的指纹 + 规则指纹（容器内单模型再加 member）。"""
-    base = "%s|%s|%s|%s" % (os.path.normcase(src), os.path.getmtime(src), _opts_sig(opts), rules_sig or "")
+def _preview_key(src, opts, member=None, rules_sig="", mode="vrm"):
+    """预览缓存键：模式 + 源文件 + 修改时间 + 转换设置的指纹 + 规则指纹（容器内单模型再加 member）。"""
+    rs = "" if mode == "pmx" else (rules_sig or "")
+    osig = "raw" if (mode == "pmx" and src.lower().endswith(".pmx")) else _opts_sig(opts, mode)
+    base = "%s|%s|%s|%s|%s" % (mode, os.path.normcase(src), os.path.getmtime(src), osig, rs)
     return base if member is None else "%s|%s" % (base, member)
 
 
@@ -225,8 +231,8 @@ def _default_member(members):
     return max(members, key=lambda m: m["size"])
 
 
-def _pv_res(url, name, source, member=None, model=None):
-    res = {"url": url, "name": name, "source": source}
+def _pv_res(url, name, source, member=None, model=None, kind="vrm"):
+    res = {"url": url, "name": name, "source": source, "kind": kind}
     if member is not None:
         res["member"] = member
     if model is not None:
@@ -1201,8 +1207,103 @@ class Backend:
         ).start()
         return {"pending": True}
 
-    def _resolve_container_member(self, fid, f, ext, member, opts, force_temp=False):
-        """容器已解压时解析要预览的成员（正式输出 VRM 优先，force_temp 时强制按当前设置生成临时 VRM）。需在 self.lock 内调用。"""
+    def _file_url(self, path):
+        return "/file/%s/%s" % (self.token_for(path), urllib.parse.quote(os.path.basename(path)))
+
+    def _run_pmx_preview(self, fid, key, opts, out_dir, member_info=None, src=None, keep_limit=None,
+                         source_tag="preview"):
+        """后台线程体：生成原始 PMX 直通预览 GLB（不做 VRM 修正）并更新缓存 / 推送事件。"""
+        member_rel = member_info["rel"] if member_info else None
+        model_hint = member_info["name"] if member_info else None
+        try:
+            self.emit(type="preview_busy", file=fid)
+            os.makedirs(out_dir, exist_ok=True)
+            with self.lock:
+                if self.files.get(fid) is None:
+                    shutil.rmtree(out_dir, ignore_errors=True)
+                    return
+            pv_log = self._preview_log(fid)
+            if member_info is not None:
+                m_path = member_info["path"]
+                m_kind = member_info.get("kind") or pipeline.classify(m_path)
+                if m_kind == "pmx":
+                    pmx_path = m_path
+                else:
+                    pmxs = pipeline.to_pmx(m_path, m_kind, os.path.join(out_dir, "pmx"), opts, pv_log)
+                    pmx_path = pmxs[-1]
+            else:
+                s_kind = pipeline.classify(src)
+                if s_kind == "pmx":
+                    pmx_path = src
+                else:
+                    pmxs = pipeline.to_pmx(src, s_kind, os.path.join(out_dir, "pmx"), opts, pv_log)
+                    pmx_path = pmxs[-1]
+            display_name = os.path.basename(pmx_path)
+            stem = _safe_name(model_hint or os.path.splitext(display_name)[0])
+            glb_path = os.path.join(out_dir, stem + ".glb")
+            pmx_preview.build_glb(pmx_path, glb_path, log=pv_log, threads=parallel.threads())
+            url = self._file_url(glb_path)
+            model = model_hint or vrm_edit.model_key(pmx_path)
+            evict = []
+            with self.lock:
+                self.preview_jobs.discard(key)
+                ff = self.files.get(fid)
+                if ff is None:
+                    evict.append(out_dir)
+                else:
+                    cache = ff.setdefault("previews", {})
+                    cache[key] = (url, glb_path, out_dir, False, display_name)
+                    limit = keep_limit or _PREVIEW_KEEP
+                    for old in list(cache)[:-limit]:
+                        evict.append(cache.pop(old)[2])
+                    show = (ff.get("preview_want") == key)
+                    if show:
+                        ff["preview"] = url
+                        ff["preview_path"] = None
+            for d in evict:
+                shutil.rmtree(d, ignore_errors=True)
+            if ff is not None and show:
+                self.emit(type="preview", file=fid,
+                          **_pv_res(url, display_name, source_tag, member=member_rel, model=model, kind="pmx"))
+        except Exception as e:  # noqa: BLE001
+            with self.lock:
+                self.preview_jobs.discard(key)
+            err = "%s: %s" % (type(e).__name__, e)
+            self._log_failure(err, traceback.format_exc(), fid, prefix="[预览] ")
+            self.emit(type="preview", file=fid, error=err, error_en=logtext.to_en(err))
+
+    def _start_pmx_preview(self, fid, f, src, opts, member_info=None, keep_limit=None, source_tag="preview"):
+        """查 PMX 直通预览 GLB 缓存，命中直接返回结果 dict，未命中起后台线程。需在 self.lock 内调用。"""
+        member_rel = member_info["rel"] if member_info else None
+        key_src = member_info["path"] if (member_info and member_info.get("kind") == "pmx") else src
+        try:
+            key = _preview_key(key_src, opts, member=member_rel, mode="pmx")
+        except OSError:
+            return {"error": "file not found"}
+        f["preview_want"] = key
+        cache = f.setdefault("previews", {})
+        if key in cache and os.path.isfile(cache[key][1]):
+            entry = cache[key]
+            url, glb = entry[0], entry[1]
+            display_name = entry[4] if len(entry) > 4 else os.path.basename(key_src)
+            cache[key] = cache.pop(key)
+            f["preview"] = url
+            f["preview_path"] = None
+            model = (member_info["name"] if member_info else None) or vrm_edit.model_key(display_name)
+            return _pv_res(url, display_name, source_tag, member=member_rel, model=model, kind="pmx")
+        if key in self.preview_jobs:
+            return {"pending": True}
+        self.preview_jobs.add(key)
+        out_dir = os.path.join(self.tmp, fid, hashlib.md5(key.encode("utf-8")).hexdigest()[:10])
+        threading.Thread(
+            target=self._run_pmx_preview,
+            args=(fid, key, opts, out_dir, member_info, src, keep_limit, source_tag),
+            daemon=True,
+        ).start()
+        return {"pending": True}
+
+    def _resolve_container_member(self, fid, f, ext, member, opts, force_temp=False, want_pmx=False):
+        """容器已解压时解析要预览的成员（跟随当前目标：VRM 模式优先正式 VRM，PMX 模式原样预览 PMX）。需在 self.lock 内调用。"""
         members = ext["members"]
         want = member or f.get("active_member")
         m = self._find_member(members, want)
@@ -1213,19 +1314,30 @@ class Backend:
         if m is None:
             return {"error": "file not found"}
         f["active_member"] = m["rel"]
+        keep = max(_PREVIEW_KEEP, min(8, len(members)))
+        if want_pmx:
+            if not force_temp:
+                out_pmx = next((o for o in f["outputs"] if o.get("kind") == "pmx"
+                                and os.path.isfile(o["path"]) and vrm_edit.model_key(o["path"]) == m["name"]), None)
+                if out_pmx:
+                    mi = {"rel": m["rel"], "name": m["name"], "path": out_pmx["path"], "kind": "pmx"}
+                    return self._start_pmx_preview(fid, f, out_pmx["path"], opts, member_info=mi,
+                                                   keep_limit=keep, source_tag="output")
+            tag = "output" if m["kind"] == "pmx" else "preview"
+            return self._start_pmx_preview(fid, f, f["path"], opts, member_info=m, keep_limit=keep, source_tag=tag)
         if not force_temp:
             out_vrm = next((o for o in f["outputs"] if o.get("url") and vrm_edit.model_key(o["path"]) == m["name"]), None)
             if out_vrm:
                 f["preview_want"] = ("output", out_vrm["path"])
                 return _pv_res(out_vrm["url"], out_vrm["name"], "output", member=m["rel"], model=m["name"])
-        keep = max(_PREVIEW_KEEP, min(8, len(members)))
         return self._start_vrm_preview(fid, f, f["path"], opts, member_info=m, keep_limit=keep)
 
     def preview(self, fid, output=None, member=None, force_temp=False):
-        """→ {"url", "name", "source", "model", …} 立即可看；或 {"pending": True}（后台完成后发 preview 事件）。
+        """→ {"url", "name", "source", "kind", "model", …} 立即可看；或 {"pending": True}（后台完成后发 preview 事件）。
 
-        所有格式统一走 VRM 预览：有正式输出 VRM 时直接加载（force_temp=True 时绕过旧输出以预览新设置/规则）；
-        否则快速转一份临时 VRM 并按设置缓存；压缩包 / unitypackage 仅转换选中的单个成员（member）。
+        预览形态跟随当前「转换成」目标：
+          * VRM 1.0 / 0.x 模式：一律看 VRM 预览（即使点了旧的 .pmx 输出链接也转成 VRM 展示）；
+          * 只转 PMX 模式：一律看原样 PMX 直通 GLB 预览（不做朝向/绕序/T-pose/VRM 修正；直接拖入的 .vrm 仍看 VRM）。
         """
         with self.lock:
             f = self.files.get(fid)
@@ -1235,8 +1347,9 @@ class Backend:
                 return _pv_res(self._outputs([f["path"]])[0]["url"], f["name"],
                                "output", model=vrm_edit.model_key(f["path"]))
             self._refresh_rules()
+            want_pmx = (self.opts.get("target") == "pmx")
             opts = json.loads(json.dumps(self.opts))
-            opts["target"] = "vrm"
+            opts["target"] = "pmx" if want_pmx else "vrm"
             outs = f["outputs"]
 
             # 1) 指定了 output 序号
@@ -1249,54 +1362,95 @@ class Backend:
                 mem_rel = matched["rel"] if matched else None
                 if matched:
                     f["active_member"] = mem_rel
-                if o.get("url") and not force_temp:
-                    f["preview_want"] = ("output", o["path"])
-                    return _pv_res(o["url"], o["name"], "output", member=mem_rel, model=m_key)
-                if o.get("url") and force_temp:
-                    # 强制重生成临时 VRM：必须从源文件（或容器对应成员）重转，不能把 .vrm 当作输入
+                if want_pmx:
+                    if o.get("kind") == "pmx" and not force_temp:
+                        if not os.path.isfile(o["path"]):
+                            return {"error": "file not found"}
+                        mi = {"rel": mem_rel, "name": m_key, "path": o["path"], "kind": "pmx"} if mem_rel else None
+                        return self._start_pmx_preview(fid, f, o["path"], opts, member_info=mi, source_tag="output")
+                    # 强制刷新或点了旧 VRM 输出：回落到源文件/容器成员按 PMX 模式预览
                     if f["kind"] in pipeline.CONTAINERS:
                         ext = self._valid_extract(f)
                         if ext:
-                            return self._resolve_container_member(fid, f, ext, mem_rel or m_key, opts, force_temp=True)
+                            return self._resolve_container_member(fid, f, ext, mem_rel or m_key, opts,
+                                                                  force_temp=force_temp, want_pmx=True)
                         member = mem_rel or m_key
                         output = None
                     else:
-                        pmxs = [x for x in outs if x.get("kind") == "pmx" and os.path.isfile(x["path"])]
-                        src = pmxs[-1]["path"] if pmxs else f["path"]
-                        return self._start_vrm_preview(fid, f, src, opts)
-                if output is not None:
-                    if not os.path.isfile(o["path"]):
-                        return {"error": "file not found"}
-                    return self._start_vrm_preview(fid, f, o["path"], opts)
+                        tag = "output" if f["kind"] == "pmx" else "preview"
+                        return self._start_pmx_preview(fid, f, f["path"], opts, source_tag=tag)
+                else:
+                    if o.get("url") and not force_temp:
+                        f["preview_want"] = ("output", o["path"])
+                        return _pv_res(o["url"], o["name"], "output", member=mem_rel, model=m_key)
+                    if o.get("url") and force_temp:
+                        # 强制重生成临时 VRM：必须从源文件（或容器对应成员）重转，不能把 .vrm 当作输入
+                        if f["kind"] in pipeline.CONTAINERS:
+                            ext = self._valid_extract(f)
+                            if ext:
+                                return self._resolve_container_member(fid, f, ext, mem_rel or m_key, opts, force_temp=True)
+                            member = mem_rel or m_key
+                            output = None
+                        else:
+                            pmxs = [x for x in outs if x.get("kind") == "pmx" and os.path.isfile(x["path"])]
+                            src = pmxs[-1]["path"] if pmxs else f["path"]
+                            return self._start_vrm_preview(fid, f, src, opts)
+                    if output is not None:
+                        if not os.path.isfile(o["path"]):
+                            return {"error": "file not found"}
+                        return self._start_vrm_preview(fid, f, o["path"], opts)
 
             # 2) 压缩包 / unitypackage
             if f["kind"] in pipeline.CONTAINERS:
                 ext = self._valid_extract(f)
                 if ext:
-                    return self._resolve_container_member(fid, f, ext, member, opts, force_temp=force_temp)
-                vrms = [o for o in outs if o.get("url")] if not force_temp else []
-                if vrms:
-                    want = member or f.get("active_member")
-                    matched_m = self._find_member(f.get("members") or [], want) if want else None
-                    pick = None
-                    if matched_m:
-                        pick = next((o for o in vrms if vrm_edit.model_key(o["path"]) == matched_m["name"]), None)
-                    elif member:
-                        pick = next((o for o in vrms if vrm_edit.model_key(o["path"]) == member), None)
-                    elif not member:
-                        pick = vrms[0]
-                    if pick:
-                        mk = vrm_edit.model_key(pick["path"])
-                        mm = matched_m or next((m for m in (f.get("members") or []) if m["name"] == mk), None)
-                        if mm:
-                            f["active_member"] = mm["rel"]
-                        f["preview_want"] = ("output", pick["path"])
-                        return _pv_res(pick["url"], pick["name"], "output",
-                                       member=mm["rel"] if mm else None, model=mk)
-                # 尚未解压缓存：后台解压后再对单个成员生成临时 VRM
-                rsig = self.rules_sig
-                run_opts = self._with_rules_dir(opts)
-                want_token = ("extract", fid, member or f.get("active_member"), _opts_sig(opts), rsig, bool(force_temp))
+                    return self._resolve_container_member(fid, f, ext, member, opts,
+                                                          force_temp=force_temp, want_pmx=want_pmx)
+                if not want_pmx:
+                    vrms = [o for o in outs if o.get("url")] if not force_temp else []
+                    if vrms:
+                        want = member or f.get("active_member")
+                        matched_m = self._find_member(f.get("members") or [], want) if want else None
+                        pick = None
+                        if matched_m:
+                            pick = next((o for o in vrms if vrm_edit.model_key(o["path"]) == matched_m["name"]), None)
+                        elif member:
+                            pick = next((o for o in vrms if vrm_edit.model_key(o["path"]) == member), None)
+                        elif not member:
+                            pick = vrms[0]
+                        if pick:
+                            mk = vrm_edit.model_key(pick["path"])
+                            mm = matched_m or next((m for m in (f.get("members") or []) if m["name"] == mk), None)
+                            if mm:
+                                f["active_member"] = mm["rel"]
+                            f["preview_want"] = ("output", pick["path"])
+                            return _pv_res(pick["url"], pick["name"], "output",
+                                           member=mm["rel"] if mm else None, model=mk)
+                else:
+                    pmxs = [o for o in outs if o.get("kind") == "pmx" and os.path.isfile(o["path"])] if not force_temp else []
+                    if pmxs:
+                        want = member or f.get("active_member")
+                        matched_m = self._find_member(f.get("members") or [], want) if want else None
+                        pick = None
+                        if matched_m:
+                            pick = next((o for o in pmxs if vrm_edit.model_key(o["path"]) == matched_m["name"]), None)
+                        elif member:
+                            pick = next((o for o in pmxs if vrm_edit.model_key(o["path"]) == member), None)
+                        elif not member:
+                            pick = pmxs[0]
+                        if pick:
+                            mk = vrm_edit.model_key(pick["path"])
+                            mm = matched_m or next((m for m in (f.get("members") or []) if m["name"] == mk), None)
+                            if mm:
+                                f["active_member"] = mm["rel"]
+                            mi = {"rel": mm["rel"], "name": mk, "path": pick["path"], "kind": "pmx"} if mm else None
+                            return self._start_pmx_preview(fid, f, pick["path"], opts, member_info=mi, source_tag="output")
+                # 尚未解压缓存：后台解压后再对单个成员生成预览
+                rsig = "" if want_pmx else self.rules_sig
+                run_opts = opts if want_pmx else self._with_rules_dir(opts)
+                mode = "pmx" if want_pmx else "vrm"
+                want_token = ("extract", mode, fid, member or f.get("active_member"),
+                              _opts_sig(opts, mode), rsig, bool(force_temp))
                 f["preview_want"] = want_token
                 if want_token in self.preview_jobs:
                     return {"pending": True}
@@ -1305,6 +1459,7 @@ class Backend:
 
                 def work_container():
                     keep_key = None
+                    pmx_tag = "preview"
                     try:
                         self.emit(type="preview_busy", file=fid, stage="extract")
                         ext_now = self._extract_sync(fid)
@@ -1321,37 +1476,67 @@ class Backend:
                             if m is None:
                                 m = _default_member(members)
                             ff["active_member"] = m["rel"]
-                            out_vrm = (None if force_temp else next(
-                                (o for o in ff["outputs"] if o.get("url")
-                                 and vrm_edit.model_key(o["path"]) == m["name"]), None))
-                            if out_vrm:
-                                ff["preview_want"] = ("output", out_vrm["path"])
-                                res_ev = _pv_res(out_vrm["url"], out_vrm["name"], "output",
-                                                 member=m["rel"], model=m["name"])
-                            else:
-                                res_ev = None
-                                key = _preview_key(ff["path"], opts, member=m["rel"], rules_sig=rsig)
+                            res_ev = None
+                            if want_pmx:
+                                out_pmx = (None if force_temp else next(
+                                    (o for o in ff["outputs"] if o.get("kind") == "pmx"
+                                     and os.path.isfile(o["path"]) and vrm_edit.model_key(o["path"]) == m["name"]), None))
+                                pmx_m = ({"rel": m["rel"], "name": m["name"], "path": out_pmx["path"], "kind": "pmx"}
+                                         if out_pmx else m)
+                                pmx_tag = "output" if (out_pmx or m["kind"] == "pmx") else "preview"
+                                key_src = pmx_m["path"] if pmx_m["kind"] == "pmx" else ff["path"]
+                                key = _preview_key(key_src, opts, member=m["rel"], mode="pmx")
                                 ff["preview_want"] = key
                                 cache = ff.setdefault("previews", {})
                                 if key in cache and os.path.isfile(cache[key][1]):
-                                    url, vrm = cache[key][:2]
+                                    entry = cache[key]
+                                    url = entry[0]
+                                    disp = entry[4] if len(entry) > 4 else os.path.basename(key_src)
                                     cache[key] = cache.pop(key)
-                                    ff["preview"], ff["preview_path"] = url, vrm
-                                    res_ev = _pv_res(url, os.path.basename(vrm), "preview",
-                                                     member=m["rel"], model=m["name"])
+                                    ff["preview"], ff["preview_path"] = url, None
+                                    res_ev = _pv_res(url, disp, pmx_tag, member=m["rel"], model=m["name"], kind="pmx")
                                 elif key not in self.preview_jobs:
                                     self.preview_jobs.add(key)
                                     keep_key = key
+                                    m = pmx_m
                                     out_dir = os.path.join(self.tmp, fid,
                                                            hashlib.md5(key.encode("utf-8")).hexdigest()[:10])
                                     keep_limit = max(_PREVIEW_KEEP, min(8, len(members)))
+                            else:
+                                out_vrm = (None if force_temp else next(
+                                    (o for o in ff["outputs"] if o.get("url")
+                                     and vrm_edit.model_key(o["path"]) == m["name"]), None))
+                                if out_vrm:
+                                    ff["preview_want"] = ("output", out_vrm["path"])
+                                    res_ev = _pv_res(out_vrm["url"], out_vrm["name"], "output",
+                                                     member=m["rel"], model=m["name"])
+                                else:
+                                    key = _preview_key(ff["path"], opts, member=m["rel"], rules_sig=rsig)
+                                    ff["preview_want"] = key
+                                    cache = ff.setdefault("previews", {})
+                                    if key in cache and os.path.isfile(cache[key][1]):
+                                        url, vrm = cache[key][:2]
+                                        cache[key] = cache.pop(key)
+                                        ff["preview"], ff["preview_path"] = url, vrm
+                                        res_ev = _pv_res(url, os.path.basename(vrm), "preview",
+                                                         member=m["rel"], model=m["name"])
+                                    elif key not in self.preview_jobs:
+                                        self.preview_jobs.add(key)
+                                        keep_key = key
+                                        out_dir = os.path.join(self.tmp, fid,
+                                                               hashlib.md5(key.encode("utf-8")).hexdigest()[:10])
+                                        keep_limit = max(_PREVIEW_KEEP, min(8, len(members)))
                         if res_ev is not None:
                             self.emit(type="preview", file=fid, **res_ev)
                         elif keep_key is not None:
                             with self.lock:
                                 self.preview_jobs.discard(want_token)
-                            self._run_vrm_preview(fid, keep_key, run_opts, out_dir,
-                                                  member_info=m, keep_limit=keep_limit)
+                            if want_pmx:
+                                self._run_pmx_preview(fid, keep_key, run_opts, out_dir,
+                                                      member_info=m, keep_limit=keep_limit, source_tag=pmx_tag)
+                            else:
+                                self._run_vrm_preview(fid, keep_key, run_opts, out_dir,
+                                                      member_info=m, keep_limit=keep_limit)
                             return
                     except Exception as e:  # noqa: BLE001
                         pw = _pw_kind(e)
@@ -1366,6 +1551,13 @@ class Backend:
                 return {"pending": True}
 
             # 3) 单文件格式（PMX / FBX / uemodel / psk / xps）
+            if want_pmx:
+                if f["kind"] == "pmx":
+                    return self._start_pmx_preview(fid, f, f["path"], opts, source_tag="output")
+                pmxs = [o for o in outs if o.get("kind") == "pmx" and os.path.isfile(o["path"])] if not force_temp else []
+                if pmxs:
+                    return self._start_pmx_preview(fid, f, pmxs[-1]["path"], opts, source_tag="output")
+                return self._start_pmx_preview(fid, f, f["path"], opts, source_tag="preview")
             vrms = [o for o in outs if o.get("url")] if not force_temp else []
             if vrms:
                 f["preview_want"] = ("output", vrms[-1]["path"])

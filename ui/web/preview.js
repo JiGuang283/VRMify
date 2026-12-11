@@ -2,7 +2,7 @@
 import { BONE_COLORS, Viewer } from '/viewer/viewer-core.js';
 import { $, S, api, errText, esc, t, toast } from './core.js';
 import { renderFile } from './files.js';
-import { flushOpts, previewOptsSig } from './options.js';
+import { flushOpts, getOpt, previewOptsSig } from './options.js';
 import { T, leaveTune, loadTune, modelOf, springParams } from './tune.js';
 import { reportClientLog } from './run.js';
 
@@ -45,16 +45,36 @@ export function showBusy(text) { $('pvBusy').hidden = !text; $('pvBusyText').tex
 
 export function syncPreviewBar() {
   const pv = S.pv, active = !!pv.fid && pv.fid === S.current;
+  const isPmx = active && pv.kind === 'pmx';
   const isTemp = active && pv.source === 'preview';
-  $('pvBadge').hidden = !isTemp;
+  const badge = $('pvBadge');
+  if (isPmx) {
+    badge.textContent = t(isTemp ? 'pvPmxTempBadge' : 'pvPmxBadge');
+    badge.hidden = false;
+  } else if (isTemp) {
+    badge.textContent = t('pvTempBadge');
+    badge.hidden = false;
+  } else {
+    badge.hidden = true;
+  }
   const ref = $('pvRefresh');
-  ref.hidden = !(isTemp && pv.stale);
+  ref.hidden = !(active && pv.stale);
   ref.title = t('pvRefreshTip');
+  const hideVrm = isPmx;
+  $('motionSeg').hidden = hideVrm;
+  $('pvSpring').closest('label').hidden = hideVrm;
+  $('tuneBtn').hidden = hideVrm;
+  if (hideVrm && openPanel() === 'tunePanel') showPanel(null);
 }
 
 export function syncPreviewStale() {
-  if (S.pv.fid !== S.current || S.pv.source !== 'preview') return;
-  const stale = !!S.pv.optsSig && S.pv.optsSig !== previewOptsSig();
+  if (S.pv.fid !== S.current || !S.pv.kind) return;
+  const f = S.files.find((x) => x.id === S.current);
+  if (!f || f.kind === 'vrm') return;
+  const wantKind = getOpt('target') === 'pmx' ? 'pmx' : 'vrm';
+  const kindMismatch = wantKind !== S.pv.kind;
+  const optsMismatch = S.pv.source === 'preview' && !!S.pv.optsSig && S.pv.optsSig !== previewOptsSig();
+  const stale = kindMismatch || optsMismatch;
   if (S.pv.stale !== stale) {
     S.pv.stale = stale;
     syncPreviewBar();
@@ -78,7 +98,7 @@ export async function previewFile(id, opts) {
   const sameFile = (id === prev);
   S.current = id;
   if (!sameFile) {
-    S.pv = { fid: id, member: o.member ?? null, source: null, model: null, optsSig: null, stale: false };
+    S.pv = { fid: id, member: o.member ?? null, source: null, kind: null, model: null, optsSig: null, stale: false };
     syncPreviewBar();
   } else if (o.member !== undefined) {
     S.pv.member = o.member;
@@ -86,7 +106,7 @@ export async function previewFile(id, opts) {
   if (!sameFile && prev) renderFile(prev);
   renderFile(id);
   // the tune panel opens with the preview once there is a VRM to tune, unless another panel is open
-  if (!openPanel()) S.autoTune = true;
+  if (!openPanel() && getOpt('target') !== 'pmx') S.autoTune = true;
   activeLoads++;
   try {
     await flushOpts();
@@ -135,19 +155,23 @@ export async function loadModel(url, name, keepView, meta) {
     modelUrl = url;
     if (meta) {
       const source = meta.source || 'output';
-      const optsSig = source === 'preview' ? (meta.optsSig || previewOptsSig()) : null;
+      const kind = meta.kind || info.kind || 'vrm';
+      const optsSig = meta.optsSig || previewOptsSig();
+      const wantKind = getOpt('target') === 'pmx' ? 'pmx' : 'vrm';
+      const f = S.files.find((x) => x.id === S.current);
+      const canStale = !!(f && f.kind !== 'vrm');
       S.pv = {
         fid: S.current,
         member: 'member' in meta ? meta.member : null,
         source,
+        kind,
         model: meta.model || modelOf(url) || modelOf(name),
         optsSig,
-        stale: source === 'preview' && !!optsSig && optsSig !== previewOptsSig(),
+        stale: canStale && ((wantKind !== kind) || (source === 'preview' && !!optsSig && optsSig !== previewOptsSig())),
       };
-      const f = S.files.find((x) => x.id === S.current);
       if (f && S.pv.member) f.active_member = S.pv.member;
     } else {
-      S.pv.stale = S.pv.source === 'preview' && !!S.pv.optsSig && S.pv.optsSig !== previewOptsSig();
+      syncPreviewStale();
     }
     $('pvEmpty').hidden = true;
     $('pvHint').hidden = false;
@@ -155,7 +179,7 @@ export async function loadModel(url, name, keepView, meta) {
     $('pvTitle').title = name;
     syncPreviewBar();
     if (S.current) renderFile(S.current);
-    if (!T.dirty) loadTune();         // the Tune panel shows the model on screen (an archive can hold several)
+    if (!T.dirty && viewer.kind !== 'pmx') loadTune();         // the Tune panel shows VRM models only
   } catch (e) {
     if (seq !== loadSeq) return;
     const msg = e && e.message ? e.message : String(e);
@@ -194,11 +218,23 @@ for (const [p, btn] of Object.entries(PANELS)) {
 // ---- info + expression panels
 export function fillPreviewPanels(info) {
   if (!info) return;
-  const rows = [['VRM', info.spec], [t('iHeight'), info.height.toFixed(2) + ' m'], [t('iHumanoid'), info.humanBones],
-    [t('iTris'), info.triangles.toLocaleString()], [t('iMats'), info.materials], [t('iTex'), info.textures],
-    [t('iExpr'), info.expressions.length], ['SpringBone', info.springs ? t('iChains', { n: info.springs, j: info.joints }) : '—'],
-    [t('iColliders'), info.colliders]];
-  if (info.bones) rows.splice(2, 0, [t('iBones'), t('iBonesV', { n: info.bones.total, u: info.bones.unused })]);
+  let rows;
+  if (info.kind === 'pmx') {
+    const hText = info.heightUnits != null
+      ? t('iHeightPmx', { u: info.heightUnits.toFixed(1), m: info.height.toFixed(2) })
+      : info.height.toFixed(2) + ' m';
+    rows = [[t('iFormat'), 'PMX'], [t('iHeight'), hText],
+      [t('iTris'), info.triangles.toLocaleString()], [t('iMats'), info.materials], [t('iTex'), info.textures],
+      [t('iExpr'), info.expressions.length]];
+    if (info.bones) rows.splice(2, 0, [t('iBones'), t('iBonesPmx', { n: info.bones.total, ik: info.bones.ik || 0, u: info.bones.unused })]);
+    if (info.rigidBodies || info.joints) rows.push([t('iPmxPhys'), t('iPmxPhysV', { rb: info.rigidBodies || 0, j: info.joints || 0 })]);
+  } else {
+    rows = [['VRM', info.spec], [t('iHeight'), info.height.toFixed(2) + ' m'], [t('iHumanoid'), info.humanBones],
+      [t('iTris'), info.triangles.toLocaleString()], [t('iMats'), info.materials], [t('iTex'), info.textures],
+      [t('iExpr'), info.expressions.length], ['SpringBone', info.springs ? t('iChains', { n: info.springs, j: info.joints }) : '—'],
+      [t('iColliders'), info.colliders]];
+    if (info.bones) rows.splice(2, 0, [t('iBones'), t('iBonesV', { n: info.bones.total, u: info.bones.unused })]);
+  }
   $('infoList').innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('');
   const box = $('exprList'); box.innerHTML = '';
   for (const e of info.expressions) {
@@ -225,7 +261,8 @@ const segClick = (id, attr, fn) => $(id).addEventListener('click', (e) => {
 segClick('frameSeg', 'data-frame', (k) => viewer.frame(k));
 $('pvRefresh').onclick = () => {
   if (!S.current) return;
-  previewFile(S.current, { member: S.pv.member || S.pv.model || undefined, keepView: true, forceTemp: true });
+  const wantKind = getOpt('target') === 'pmx' ? 'pmx' : 'vrm';
+  previewFile(S.current, { member: S.pv.member || S.pv.model || undefined, keepView: true, forceTemp: wantKind === S.pv.kind });
 };
 // R / Home: back to the selected framing (not while typing in a field)
 document.addEventListener('keydown', (e) => {
@@ -237,8 +274,8 @@ segClick('bgSeg', 'data-bg', (c) => viewer.setBackground(c));
 $('pvSpring').addEventListener('change', () => viewer.setSpring($('pvSpring').checked));
 
 // ---- skeleton overlay: bones coloured by role, legend with counts, name + parent of the bone under the pointer
-const BONE_KINDS = ['humanoid', 'weighted', 'spring', 'control', 'unused'];
-const kindLabel = (k) => t({ humanoid: 'bHumanoid', weighted: 'bWeighted',
+const BONE_KINDS = ['humanoid', 'ik', 'weighted', 'spring', 'control', 'unused'];
+const kindLabel = (k) => t({ humanoid: 'bHumanoid', ik: 'bIk', weighted: 'bWeighted',
   spring: 'bSpring', control: 'bControl', unused: 'bUnused' }[k]);
 function fillLegend() {
   const on = $('pvBones').checked && viewer.loaded;

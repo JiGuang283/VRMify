@@ -154,6 +154,8 @@ TEMPLATES = {
     "%s：%d 个表情": "{0}: {1} morphs",
     "已写出 %s（%.2f MB）· 节点 %d · morph target %d · 表情 %d":
         "Wrote {0} ({1} MB) · {2} nodes · {3} morph targets · {4} expressions",
+    "PMX 预览：%.2f MB · 顶点 %d · 三角面 %d · 骨骼 %d（IK %d）· 材质 %d · 表情 %d":
+        "PMX preview: {0} MB · {1} vertices · {2} triangles · {3} bones ({4} IK) · {5} materials · {6} morphs",
     "骨骼：已去掉 %d 个不起作用的节点（%s），保留 %d 个": "Bones: removed {0} nodes that do nothing ({1}), {2} kept",
     "无权重且不属于 humanoid、物理的骨，包括中间的控制骨":
         "unweighted, not humanoid or physics, including the intermediate control bones",

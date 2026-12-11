@@ -93,7 +93,7 @@
 | **zip / 7z / rar** | lists models inside so you can preview any one on demand, or converts them all; supports entering a password for encrypted archives (7z / rar / AES zip use 7-Zip, WinRAR, Bandizip or `unrar`; unencrypted 7z / rar also work with built-in `tar` on Windows & macOS) |
 | **VRM** | opens in the preview and the Tune panel |
 
-Output: **VRM 1.0** or **VRM 0.x** (both with SpringBone physics), or **PMX** only.
+Output: **VRM 1.0** or **VRM 0.x** (both with SpringBone physics), or **PMX** only (in *PMX only* mode, the preview shows the raw PMX as-is with its original facing, textures, skeleton/IK bones and vertex morphs).
 
 ## What the conversion does
 

@@ -263,6 +263,25 @@ def run(exe, inputs, tmp, report, timeout):
         if code != 200 or not body.startswith(b"glTF"):
             raise Failed("临时 VRM 预览取不到：%s" % pv)
 
+        # 切到「只转 PMX」模式：验证原样 PMX 直通预览 GLB（kind="pmx" 且不含 VRMC_vrm），再切回 VRM
+        c.json("/api/options", {"opts": {"target": "pmx"}})
+        pmx_seq = c.json("/api/state")["seq"]
+        pv_pmx = c.json("/api/preview", {"id": pmx_id})
+        if pv_pmx.get("pending"):
+            pv_end = time.time() + timeout
+            while time.time() < pv_end:
+                for ev in c.json("/api/events?after=%d" % pmx_seq, timeout=30)["events"]:
+                    pmx_seq = max(pmx_seq, ev["seq"])
+                    if ev.get("type") == "preview" and ev.get("file") == pmx_id:
+                        pv_pmx = ev
+                        break
+                if pv_pmx.get("url") or pv_pmx.get("error"):
+                    break
+        code, body = c.get(pv_pmx.get("url") or "/missing")
+        if code != 200 or not body.startswith(b"glTF") or pv_pmx.get("kind") != "pmx":
+            raise Failed("原样 PMX 预览异常：%s" % pv_pmx)
+        c.json("/api/options", {"opts": {"target": "vrm", "vrm": {"tex_max": 128, "tex_jpeg": True}}})
+
         seq = c.json("/api/state")["seq"]
         if not c.json("/api/convert", {"ids": []}).get("started"):
             raise Failed("/api/convert 没有开始")

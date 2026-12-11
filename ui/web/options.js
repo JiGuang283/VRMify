@@ -83,9 +83,15 @@ export function renderOutFolder() {
 const PREVIEW_IGNORE = new Set(['target', 'jobs', 'output']);
 const normVal = (v) => (Array.isArray(v) ? v.map(normVal)
   : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, normVal(v[k])])) : v);
-// fingerprint of the options that affect VRM conversion (matches server.py _PREVIEW_IGNORE)
+// fingerprint of the options that affect the active preview mode (VRM or PMX)
 export function previewOptsSig() {
-  const o = {};
+  const target = targetValue();
+  if (target === 'pmx') {
+    const o = { target: 'pmx', double_sided: !!getOpt('vrm.double_sided') };
+    for (const k of ['fbx', 'uemodel', 'psk', 'xps']) o[k] = normVal(S.opts?.[k]);
+    return JSON.stringify(o);
+  }
+  const o = { target };
   for (const k of Object.keys(S.opts || {}).sort()) if (!PREVIEW_IGNORE.has(k)) o[k] = normVal(S.opts[k]);
   if (o.vrm && 'tex_max' in o.vrm) o.vrm.tex_max = +o.vrm.tex_max || 0;
   o._rulesSig = (S.rules && S.rules.sig) || '';
@@ -139,7 +145,7 @@ $('targetSeg').addEventListener('click', (e) => {
   const v = e.target.closest('button')?.dataset.v; if (!v) return;
   setOpt('target', v === 'pmx' ? 'pmx' : 'vrm');
   if (v !== 'pmx') setOpt('vrm.spec', v === 'vrm0' ? '0.x' : '1.0');
-  changed(v !== 'pmx');
+  changed(true);
 });
 $('sizeSeg').addEventListener('click', (e) => {
   const v = e.target.closest('button')?.dataset.v; if (!v || !SIZES[v]) return;

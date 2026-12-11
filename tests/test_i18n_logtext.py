@@ -116,6 +116,8 @@ class LogTextTest(unittest.TestCase):
             "[预览] KeyError: 'x'": "[Preview] KeyError: 'x'",
             "开始转换（3 个文件）": "Starting conversion (3 files)",
             "服务器请求异常：RuntimeError: boom": "Server request error: RuntimeError: boom",
+            "PMX 预览：1.25 MB · 顶点 500 · 三角面 300 · 骨骼 28（IK 2）· 材质 4 · 表情 10":
+                "PMX preview: 1.25 MB · 500 vertices · 300 triangles · 28 bones (2 IK) · 4 materials · 10 morphs",
         }
         for zh, en in cases.items():
             self.assertEqual(logtext.to_en(zh), en)

@@ -90,7 +90,7 @@
 | **zip / 7z / rar** | 展开包内模型目录可按需单模型预览，或一键全部转换；支持为加密压缩包输入解压密码（7z / rar / AES 加密 zip 借用 7-Zip、WinRAR、Bandizip 或 `unrar`；无密码的 7z / rar 也可用 Windows / macOS 自带的 `tar`） |
 | **VRM** | 在预览和「调整」里打开 |
 
-输出：**VRM 1.0** 或 **VRM 0.x**（都带 SpringBone 物理），或只转到 **PMX**。
+输出：**VRM 1.0** 或 **VRM 0.x**（都带 SpringBone 物理），或只转到 **PMX**（在「只转 PMX」模式下可原样预览 PMX 的朝向、贴图、骨骼/IK 与顶点表情）。
 
 ## 转换时做了什么
 

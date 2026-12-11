@@ -52,7 +52,7 @@ async function loadState() {
     modeNote: st.mode_note || null, rules: st.rules || { show: false, active: 0, sig: '' } });
   if (S.current && !S.files.some((f) => f.id === S.current)) {
     S.current = null;
-    S.pv = { fid: null, member: null, source: null, model: null, optsSig: null, stale: false };
+    S.pv = { fid: null, member: null, source: null, kind: null, model: null, optsSig: null, stale: false };
   }
   applyLayout();
   $('ver').textContent = st.version ? 'v' + st.version : '';
@@ -68,7 +68,7 @@ async function refreshFiles() {
   S.files = st.files;
   if (S.current && !S.files.some((f) => f.id === S.current)) {
     S.current = null;
-    S.pv = { fid: null, member: null, source: null, model: null, optsSig: null, stale: false };
+    S.pv = { fid: null, member: null, source: null, kind: null, model: null, optsSig: null, stale: false };
   }
   renderFiles();
   renderStatus();

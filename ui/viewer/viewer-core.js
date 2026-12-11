@@ -12,7 +12,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
 
 // skeleton overlay colours by bone role (see Viewer.bones)
-export const BONE_COLORS = { humanoid: '#ffb020', weighted: '#4fc3f7', spring: '#ff6fb5', control: '#b0b8c4', unused: '#ff4040' };
+export const BONE_COLORS = { humanoid: '#ffb020', ik: '#ffb020', weighted: '#4fc3f7', spring: '#ff6fb5', control: '#b0b8c4', unused: '#ff4040' };
 
 // Same pose model as tools/qa/harness/motions.mjs (normalized humanoid bones, radians, 60 fps).
 const smooth = (x) => x * x * (3 - 2 * x);
@@ -61,6 +61,9 @@ export class Viewer {
   constructor(container, { background = '#8a8f98', loop = true, pixelRatio = null, shadows = true } = {}) {
     this.container = container;
     this.vrm = null;
+    this.root = null;
+    this._kind = null;
+    this._morphMeshes = [];
     this.name = '';
     this.info = null;
     this.height = 1.6; this.headY = 1.45; this.chestY = 1.2;
@@ -180,8 +183,8 @@ export class Viewer {
     this.markDirty();
   }
 
-  get loaded() { return !!this.vrm; }
-  get kind() { return this.vrm ? 'vrm' : null; }
+  get loaded() { return !!this.root; }
+  get kind() { return this._kind; }
 
   // ------------------------------------------------------------ loading --
   async loadUrl(url, name) {
@@ -199,12 +202,18 @@ export class Viewer {
   async _loadBuffer(buf, name, gen) {
     const gltf = await this.loader.parseAsync(buf, '');
     if (gen !== this._loadGen) {
-      if (gltf.userData?.vrm) VRMUtils.deepDispose(gltf.userData.vrm.scene);
+      const scene = gltf.userData?.vrm ? gltf.userData.vrm.scene : gltf.scene;
+      if (scene) VRMUtils.deepDispose(scene);
       return null;
     }
-    const v = gltf.userData.vrm;
-    if (!v) throw new Error('not a VRM file');
-    this._setModel(gltf, v, name);
+    const v = gltf.userData && gltf.userData.vrm;
+    if (v) {
+      this._setModel(gltf, v, name);
+    } else if (gltf.scene) {
+      this._setGlb(gltf, name);
+    } else {
+      throw new Error('not a valid 3D model');
+    }
     // Use KHR_parallel_shader_compile (when supported) so MToon + shadow shaders compile off the
     // main thread in parallel before the first render tick, avoiding a multi-second synchronous stall.
     if (typeof this.renderer.compileAsync === 'function') {
@@ -221,8 +230,9 @@ export class Viewer {
   }
 
   clear() {
-    if (this.vrm) { this.scene.remove(this.vrm.scene); VRMUtils.deepDispose(this.vrm.scene); }
-    this.vrm = null; this.info = null; this.springManager = null; this.name = ''; this.gltf = null;
+    if (this.root) { this.scene.remove(this.root); VRMUtils.deepDispose(this.root); }
+    this.vrm = null; this.root = null; this._kind = null; this._morphMeshes = [];
+    this.info = null; this.springManager = null; this.name = ''; this.gltf = null;
     this._jointsByNode = null; this._removedJoints = new Set();
     if (this._boneGfx) this.setBonesVisible(false, true);
     this.highlightChain(null);
@@ -257,7 +267,7 @@ export class Viewer {
       if (o.isMesh) { o.castShadow = this._shadows; o.receiveShadow = this._shadows; o.frustumCulled = false; }
     });
     this.scene.add(v.scene);
-    this.vrm = v; this.name = name; this.gltf = gltf;
+    this.vrm = v; this.root = v.scene; this._kind = 'vrm'; this.name = name; this.gltf = gltf;
     this.springManager = v.springBoneManager || null;
     if (!this.springOn) v.springBoneManager = undefined;
     v.humanoid.resetNormalizedPose();
@@ -295,6 +305,7 @@ export class Viewer {
     const em = v.expressionManager;
     const presets = new Set(em ? Object.values(em.presetExpressionMap || {}).map((e) => e.expressionName) : []);
     return {
+      kind: 'vrm',
       name: (v.meta && (v.meta.name || v.meta.title)) || this.name,
       spec: v.meta && v.meta.metaVersion === '0' ? '0.x' : '1.0',
       height: this.height,
@@ -307,6 +318,74 @@ export class Viewer {
       colliders: sb ? (sb.colliders || []).length : 0,
       expressions: em ? em.expressions.map((e) => ({ name: e.expressionName, preset: presets.has(e.expressionName) }))
         .sort((a, b) => (b.preset - a.preset)) : [],
+      bones: this.boneStats(),
+    };
+  }
+
+  _setGlb(gltf, name) {
+    this.clear();
+    const root = gltf.scene;
+    const json = gltf.parser?.json || {};
+    const pmx = json.asset?.extras?.pmx || null;
+    const morphMeshes = [];
+    root.traverse((o) => {
+      if (o.isMesh) {
+        o.castShadow = this._shadows;
+        o.receiveShadow = this._shadows;
+        o.frustumCulled = false;
+        if (o.morphTargetDictionary && o.morphTargetInfluences) morphMeshes.push(o);
+      }
+    });
+    this.scene.add(root);
+    this.root = root;
+    this._kind = pmx ? 'pmx' : 'glb';
+    this.name = name;
+    this.gltf = gltf;
+    this._morphMeshes = morphMeshes;
+    const box = this._restBounds(root);
+    this.height = Math.max(0.3, box.max.y - box.min.y);
+    const sz = box.getSize(new THREE.Vector3());
+    this.extent = Math.max(this.height, sz.x, sz.z);
+    this.centerY = (box.min.y + box.max.y) / 2;
+    const byNode = this._nodes();
+    const headObj = pmx && pmx.headNode != null ? byNode.get(pmx.headNode) : null;
+    const p = new THREE.Vector3();
+    this.headY = headObj ? headObj.getWorldPosition(p).y + 0.06 * this.height / 1.6 : box.min.y + this.height * 0.88;
+    this.chestY = box.min.y + this.height * 0.68;
+    this._fitShadow();
+    this.t = 0;
+    this.info = this._infoGlb(gltf, pmx);
+    if (this.showBones) this.setBonesVisible(true);
+    this.markDirty();
+    if (this.onLoad) this.onLoad(this.info);
+  }
+
+  _infoGlb(gltf, pmx) {
+    const json = gltf.parser.json;
+    let tris = 0;
+    for (const m of json.meshes || []) for (const pr of m.primitives) {
+      const a = json.accessors[pr.indices != null ? pr.indices : pr.attributes.POSITION];
+      tris += a.count / 3;
+    }
+    const exprSet = new Set();
+    for (const m of this._morphMeshes) {
+      for (const n of Object.keys(m.morphTargetDictionary || {})) exprSet.add(n);
+    }
+    return {
+      kind: this._kind,
+      name: (pmx && pmx.name) || this.name,
+      spec: 'PMX',
+      height: this.height,
+      heightUnits: pmx && pmx.heightUnits != null ? pmx.heightUnits : null,
+      humanBones: 0,
+      triangles: Math.round(tris),
+      materials: (json.materials || []).length,
+      textures: (json.images || []).length,
+      springs: 0,
+      joints: pmx ? (pmx.joints || 0) : 0,
+      rigidBodies: pmx ? (pmx.rigidBodies || 0) : 0,
+      colliders: 0,
+      expressions: [...exprSet].map((n) => ({ name: n, preset: false })),
       bones: this.boneStats(),
     };
   }
@@ -340,7 +419,7 @@ export class Viewer {
     const r = this.renderer.domElement.getBoundingClientRect();
     const ray = new THREE.Raycaster();
     ray.setFromCamera(new THREE.Vector2((x - r.left) / r.width * 2 - 1, -(y - r.top) / r.height * 2 + 1), this.camera);
-    const hit = ray.intersectObject(this.vrm.scene, true).find((h) => h.object.isMesh);
+    const hit = ray.intersectObject(this.root, true).find((h) => h.object.isMesh);
     return hit ? hit.point.clone() : null;
   }
 
@@ -536,12 +615,21 @@ export class Viewer {
       this.vrm.expressionManager.setValue(name, value);
       if (this.paused) this.vrm.update(0);
       this.markDirty();
+    } else if (this._morphMeshes.length) {
+      for (const m of this._morphMeshes) {
+        const idx = m.morphTargetDictionary[name];
+        if (idx !== undefined) m.morphTargetInfluences[idx] = value;
+      }
+      this.markDirty();
     }
   }
   resetExpressions() {
     if (this.vrm && this.vrm.expressionManager) {
       this.vrm.expressionManager.resetValues();
       if (this.paused) this.vrm.update(0);
+      this.markDirty();
+    } else if (this._morphMeshes.length) {
+      for (const m of this._morphMeshes) m.morphTargetInfluences.fill(0);
       this.markDirty();
     }
   }
@@ -582,24 +670,29 @@ export class Viewer {
     if (this._boneList) return this._boneList;
     let objs = [], kind = new Map(), mark = (o, k) => { if (o && !kind.has(o)) kind.set(o, k); };
     const skinned = [];
-    if (this.vrm) {
+    if (this.root && this.gltf) {
       const json = this.gltf.parser.json, byNode = this._nodes(), ext = json.extensions || {};
       const roots = new Set((json.scenes || [])[json.scene || 0]?.nodes || []);
       (json.nodes || []).forEach((n, i) => { if (n.mesh == null && !roots.has(i) && byNode.get(i)) objs.push(byNode.get(i)); });
       const node = (i) => byNode.get(i);
-      const hb = ext.VRMC_vrm ? Object.values(ext.VRMC_vrm.humanoid.humanBones).map((b) => b.node)
-        : ext.VRM ? ext.VRM.humanoid.humanBones.map((b) => b.node) : [];
-      hb.forEach((i) => mark(node(i), 'humanoid'));
-      const sb = ext.VRMC_springBone, sa = ext.VRM && ext.VRM.secondaryAnimation;
-      if (sb) {
-        for (const s of sb.springs || []) for (const j of s.joints) mark(node(j.node), 'spring');
-        for (const c of sb.colliders || []) mark(node(c.node), 'spring');
+      if (this.vrm) {
+        const hb = ext.VRMC_vrm ? Object.values(ext.VRMC_vrm.humanoid.humanBones).map((b) => b.node)
+          : ext.VRM ? ext.VRM.humanoid.humanBones.map((b) => b.node) : [];
+        hb.forEach((i) => mark(node(i), 'humanoid'));
+        const sb = ext.VRMC_springBone, sa = ext.VRM && ext.VRM.secondaryAnimation;
+        if (sb) {
+          for (const s of sb.springs || []) for (const j of s.joints) mark(node(j.node), 'spring');
+          for (const c of sb.colliders || []) mark(node(c.node), 'spring');
+        }
+        if (sa) {
+          for (const g of sa.boneGroups || []) for (const r of g.bones || []) node(r)?.traverse((o) => mark(o, 'spring'));
+          for (const g of sa.colliderGroups || []) mark(node(g.node), 'spring');
+        }
+      } else {
+        const pmx = json.asset?.extras?.pmx;
+        if (pmx && Array.isArray(pmx.ikBones)) pmx.ikBones.forEach((i) => mark(node(i), 'ik'));
       }
-      if (sa) {
-        for (const g of sa.boneGroups || []) for (const r of g.bones || []) node(r)?.traverse((o) => mark(o, 'spring'));
-        for (const g of sa.colliderGroups || []) mark(node(g.node), 'spring');
-      }
-      this.vrm.scene.traverse((o) => { if (o.isSkinnedMesh) skinned.push(o); });
+      this.root.traverse((o) => { if (o.isSkinnedMesh) skinned.push(o); });
     }
     for (const m of skinned) {
       const si = m.geometry.attributes.skinIndex, sw = m.geometry.attributes.skinWeight, bs = m.skeleton.bones;
@@ -728,7 +821,7 @@ export class Viewer {
 
   // bone counts by role (the info panel)
   boneStats() {
-    const s = { total: 0, humanoid: 0, weighted: 0, spring: 0, control: 0, unused: 0 };
+    const s = { total: 0, humanoid: 0, ik: 0, weighted: 0, spring: 0, control: 0, unused: 0 };
     for (const b of this.bones()) { s.total++; s[b.kind]++; }
     return s;
   }
@@ -807,7 +900,8 @@ export class Viewer {
 
   hasActiveExpressions() {
     const em = this.vrm && this.vrm.expressionManager;
-    return !!(em && em.expressions && em.expressions.some((e) => (em.getValue(e.expressionName) || 0) > 1e-3));
+    if (em && em.expressions) return em.expressions.some((e) => (em.getValue(e.expressionName) || 0) > 1e-3);
+    return this._morphMeshes.some((m) => m.morphTargetInfluences.some((v) => Math.abs(v) > 1e-3));
   }
 
   snapshot() { this.renderer.render(this.scene, this.camera); return this.renderer.domElement.toDataURL('image/png'); }

@@ -869,5 +869,136 @@ class ServerRoutesAndSecurityTest(TempDirMixin, unittest.TestCase):
                                     for lg in backend.state()["logs"]))
 
 
+class PmxPreviewTest(TempDirMixin, unittest.TestCase):
+    """原样 PMX 直通预览 GLB（忠实绕序/朝向、保留全部骨骼与 IK、无骨道具）及服务器路由测试。"""
+
+    def test_pmx_preview_glb_faithful_geometry_bones_morphs_and_prop(self):
+        from convert import pmx_preview
+        from formats import pmxio
+
+        tmp = self.make_tempdir("vrmify_pmxprev_")
+        pmx_path = synth.build(os.path.join(tmp, "src"))
+        m = pmxio.read_pmx(pmx_path, compact=False)
+        # 标记 1 根 IK 骨 + 加 1 个组合顶点表情，确保原样保留
+        m["bones"][-1]["flag"] = m["bones"][-1].get("flag", 0) | 0x0020
+        m["bones"][-1]["ik"] = {"target": 0, "iterations": 1, "limit_angle": 0.5, "links": []}
+        m["morphs"].append({"name": "组合测试", "name_en": "combo_test", "panel": 4, "kind": 0, "offsets": [(0, 0.5)]})
+        pmx_ik = os.path.join(tmp, "src", "ik_model.pmx")
+        pmxio.write_pmx(m, pmx_ik)
+
+        glb_path = os.path.join(tmp, "ik_model.glb")
+        st = pmx_preview.build_glb(pmx_ik, glb_path)
+        self.assertEqual(st["bones"], len(m["bones"]))
+        self.assertEqual(st["ik_bones"], 1)
+        self.assertGreaterEqual(st["morphs"], 2)
+
+        gj = vrmio.read_glb_json(glb_path)
+        self.assertNotIn("VRMC_vrm", gj.get("extensions", {}))
+        self.assertNotIn("VRMC_springBone", gj.get("extensions", {}))
+        self.assertIn("VRMC_materials_mtoon", gj.get("extensionsUsed", []))
+        pmx_meta = gj["asset"]["extras"]["pmx"]
+        self.assertEqual(pmx_meta["ikBones"], [len(m["bones"]) - 1])
+        self.assertAlmostEqual(pmx_meta["scale"], 0.08)
+        self.assertGreater(pmx_meta["heightUnits"], 10.0)
+        # 验证原始骨骼全部保留（不删骨、不合并）
+        self.assertEqual(len(gj["skins"][0]["joints"]), len(m["bones"]))
+
+        # 无骨静态道具 + 故意背对（+Z 法线）与固定绕序反转：确认不自动翻朝向也不自动猜绕序
+        prop = {
+            "name": "StaticProp", "name_en": "StaticProp", "comment": "", "comment_en": "",
+            "vertices": [
+                {"pos": (0.0, 0.0, 1.0), "normal": (0.0, 0.0, 1.0), "uv": (0.0, 0.0), "wtype": 0, "wbones": [0], "wweights": [], "edge": 1.0},
+                {"pos": (2.0, 0.0, 1.0), "normal": (0.0, 0.0, 1.0), "uv": (1.0, 0.0), "wtype": 0, "wbones": [0], "wweights": [], "edge": 1.0},
+                {"pos": (0.0, 2.0, 1.0), "normal": (0.0, 0.0, 1.0), "uv": (0.0, 1.0), "wtype": 0, "wbones": [0], "wweights": [], "edge": 1.0},
+            ],
+            "faces": [0, 1, 2], "textures": [],
+            "materials": [{
+                "name": "M0", "name_en": "M0", "diffuse": [1, 1, 1, 1], "specular": [0, 0, 0],
+                "spec_power": 5.0, "ambient": [0.5, 0.5, 0.5], "flag": 0, "edge_color": [0, 0, 0, 1],
+                "edge_size": 1.0, "tex": -1, "sph": -1, "sph_mode": 0, "toon_flag": 1, "toon": 0,
+                "memo": "", "faces": 3,
+            }],
+            "bones": [], "morphs": [], "frames": [], "rigid_bodies": [], "joints": [],
+        }
+        glb_prop = os.path.join(tmp, "prop.glb")
+        pmx_preview.build_glb(None, glb_prop, model=prop, base_dir=tmp)
+        gp, gbin = vrmio.read_glb(glb_prop)
+        self.assertNotIn("skins", gp)
+        prim = gp["meshes"][0]["primitives"][0]
+        self.assertNotIn("JOINTS_0", prim["attributes"])
+        # 固定 Z 取反：(0,0,1) → (0,0,-0.08)，不自动旋转成 +Z
+        p_acc = gp["accessors"][prim["attributes"]["POSITION"]]
+        self.assertAlmostEqual(p_acc["max"][2], -0.08, places=5)
+        # 固定绕序反转 (0,1,2) → (2,1,0)（不做 detect_winding 自动翻回）
+        idx_acc = gp["accessors"][prim["indices"]]
+        bv = gp["bufferViews"][idx_acc["bufferView"]]
+        import struct
+        idxs = struct.unpack_from("<3I", gbin, bv.get("byteOffset", 0))
+        self.assertEqual(idxs, (2, 1, 0))
+
+    def _wait_preview(self, backend, fid, after_seq, timeout=15.0):
+        end = time.time() + timeout
+        seq = after_seq
+        while time.time() < end:
+            for ev in backend.wait_events(seq, timeout=0.2):
+                seq = max(seq, ev["seq"])
+                if ev.get("type") == "preview" and ev.get("file") == fid:
+                    return ev
+        self.fail("preview event timed out")
+
+    def test_server_preview_routing_follows_target_mode(self):
+        from formats import fbxout
+
+        tmp = self.make_tempdir("vrmify_pmxroute_")
+        pmx_path = synth.build(os.path.join(tmp, "src"))
+        fbx_path = os.path.join(tmp, "src", "char.fbx")
+        fbxout.export_pmx(pmx_path, fbx_path)
+        vrm_path = os.path.join(tmp, "direct.vrm")
+        pmx2vrm.convert(pmx_path, vrm_path)
+
+        with mock.patch.object(server, "DATA_DIR", tmp), \
+                mock.patch.object(server, "SETTINGS", os.path.join(tmp, "settings.json")), \
+                mock.patch.object(server, "EDITS", os.path.join(tmp, "edits.json")):
+            b = server.Backend()
+            self.addCleanup(b.close)
+            ids = b.add_paths([pmx_path, fbx_path, vrm_path])
+            pmx_id, fbx_id, vrm_id = ids
+
+            # 1) 切到「只转 PMX」：.pmx 和 .fbx 均返回原样 PMX 预览（kind="pmx"，无 VRMC_vrm）
+            b.set_options(opts={"target": "pmx"})
+            seq = b.events[-1][0] if b.events else 0
+            r = b.preview(pmx_id)
+            if r.get("pending"):
+                r = self._wait_preview(b, pmx_id, seq)
+            self.assertEqual(r.get("kind"), "pmx")
+            self.assertEqual(r.get("source"), "output")
+            tok = r["url"].split("/")[2]
+            self.assertNotIn("VRMC_vrm", vrmio.read_glb_json(b.tokens[tok]).get("extensions", {}))
+
+            seq = b.events[-1][0]
+            r_fbx = b.preview(fbx_id)
+            if r_fbx.get("pending"):
+                r_fbx = self._wait_preview(b, fbx_id, seq)
+            self.assertEqual(r_fbx.get("kind"), "pmx")
+            self.assertEqual(r_fbx.get("source"), "preview")
+
+            # 直接拖入的 .vrm 即使在「只转 PMX」下仍看 VRM
+            r_vrm = b.preview(vrm_id)
+            self.assertEqual(r_vrm.get("kind"), "vrm")
+
+            # 2) 给 fbx 挂上正式 .pmx 输出，然后切回 VRM 1.0 并显式点击该 .pmx 输出链接：
+            # 按产品规则，当前目标为 VRM 时点击 .pmx 输出也应转成 VRM 预览！
+            with b.lock:
+                b.files[fbx_id]["outputs"] = b._outputs([pmx_path])
+            b.set_options(opts={"target": "vrm"})
+            seq = b.events[-1][0]
+            r_as_vrm = b.preview(fbx_id, output=0)
+            if r_as_vrm.get("pending"):
+                r_as_vrm = self._wait_preview(b, fbx_id, seq)
+            self.assertEqual(r_as_vrm.get("kind"), "vrm")
+            tok_vrm = r_as_vrm["url"].split("/")[2]
+            self.assertIn("VRMC_vrm", vrmio.read_glb_json(b.tokens[tok_vrm]).get("extensions", {}))
+
+
 if __name__ == "__main__":
     unittest.main()
