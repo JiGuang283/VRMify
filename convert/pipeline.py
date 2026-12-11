@@ -192,7 +192,7 @@ def zip_members(zf):
             resolved[key] = i.filename
             continue
         orig = getattr(i, "orig_filename", i.filename)
-        if i.filename != orig.replace("\\", "/"):
+        if i.filename not in (orig, orig.replace("\\", "/")):
             # 若差异不止是 \ → / 规范化（如调用方显式传了 metadata_encoding），直接保留 filename
             resolved[key] = i.filename
             continue

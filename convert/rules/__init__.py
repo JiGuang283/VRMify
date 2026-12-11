@@ -725,7 +725,7 @@ def matches_when(when, model, path=None):
     if when.get("file_re"):
         if not path:
             return False
-        if not re.compile(when["file_re"], re.I).search(os.path.basename(path)):
+        if not re.compile(when["file_re"], re.I).search(os.path.basename(str(path).replace("\\", "/"))):
             return False
     if not model:
         return not any(when.get(k) for k in ("bone_re", "mat_re", "morph_re", "comment_re", "name_re", "mat_all", "bone_all"))
