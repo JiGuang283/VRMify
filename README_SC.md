@@ -139,7 +139,7 @@
 
 ## 使用
 
-**设置**分三页：「转换」（目标格式、只转换人物、物理、表情、文件大小、保存位置，更多选项在「高级设置」里）、
+**设置**分三页：「转换」（目标格式、只转换人物、物理、表情、文件大小、保存位置与转换规则，更多选项在「高级设置」里）、
 「其它格式」（FBX / uemodel / psk / xps 的选项）、「VRM 信息」（写进每个 VRM 的作者、版本和使用许可，
 默认是最保守的授权）。
 
@@ -163,7 +163,7 @@
 ```bash
 python convert/pmx2vrm.py "model.pmx" -o "model.vrm"     # VRM 1.0
 python convert/pmx2vrm.py "model.pmx" --spec 0x          # VRM 0.x
-python convert/pmx2vrm.py "model.pmx" --rules my.json    # 加载自定义 JSON 规则（进阶；界面内按 Alt+Shift+R）
+python convert/pmx2vrm.py "model.pmx" --rules my.json    # 加载自定义 JSON 规则（界面在「转换规则 → 管理…」或 Alt+Shift+R）
 python convert/fbx2pmx.py "model.fbx" -o "model.pmx"     # 其它格式 → PMX，再转 VRM
 python tools/qa/check_vrm.py "model.vrm"                 # 检查 VRM（结构 + 官方 Schema）
 ```
@@ -256,7 +256,7 @@ python tools/build_release.py                 # → dist/VRMify-v<版本>-win64.
 
 ## 参与贡献
 
-欢迎提交问题和 Pull Request。反馈转换问题时请附上转换日志，并说明模型的来源和格式——不要附上你无权分享的
+欢迎提交问题和 Pull Request。反馈转换问题时请点击日志栏的「复制」或附上日志文件（`vrmify.log` / `startup.log`），并说明模型的来源和格式——不要附上你无权分享的
 模型文件。提交 Pull Request 前请先跑一遍单元测试。
 
 ## 许可

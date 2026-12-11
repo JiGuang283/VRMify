@@ -6,6 +6,7 @@ import { Viewer } from '/viewer/viewer-core.js';
 import { api } from './core.js';
 import { getOpt } from './options.js';
 import { currentPreviewInfo, viewer, waitPreviewIdle } from './preview.js';
+import { reportClientLog } from './run.js';
 import { modelOf } from './tune.js';
 
 const IDLE_MS = 5000;
@@ -71,7 +72,10 @@ async function run() {
         }
         const r = await api('/api/tune/thumb', { id: job.id, data, auto: true, model: job.model });
         if (r.ok && !r.skipped && onThumb) onThumb(job.id, job.model, r.thumbnail || null);
-      } catch (e) { console.warn('auto thumbnail failed', job.name, e); }
+      } catch (e) {
+        console.warn('auto thumbnail failed', job.name, e);
+        reportClientLog('logThumbFail', { name: job.name, err: e && e.message ? e.message : String(e) }, 'warn', job.id);
+      }
     }
   } finally {
     running = false;

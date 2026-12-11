@@ -118,6 +118,38 @@ from ui.version import __version__  # noqa: E402
 WEB = os.path.join(ROOT, "ui", "web")
 VIEWER = os.path.join(ROOT, "ui", "viewer")
 SETTINGS = os.path.join(DATA_DIR, "settings.json")
+_LOG_LOCK = threading.Lock()
+_LOG_MAX_BYTES = 2 * 1024 * 1024  # 单文件上限 2 MB，保留 1 份 .1 备份（总计 ≤ 4 MB）
+
+
+def log_file_path():
+    """运行日志文件路径（动态跟随 DATA_DIR，便于测试重定向）。"""
+    return os.path.join(DATA_DIR, "vrmify.log")
+
+
+def write_disk_log(msg, tag=None):
+    """线程安全地追加一条 UTF-8 日志到 vrmify.log（超限时自动轮转到 vrmify.log.1）。绝不抛出异常。"""
+    path = log_file_path()
+    lvl = (tag or "info").upper()
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    text = str(msg)
+    if "\n" in text:
+        lines = text.splitlines()
+        out = "%s [%-4s] %s\n" % (stamp, lvl, lines[0]) + "".join("    %s\n" % ln for ln in lines[1:])
+    else:
+        out = "%s [%-4s] %s\n" % (stamp, lvl, text)
+    with _LOG_LOCK:
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            if os.path.isfile(path) and os.path.getsize(path) >= _LOG_MAX_BYTES:
+                try:
+                    os.replace(path, path + ".1")
+                except OSError:
+                    pass
+            with open(path, "a", encoding="utf-8", errors="replace") as f:
+                f.write(out)
+        except OSError:
+            pass
 # 「程序目录」保存位置：程序旁边的 vrm 文件夹（和设置放一起：程序旁边写不了时在 %APPDATA%\VRMify 下）
 APP_OUT = os.path.normpath(os.path.join(DATA_DIR, "vrm"))
 _OLD_DEFAULT_OUTPUT = {"mode": "beside", "folder": "", "subfolder": True}
@@ -272,6 +304,7 @@ class Backend:
         self.cond = threading.Condition(self.lock)
         self.files = {}                 # id → 文件条目（插入顺序即列表顺序）
         self.events = []                # [(seq, event)]
+        self.logs = []                  # 本会话日志缓冲（供 /api/state 初次加载与刷新页面回放）
         self.seq = itertools.count(1)
         self.tokens = {}                # token → 路径（预览可读的文件）
         self.preview_jobs = set()       # 正在后台转的预览（缓存键）：再点预览不重复转
@@ -377,10 +410,74 @@ class Backend:
                     return new
                 self.cond.wait(left)
 
-    def log(self, msg, tag=None, fid=None):
+    def log(self, msg, tag=None, fid=None, en=None):
         """日志按中文生成，en 是英文版（logtext；对照表里没有的为 None，界面就显示中文）。"""
         msg = str(msg)
-        self.emit(type="log", msg=msg, en=logtext.to_en(msg), tag=tag, file=fid)
+        ts = time.strftime("%H:%M:%S")
+        en_text = en if en is not None else logtext.to_en(msg)
+        write_disk_log(msg, tag)
+        ev = {"type": "log", "msg": msg, "en": en_text, "tag": tag, "file": fid, "ts": ts}
+        with self.cond:
+            seq = next(self.seq)
+            self.events.append((seq, ev))
+            if len(self.events) > 5000:
+                del self.events[:1000]
+            self.logs.append({"seq": seq, **ev})
+            if len(self.logs) > 3000:
+                del self.logs[:500]
+            self.cond.notify_all()
+
+    def _preview_log(self, fid):
+        """预览阶段日志回调：标记 [预览] 前缀并隐藏临时目录路径，避免与正式转换混淆。"""
+        def _cb(msg, tag=None):
+            s = str(msg)
+            if s.startswith("输出目录："):
+                return
+            if not s.startswith("[预览] "):
+                s = "[预览] " + s
+            self.log(s, tag, fid)
+        return _cb
+
+    def _log_failure(self, summary, tb=None, fid=None, pw=None, prefix=""):
+        """记录失败：密码错误仅记 warn；已知业务错误界面只打可翻译摘要（完整堆栈写盘）；未知异常附堆栈块。"""
+        summary = str(summary or "")
+        shown = (prefix + summary) if (prefix and not summary.startswith(prefix)) else summary
+        if pw:
+            self.log(shown, "warn", fid)
+            return
+        self.log(shown, "err", fid)
+        tb_text = (tb or "").rstrip()
+        if not tb_text:
+            return
+        if logtext.to_en(summary) is not None:
+            write_disk_log(tb_text, "tb")
+        else:
+            self.log(tb_text, "tb", fid)
+
+    def clear_logs(self):
+        with self.cond:
+            self.logs.clear()
+
+    def log_client(self, msg, tag="warn", fid=None, en=None):
+        """记录前端上报的预览/WebGL/缩略图异常，单源落盘并推送回界面。"""
+        msg = str(msg or "").strip()
+        if not msg:
+            return {"ok": False}
+        if tag not in ("info", "ok", "warn", "err", "head", "run", "tb", None):
+            tag = "warn"
+        self.log(msg, tag=tag, fid=fid, en=str(en) if en else None)
+        return {"ok": True}
+
+    def open_log_file(self):
+        """在文件管理器中定位 vrmify.log（尚未生成时打开数据目录）。"""
+        path = log_file_path()
+        if os.path.isfile(path):
+            return self.reveal(path)
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+        except OSError:
+            return False
+        return _open_dir(DATA_DIR)
 
     # ------------------------------------------------------------ files --
     def _entry(self, f):
@@ -462,12 +559,69 @@ class Backend:
             res["opened"] = opened
             return res
 
+    def rules_import(self, items):
+        """校验并导入一份或多份规则 JSON 到 RULES_DIR，自动启用并刷新规则签名。"""
+        if isinstance(items, dict):
+            items = [items]
+        if not isinstance(items, list) or not items:
+            return {"error": "未提供规则文件"}
+        rules_mod.ensure_rules_dir(RULES_DIR)
+        imported, failed = [], []
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            raw_name = str(it.get("name") or "").replace("\\", "/").split("/")[-1].strip()
+            if raw_name.lower().endswith(".json.disabled"):
+                raw_name = raw_name[:-len(".disabled")]
+            stem, ext = os.path.splitext(raw_name)
+            safe_stem = _safe_name(stem) if stem else ""
+            if not safe_stem:
+                safe_stem = "custom_rule"
+            fn = safe_stem + ".json"
+            content = it.get("content")
+            if not isinstance(content, str):
+                failed.append({"file": fn, "errors": ["文件内容不是有效文本"]})
+                continue
+            raw_bytes = content.encode("utf-8")
+            if len(raw_bytes) > 2 * 1024 * 1024:
+                failed.append({"file": fn, "errors": ["规则文件超过 2 MB 上限"]})
+                continue
+            try:
+                data = json.loads(content)
+            except ValueError as e:
+                failed.append({"file": fn, "errors": ["JSON 语法错误：%s" % e]})
+                continue
+            errs = rules_mod.validate_overlay(data)
+            if errs:
+                failed.append({"file": fn, "errors": errs})
+                continue
+            dest = os.path.join(RULES_DIR, fn)
+            try:
+                with open(dest, "wb") as f:
+                    f.write(raw_bytes)
+            except OSError as e:
+                failed.append({"file": fn, "errors": ["写入失败：%s" % e]})
+                continue
+            imported.append(fn)
+        with self.lock:
+            if imported:
+                dis = [x for x in self._rules_disabled() if x not in imported]
+                self.opts.setdefault("rules", {})["disabled"] = dis
+                self._save_settings()
+            self._refresh_rules()
+            res = self._rules_payload()
+            res["imported"] = imported
+            res["failed"] = failed
+            return res
+
     def state(self):
         with self.lock:
             self._refresh_rules()
             return {"files": [self._entry(f) for f in self.files.values()], "opts": self.opts,
                     "lang": self.lang, "busy": self.busy, "ui": self.ui,
                     "seq": self.events[-1][0] if self.events else 0,
+                    "logs": list(self.logs),
+                    "log_file": log_file_path(),
                     "native": self.window is not None, "version": __version__,
                     "features": {"pillow": textures.available(), "auto_jobs": parallel.auto_jobs()},
                     "rules": self._rules_summary(),
@@ -673,7 +827,7 @@ class Backend:
                 if pw == "wrong":
                     with self.lock:
                         self.passwords.pop(fid, None)
-                self.log(summary if pw else (tb or summary), "warn" if pw else "err", fid)
+                self._log_failure(summary, tb, fid, pw=pw)
                 self._update(fid, status="error", error=summary, need_password=pw)
                 st["failed"] += 1
             progress()
@@ -683,6 +837,8 @@ class Backend:
                 return self.stop_flag
 
         try:
+            if total > 0:
+                self.log("开始转换（%d 个文件）" % total, "run")
             if jobs > 1:
                 self.log("并行转换 %d 个文件（共 %d 个）" % (jobs, total), "info")
                 parallel.run([(fid, pipeline.convert_file, (path, fopts),
@@ -867,7 +1023,7 @@ class Backend:
                 shutil.rmtree(dest, ignore_errors=True)
             os.makedirs(dest, exist_ok=True)
             _, members = pipeline.scan_container(path, kind, dest,
-                                                 log=lambda m, t=None: self.log(m, t, fid), password=pwd)
+                                                 log=self._preview_log(fid), password=pwd)
             pub = _public_members(members)
             file_ev = None
             with self.lock:
@@ -935,7 +1091,7 @@ class Backend:
             except Exception as e:  # noqa: BLE001
                 pw = _pw_kind(e)
                 err = "%s: %s" % (type(e).__name__, e)
-                self.log(err if pw else traceback.format_exc(), "warn" if pw else "err", fid)
+                self._log_failure(err, traceback.format_exc(), fid, pw=pw, prefix="[预览] ")
                 self.emit(type="members", file=fid, error=err, error_en=logtext.to_en(err), need_password=pw)
 
         threading.Thread(target=work, daemon=True).start()
@@ -967,24 +1123,25 @@ class Backend:
                     return
                 edits = self.edits_for(f)
             forced = False
+            pv_log = self._preview_log(fid)
             if member_info is not None:
                 res = pipeline.convert_member(member_info, out_dir, opts,
-                                              log=lambda m, t=None: self.log(m, t, fid), edits=edits)
+                                              log=pv_log, edits=edits)
                 if not res and opts["vrm"].get("avatar_only"):
                     self.log("预览：未找到人物模型，忽略「只转换人物」生成预览", "info", fid)
                     opts = dict(opts, vrm=dict(opts["vrm"], avatar_only=False))
                     forced = True
                     res = pipeline.convert_member(member_info, out_dir, opts,
-                                                  log=lambda m, t=None: self.log(m, t, fid), edits=edits)
+                                                  log=pv_log, edits=edits)
             else:
-                res = pipeline.convert_file(src, opts, log=lambda m, t=None: self.log(m, t, fid),
+                res = pipeline.convert_file(src, opts, log=pv_log,
                                             out_dir=out_dir, edits=edits)
                 if not res and opts["vrm"].get("avatar_only"):
                     # 里面没有人物（道具、只有衣服），被「只转换人物」跳过了：预览还是转一份来看
                     self.log("预览：未找到人物模型，忽略「只转换人物」生成预览", "info", fid)
                     opts = dict(opts, vrm=dict(opts["vrm"], avatar_only=False))
                     forced = True
-                    res = pipeline.convert_file(src, opts, log=lambda m, t=None: self.log(m, t, fid),
+                    res = pipeline.convert_file(src, opts, log=pv_log,
                                                 out_dir=out_dir, edits=edits)
             vrm = [p for p in res if p.lower().endswith(".vrm")][-1]
             url = self._outputs([vrm])[0]["url"]
@@ -1013,8 +1170,8 @@ class Backend:
         except Exception as e:  # noqa: BLE001
             with self.lock:
                 self.preview_jobs.discard(key)
-            self.log(traceback.format_exc(), "err", fid)
             err = "%s: %s" % (type(e).__name__, e)
+            self._log_failure(err, traceback.format_exc(), fid, prefix="[预览] ")
             self.emit(type="preview", file=fid, error=err, error_en=logtext.to_en(err))
 
     def _start_vrm_preview(self, fid, f, src, opts, member_info=None, keep_limit=None):
@@ -1199,7 +1356,7 @@ class Backend:
                     except Exception as e:  # noqa: BLE001
                         pw = _pw_kind(e)
                         err = "%s: %s" % (type(e).__name__, e)
-                        self.log(err if pw else traceback.format_exc(), "warn" if pw else "err", fid)
+                        self._log_failure(err, traceback.format_exc(), fid, pw=pw, prefix="[预览] ")
                         self.emit(type="preview", file=fid, error=err, error_en=logtext.to_en(err), need_password=pw)
                     finally:
                         with self.lock:
@@ -1576,6 +1733,9 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(b.rules_reload())
         if route == "/api/rules/open":
             return self._json(b.rules_open())
+        if route == "/api/rules/import":
+            items = body.get("items") if "items" in body else ([body] if "content" in body else [])
+            return self._json(b.rules_import(items))
         if route == "/api/archive/members":
             return self._json(b.archive_members(body.get("id")))
         if route == "/api/archive/password":
@@ -1590,14 +1750,45 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(b.tune_thumb(body.get("id"), body.get("data"), bool(body.get("auto")), body.get("model")))
         if route == "/api/snapshot":
             return self._json({"path": b.snapshot(body.get("name"), body.get("data", ""), body.get("model"))})
+        if route == "/api/logs/clear":
+            b.clear_logs()
+            return self._json({"ok": True})
+        if route == "/api/logs/client":
+            return self._json(b.log_client(body.get("msg"), body.get("tag", "warn"), body.get("file"), body.get("en")))
+        if route == "/api/logs/open":
+            return self._json({"ok": b.open_log_file()})
         return self._json({"error": "unknown"}, 404)
+
+
+_DISCONNECT_ERRORS = (BrokenPipeError, ConnectionAbortedError, ConnectionResetError)
+
+
+class _HTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        ex_type, ex, _ = sys.exc_info()
+        if ex_type is not None and issubclass(ex_type, _DISCONNECT_ERRORS):
+            return
+        tb = traceback.format_exc().rstrip()
+        summary = "%s: %s" % (ex_type.__name__, ex) if ex_type is not None else "unknown error"
+        backend = getattr(self, "backend", None)
+        if backend is not None:
+            backend.log("服务器请求异常：%s" % summary, "err")
+            if tb:
+                write_disk_log(tb, "tb")
+        else:
+            write_disk_log("服务器请求异常：%s\n%s" % (summary, tb), "err")
 
 
 def serve(port=0, rules_ui=False):
     """启动后端和 HTTP 服务（后台线程），返回 (backend, server, url)。"""
+    import platform
+    write_disk_log("=== VRMify %s · %s · Python %s %s ===" % (
+        __version__, platform.platform(), platform.python_version(), platform.machine()), "head")
     backend = Backend(rules_ui=rules_ui)
     handler = type("BoundHandler", (Handler,), {"backend": backend})
-    srv = ThreadingHTTPServer(("127.0.0.1", port), handler)
-    srv.daemon_threads = True
+    srv = _HTTPServer(("127.0.0.1", port), handler)
+    srv.backend = backend
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return backend, srv, "http://127.0.0.1:%d/" % srv.server_address[1]

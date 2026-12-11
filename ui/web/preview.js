@@ -4,6 +4,7 @@ import { $, S, api, errText, esc, t, toast } from './core.js';
 import { renderFile } from './files.js';
 import { flushOpts, previewOptsSig } from './options.js';
 import { T, leaveTune, loadTune, modelOf, springParams } from './tune.js';
+import { reportClientLog } from './run.js';
 
 export const viewer = new Viewer($('pv'));
 export let modelUrl = null;
@@ -157,7 +158,9 @@ export async function loadModel(url, name, keepView, meta) {
     if (!T.dirty) loadTune();         // the Tune panel shows the model on screen (an archive can hold several)
   } catch (e) {
     if (seq !== loadSeq) return;
-    toast(t('pvFailed', { err: e.message }));
+    const msg = e && e.message ? e.message : String(e);
+    toast(t('pvFailed', { err: msg }));
+    reportClientLog('logPreviewFail', { name: name || '', err: msg }, 'err', S.current);
   } finally {
     if (seq === loadSeq) showBusy(null);
     activeLoads--;

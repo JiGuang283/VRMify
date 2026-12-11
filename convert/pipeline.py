@@ -574,6 +574,7 @@ def _convert_each(tasks, names, sizes, opts, log, where):
                 results[i] = (True, func(*args, log=log, **kw))
             except Exception as e:  # noqa: BLE001  一个模型失败不影响其它的
                 results[i] = (False, ("%s: %s" % (type(e).__name__, e), traceback.format_exc()))
+    from convert import logtext
     outs, errors = [], []
     for i in range(len(tasks)):
         ok, r = results.get(i, (False, ("没有执行", "")))
@@ -581,7 +582,9 @@ def _convert_each(tasks, names, sizes, opts, log, where):
             outs += r
         else:
             errors.append(r[0])
-            log("%s 转换失败：%s" % (names[i], r[1] or r[0]), "err")
+            log("%s 转换失败：%s" % (names[i], r[0]), "err")
+            if r[1] and logtext.to_en(r[0]) is None:
+                log(r[1].rstrip(), "tb")
     if errors and not outs:
         raise RuntimeError(errors[0])
     return outs

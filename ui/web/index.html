@@ -86,6 +86,11 @@
           <span id="outFolder" class="path"></span>
           <button id="chooseOut" class="btn" data-i18n="choose"></button>
         </div>
+        <div class="field vrm-only rules-entry-row">
+          <label data-i18n="rulesLabel"></label>
+          <span id="rulesInlineState" class="rules-inline-state"></span>
+          <button type="button" id="rulesManageBtn" class="btn" data-i18n="rulesManage"></button>
+        </div>
 
         <details class="sec adv" id="advanced">
           <summary data-i18n="advanced"></summary>
@@ -226,10 +231,23 @@
 
     <section class="card log-card" id="logCard">
       <div class="card-head">
-        <button id="logToggle" class="link" aria-expanded="false"><span class="caret">▸</span> <span data-i18n="log"></span> <span id="logBadge" class="badge" hidden></span></button>
-        <button id="clearLog" class="btn ghost small" data-i18n="clearLog"></button>
+        <button id="logToggle" class="link" aria-expanded="false">
+          <span class="caret">▸</span> <span data-i18n="log"></span>
+          <span id="logWarnBadge" class="badge warn" data-i18n-title="logWarnTip" hidden></span>
+          <span id="logBadge" class="badge" data-i18n-title="logErrTip" hidden></span>
+        </button>
+        <div class="log-actions">
+          <button type="button" id="logCopy" class="btn ghost small" data-i18n="logCopy"></button>
+          <button type="button" id="clearLog" class="btn ghost small" data-i18n="clearLog"></button>
+        </div>
+      </div>
+      <div id="logBar" class="log-bar" hidden>
+        <button type="button" id="logIssuesOnly" class="btn small" aria-pressed="false" data-i18n="logFilterIssues"></button>
+        <span class="spacer"></span>
+        <button type="button" id="logOpenFile" class="btn ghost small" data-i18n="logOpenFile" data-i18n-title="logOpenFileTip"></button>
       </div>
       <pre id="log" class="log" hidden></pre>
+      <div id="logEmptyIssues" class="log-empty" data-i18n="logNoIssues" hidden></div>
     </section>
    </div>
 
@@ -331,6 +349,8 @@
     </div>
     <div class="rules-dir-row">
       <span id="rulesDir" class="path"></span>
+      <input type="file" id="rulesImportFile" accept=".json,application/json" multiple hidden>
+      <button type="button" id="rulesImportBtn" class="btn small" data-i18n="rulesImport"></button>
       <button type="button" id="rulesOpenDir" class="btn small" data-i18n="rulesOpenDir"></button>
       <button type="button" id="rulesReload" class="btn small" data-i18n="rulesReload"></button>
     </div>
@@ -338,7 +358,6 @@
     <div id="rulesEmpty" class="hint flush" data-i18n="rulesEmptyHint" hidden></div>
     <div class="modal-foot rules-foot">
       <span id="rulesSummary" class="muted"></span>
-      <button type="button" id="rulesHideBtn" class="link small" data-i18n="rulesHideEntry" hidden></button>
       <button type="button" id="rulesRefreshPv" class="btn small primary" data-i18n="rulesRefreshPv" hidden></button>
       <button type="button" id="rulesCloseBtn" class="btn small" data-i18n="rulesClose"></button>
     </div>

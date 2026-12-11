@@ -11,18 +11,20 @@ export const S = {
   pv: { fid: null, member: null, source: null, model: null, optsSig: null, stale: false },
   pendingKeepView: false, pendingOptsSig: null,
   expanded: {},         // fid → boolean (override default expand state of multi-model archive list)
-  logErrors: 0, progress: null, result: null,
+  logErrors: 0, logWarns: 0, version: '', progress: null, result: null,
   autoOpened: false,    // first file of a run already opened in the preview
   autoTune: false,      // open the tune panel by itself once the model on screen can be tuned
   ui: {},               // column widths & power-user flags from settings.json (layout.js / rules.js)
   rules: { show: false, active: 0, sig: '' },
 };
 
-export function t(key, args) {
-  let s = (STRINGS[S.lang] || STRINGS.zh_CN)[key] ?? key;
+export function tLang(lang, key, args) {
+  let s = (STRINGS[lang] || STRINGS.zh_CN)[key] ?? key;
   for (const [k, v] of Object.entries(args || {})) s = s.replaceAll('{' + k + '}', v);
   return s;
 }
+export const t = (key, args) => tLang(S.lang, key, args);
+export const tBoth = (key, args) => ({ zh: tLang('zh_CN', key, args), en: tLang('en', key, args) });
 export const presetLabel = (p) => ((STRINGS[S.lang] || STRINGS.zh_CN).preset || {})[p] || p;
 
 // Text from the server comes in Chinese, with an English version next to it when there is one

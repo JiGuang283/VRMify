@@ -108,7 +108,9 @@ def serve_fast(server_mod, port=0, rules_ui=False, poll_interval=0.02):
     """与 ui.server.serve 相同，但用 20ms 轮询间隔加速测试停服（避免默认 500ms 空等）。"""
     backend = server_mod.Backend(rules_ui=rules_ui)
     handler = type("BoundHandler", (server_mod.Handler,), {"backend": backend})
-    srv = ThreadingHTTPServer(("127.0.0.1", port), handler)
+    srv_cls = getattr(server_mod, "_HTTPServer", ThreadingHTTPServer)
+    srv = srv_cls(("127.0.0.1", port), handler)
+    srv.backend = backend
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": poll_interval}, daemon=True).start()
     return backend, srv, "http://127.0.0.1:%d/" % srv.server_address[1]

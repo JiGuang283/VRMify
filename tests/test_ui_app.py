@@ -79,8 +79,33 @@ class WindowFallbackTest(TempDirMixin, unittest.TestCase):
         self.assertTrue(calls[0][2])
         self.assertEqual(b.mode_note["kind"], "no_webview2")
         self.assertEqual(b.state()["mode_note"]["kind"], "no_webview2")
+        self.assertTrue(any(lg.get("tag") == "warn" and "WebView2" in lg.get("msg", "") for lg in b.state()["logs"]))
         with open(b.mode_note["log"], encoding="utf-8") as f:
             self.assertIn("WebView2", f.read())
+
+    def test_crash_hooks_write_disk_log_and_restore(self):
+        tmp = self.make_tempdir("vrmify_crash_")
+        orig_sys = sys.excepthook
+        b = server.Backend()
+        self.addCleanup(b.close)
+        with mock.patch.object(server, "DATA_DIR", tmp):
+            restore = app._install_crash_hooks(lambda: b)
+            try:
+                try:
+                    raise RuntimeError("boom-hook")
+                except RuntimeError:
+                    et, ev, etb = sys.exc_info()
+                    with mock.patch.object(sys, "stderr", io.StringIO()):
+                        sys.excepthook(et, ev, etb)
+            finally:
+                restore()
+        self.assertIs(sys.excepthook, orig_sys)
+        log_path = os.path.join(tmp, "vrmify.log")
+        self.assertTrue(os.path.isfile(log_path))
+        with open(log_path, encoding="utf-8") as f:
+            txt = f.read()
+        self.assertIn("boom-hook", txt)
+        self.assertTrue(any(lg.get("tag") == "err" and "boom-hook" in lg.get("msg", "") for lg in b.state()["logs"]))
 
     def test_window_errors_fall_back_to_browser(self):
         for label, kw, needle in (

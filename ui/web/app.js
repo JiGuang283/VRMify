@@ -7,7 +7,7 @@
 import { $, S, api, errText, esc, pick, t, toast } from './core.js';
 import { consumePwRetry, openPwModal, renderFile, renderFiles } from './files.js';
 import { applyOptsToForm, renderOutFolder, setOnOptsChange, syncDependents } from './options.js';
-import { appendLog, relocalizeLog, renderStatus } from './run.js';
+import { appendLog, relocalizeLog, renderStatus, resetLogDom } from './run.js';
 import { applyLayout } from './layout.js';
 import { fillPreviewPanels, loadModel, previewFile, showBusy, syncPreviewBar, syncPreviewStale, viewer } from './preview.js';
 import { T, applyAutoThumb, loadTune, renderTune } from './tune.js';
@@ -48,8 +48,8 @@ document.querySelectorAll('[data-lang]').forEach((b) => b.addEventListener('clic
 async function loadState() {
   const st = await api('/api/state');
   Object.assign(S, { files: st.files, opts: st.opts, lang: st.lang, busy: st.busy, seq: st.seq, native: st.native,
-    features: st.features || {}, appOut: st.app_out || '', ui: st.ui || {}, modeNote: st.mode_note || null,
-    rules: st.rules || { show: false, active: 0, sig: '' } });
+    version: st.version || '', features: st.features || {}, appOut: st.app_out || '', ui: st.ui || {},
+    modeNote: st.mode_note || null, rules: st.rules || { show: false, active: 0, sig: '' } });
   if (S.current && !S.files.some((f) => f.id === S.current)) {
     S.current = null;
     S.pv = { fid: null, member: null, source: null, model: null, optsSig: null, stale: false };
@@ -57,11 +57,25 @@ async function loadState() {
   applyLayout();
   $('ver').textContent = st.version ? 'v' + st.version : '';
   applyOptsToForm();
+  resetLogDom();
+  for (const lg of st.logs || []) appendLog(lg.msg, lg.tag, lg.file, lg.en, lg.ts);
   applyLang();
 }
 
+// refresh only the file list on remove/clear without overwriting S.seq or replaying logs
+async function refreshFiles() {
+  const st = await api('/api/state');
+  S.files = st.files;
+  if (S.current && !S.files.some((f) => f.id === S.current)) {
+    S.current = null;
+    S.pv = { fid: null, member: null, source: null, model: null, optsSig: null, stale: false };
+  }
+  renderFiles();
+  renderStatus();
+}
+
 function handleEvent(ev) {
-  if (ev.type === 'log') appendLog(ev.msg, ev.tag, ev.file, ev.en);
+  if (ev.type === 'log') appendLog(ev.msg, ev.tag, ev.file, ev.en, ev.ts);
   else if (ev.type === 'file') {
     const i = S.files.findIndex((f) => f.id === ev.file.id);
     const was = i >= 0 ? S.files[i].status : null;
@@ -82,7 +96,7 @@ function handleEvent(ev) {
         previewFile(ev.file.id, same ? { member: S.pv.member ?? undefined, keepView: true } : undefined);
       }
     }
-  } else if (ev.type === 'files') loadState();
+  } else if (ev.type === 'files') refreshFiles();
   else if (ev.type === 'members') {
     const f = S.files.find((x) => x.id === ev.file);
     if (f && ev.members) { consumePwRetry(ev.file); f.members = ev.members; renderFile(ev.file); }

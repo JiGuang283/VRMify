@@ -330,6 +330,8 @@ def _diagnose(backend, mode, reason=None, detail=""):
     if reason:
         backend.mode_note = {"zh": reason[0], "en": reason[1], "kind": reason[2], "log": path}
         backend.log(reason[0], "warn")
+    else:
+        server.write_disk_log("窗口：%s%s" % (mode, (" · " + detail.strip()) if detail.strip() else ""), "info")
     try:
         with open(path, "w", encoding="utf-8") as f:
             lines = ["VRMify %s · %s · Python %s %s" % (__version__, platform.platform(), platform.python_version(),
@@ -405,6 +407,52 @@ def _browser_loop(backend, url, open_page, keep):
         time.sleep(1)
 
 
+def _install_crash_hooks(get_backend):
+    """捕获主线程与后台线程未处理异常并落盘到 vrmify.log（打包版 console=False 下避免静默丢失），返回恢复函数。"""
+    import threading
+    import traceback
+    from ui import server
+
+    old_sys = sys.excepthook
+    old_th = getattr(threading, "excepthook", None)
+
+    def _record(ex_type, ex_val, ex_tb, where=""):
+        if ex_type is not None and issubclass(ex_type, (KeyboardInterrupt, SystemExit)):
+            return
+        tb = "".join(traceback.format_exception(ex_type, ex_val, ex_tb)).rstrip()
+        summary = "%s: %s" % (ex_type.__name__ if ex_type else "Error", ex_val)
+        msg = ("未捕获的异常（%s）：%s" % (where, summary)) if where else ("未捕获的异常：%s" % summary)
+        server.write_disk_log(msg + ("\n" + tb if tb else ""), "err")
+        b = get_backend()
+        if b is not None:
+            try:
+                b.log(msg, "err")
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _sys_hook(ex_type, ex_val, ex_tb):
+        _record(ex_type, ex_val, ex_tb)
+        if old_sys:
+            old_sys(ex_type, ex_val, ex_tb)
+
+    def _th_hook(args):
+        th_name = getattr(args.thread, "name", "") if getattr(args, "thread", None) else ""
+        _record(args.exc_type, args.exc_value, args.exc_traceback, where=th_name)
+        if old_th:
+            old_th(args)
+
+    sys.excepthook = _sys_hook
+    if old_th is not None:
+        threading.excepthook = _th_hook
+
+    def _restore():
+        sys.excepthook = old_sys
+        if old_th is not None:
+            threading.excepthook = old_th
+
+    return _restore
+
+
 def main(argv=None):
     _init_stdio()
     argv = sys.argv[1:] if argv is None else argv
@@ -419,40 +467,44 @@ def main(argv=None):
     a = ap.parse_args(argv)
 
     from ui import server
-    backend, srv, url = server.serve(a.port, rules_ui=a.rules_ui)
-    if a.paths:
-        backend.add_paths(a.paths)
-
-    webview, detail = None, ""
-    if a.browser or a.no_open:
-        _diagnose(backend, "浏览器（--browser / --no-open）")
-    else:
-        try:
-            import webview
-        except ImportError:
-            webview = None
-            # Linux 打包版刻意不捆绑 GTK / WebKit2GTK，默认走浏览器模式，不弹缺少 pywebview 的警告
-            if getattr(sys, "frozen", False) and sys.platform.startswith("linux"):
-                _diagnose(backend, "浏览器（Linux 默认模式）")
-            else:
-                _diagnose(backend, "浏览器", NO_PYWEBVIEW)
-        except Exception as ex:  # noqa: BLE001  依赖加载失败（如 DLL 异常）：退回浏览器
-            import traceback
-            webview = None
-            _diagnose(backend, "浏览器", _window_failed(ex), traceback.format_exc())
-        if webview is not None and not _webview2_ok():
-            # 注册表里没有记录（pywebview 只看注册表，会退回 IE 内核、窗口一片空白）：再问加载器
-            ver = _webview2_loader_version()
-            if ver:
-                folder = _webview2_folder(ver)
-                # 指定运行时文件夹后 pywebview 就用 WebView2；文件夹没找到时给一个不存在的路径，
-                # pywebview 会认为有 WebView2，建窗口时再退回系统装的运行时（加载器刚确认过有）
-                webview.settings["WEBVIEW2_RUNTIME_PATH"] = folder or os.path.join(HERE, "_system_webview2_")
-                detail = "注册表里没有 WebView2 的记录，加载器检测到运行时 %s（%s）" % (ver, folder or "系统默认位置")
-            else:
-                webview = None
-                _diagnose(backend, "浏览器", NO_WEBVIEW2)
+    backend_ref = [None]
+    restore_hooks = _install_crash_hooks(lambda: backend_ref[0])
+    backend = srv = None
     try:
+        backend, srv, url = server.serve(a.port, rules_ui=a.rules_ui)
+        backend_ref[0] = backend
+        if a.paths:
+            backend.add_paths(a.paths)
+
+        webview, detail = None, ""
+        if a.browser or a.no_open:
+            _diagnose(backend, "浏览器（--browser / --no-open）")
+        else:
+            try:
+                import webview
+            except ImportError:
+                webview = None
+                # Linux 打包版刻意不捆绑 GTK / WebKit2GTK，默认走浏览器模式，不弹缺少 pywebview 的警告
+                if getattr(sys, "frozen", False) and sys.platform.startswith("linux"):
+                    _diagnose(backend, "浏览器（Linux 默认模式）")
+                else:
+                    _diagnose(backend, "浏览器", NO_PYWEBVIEW)
+            except Exception as ex:  # noqa: BLE001  依赖加载失败（如 DLL 异常）：退回浏览器
+                import traceback
+                webview = None
+                _diagnose(backend, "浏览器", _window_failed(ex), traceback.format_exc())
+            if webview is not None and not _webview2_ok():
+                # 注册表里没有记录（pywebview 只看注册表，会退回 IE 内核、窗口一片空白）：再问加载器
+                ver = _webview2_loader_version()
+                if ver:
+                    folder = _webview2_folder(ver)
+                    # 指定运行时文件夹后 pywebview 就用 WebView2；文件夹没找到时给一个不存在的路径，
+                    # pywebview 会认为有 WebView2，建窗口时再退回系统装的运行时（加载器刚确认过有）
+                    webview.settings["WEBVIEW2_RUNTIME_PATH"] = folder or os.path.join(HERE, "_system_webview2_")
+                    detail = "注册表里没有 WebView2 的记录，加载器检测到运行时 %s（%s）" % (ver, folder or "系统默认位置")
+                else:
+                    webview = None
+                    _diagnose(backend, "浏览器", NO_WEBVIEW2)
         if webview is not None:
             try:
                 win = webview.create_window("VRMify", url, width=1440, height=900, min_size=(1000, 640))
@@ -499,9 +551,13 @@ def main(argv=None):
     except KeyboardInterrupt:
         pass
     finally:
-        srv.shutdown()
-        srv.server_close()
-        backend.close()
+        backend_ref[0] = None
+        if srv is not None:
+            srv.shutdown()
+            srv.server_close()
+        if backend is not None:
+            backend.close()
+        restore_hooks()
 
 
 if __name__ == "__main__":

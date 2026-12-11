@@ -40,7 +40,11 @@ TEMPLATES = {
     "已写出 %s": "Wrote {0}",
     "无法启动子进程，改为逐个转换": "Couldn't start worker processes, converting one at a time",
     "完成，用时 %.1f 秒": "Done in {0} s",
+    "开始转换（%d 个文件）": "Starting conversion ({0} files)",
     "并行转换 %d 个文件（共 %d 个）": "Converting {0} files at a time ({1} in total)",
+    "服务器请求异常：%s": "Server request error: {0}",
+    "未捕获的异常：%s": "Uncaught error: {0}",
+    "未捕获的异常（%s）：%s": "Uncaught error ({0}): {1}",
     "已停止，%d 个文件未转换": "Stopped, {0} files not converted",
     "预览：未找到人物模型，忽略「只转换人物」生成预览":
         "Preview: no character found, previewing without \"Characters only\"",
@@ -447,8 +451,10 @@ def _compile(zh):
 
 
 # 固定文字多的先试：「已写出 %s」不能抢在「已写出 %s（%.2f MB）· …」前面
-_RULES = sorted(((_compile(zh.strip()), en) for zh, en in TEMPLATES.items() if _PH.search(zh)),
-                key=lambda r: -len(_PH.sub("", r[0].pattern)))
+_RULES = [(_compile(zh), en) for zh, en in sorted(
+    ((k.strip(), v) for k, v in TEMPLATES.items() if _PH.search(k)),
+    key=lambda r: -len(_PH.sub("", r[0])),
+)]
 _FIXED = {zh.strip(): en for zh, en in TEMPLATES.items() if not _PH.search(zh)}
 _ERROR = re.compile(r"([A-Za-z_][\w.]*(?:Error|Exception|Warning)): (.*)", re.S)
 _CJK = re.compile("[　-〿぀-ヿ一-鿿＀-￯]")
@@ -489,17 +495,22 @@ def _translate(s):
 
 
 def to_en(msg):
-    """一条日志的英文（开头的「[模型名] 」保留）；对照表里没有的返回 None。"""
+    """一条日志的英文（开头的「[模型名] 」保留，「[预览] 」译为「[Preview] 」）；对照表里没有的返回 None。"""
     if not msg or not _CJK.search(msg):
         return None
     m = re.match(r"((?:\[[^\]\n]*\] )*)(.*)", msg, re.S)
     prefix, body = m.group(1), m.group(2).strip()
+    prefix_en = prefix.replace("[预览] ", "[Preview] ")
     if "\n" in body:                                 # traceback 之类
         return None
+    if not _CJK.search(body):
+        return (prefix_en + body) if prefix_en != prefix else None
     t = _translate(body)
     if t is None:
         e = _ERROR.fullmatch(body)
         if e:
             inner = _translate(e.group(2))
             t = inner and "%s: %s" % (e.group(1), inner)
-    return prefix + t if t is not None else None
+    if t is not None:
+        return prefix_en + t
+    return (prefix_en + body) if prefix_en != prefix else None

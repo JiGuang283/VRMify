@@ -802,6 +802,72 @@ class ServerRoutesAndSecurityTest(TempDirMixin, unittest.TestCase):
             st, raw = self._http(url + "api/add", b"{not-json")
             self.assertEqual((st, json.loads(raw)), (400, {"error": "bad json"}))
 
+    def test_logging_replay_disk_rotation_preview_and_failure_formatting(self):
+        """验证日志回放、滚动落盘、/api/logs/*、预览日志前缀与错误堆栈分层。"""
+        tmp = self.make_tempdir("vrmify_logsys_")
+        with mock.patch.object(server, "DATA_DIR", tmp), \
+                mock.patch.object(server, "_LOG_MAX_BYTES", 200):
+            with running_server(server) as (backend, srv, url):
+                # 1) 启动前/早期的日志通过 /api/state 完整回放（带 ts 和 en）
+                backend.log("完成，用时 0.5 秒", "ok")
+                st, raw = self._http(url + "api/state")
+                self.assertEqual(st, 200)
+                state = json.loads(raw)
+                self.assertTrue(any(lg["msg"] == "完成，用时 0.5 秒" and lg["en"] == "Done in 0.5 s" and lg.get("ts")
+                                    for lg in state["logs"]))
+
+                # 2) 预览日志带 [预览] 前缀且隐藏临时输出目录
+                pv_cb = backend._preview_log("f1")
+                pv_cb("→ demo.pmx", "head")
+                pv_cb("输出目录：C:\\Temp\\vrmify_preview_123", "info")
+                pv_msgs = [lg["msg"] for lg in backend.state()["logs"] if lg.get("file") == "f1"]
+                self.assertIn("[预览] → demo.pmx", pv_msgs)
+                self.assertFalse(any("vrmify_preview_123" in m for m in pv_msgs))
+
+                # 3) 失败分层：已知业务错误只打单行可翻译 err（堆栈写盘），未知异常附 tb 块
+                backend._log_failure("ValueError: 不是 PMX 文件：bad.pmx", "Traceback (most recent call last):\n  known", "f2")
+                f2_logs = [lg for lg in backend.state()["logs"] if lg.get("file") == "f2"]
+                self.assertEqual([lg["tag"] for lg in f2_logs], ["err"])
+                self.assertEqual(f2_logs[0]["en"], "ValueError: Not a PMX file: bad.pmx")
+
+                backend._log_failure("KeyError: 'unexpected'", "Traceback (most recent call last):\n  bug", "f3")
+                f3_logs = [lg for lg in backend.state()["logs"] if lg.get("file") == "f3"]
+                self.assertEqual([lg["tag"] for lg in f3_logs], ["err", "tb"])
+
+                # 4) 前端客户端错误上报 /api/logs/client + /api/logs/clear（清空缓冲不删磁盘日志）
+                st, raw = self._http(url + "api/logs/client", {
+                    "msg": "预览加载失败（a.vrm）：WebGL lost",
+                    "en": "Preview failed to load (a.vrm): WebGL lost",
+                    "tag": "err",
+                })
+                self.assertEqual((st, json.loads(raw)), (200, {"ok": True}))
+                self.assertTrue(any(lg["en"] == "Preview failed to load (a.vrm): WebGL lost"
+                                    for lg in backend.state()["logs"]))
+
+                # 触发多次写入以验证 200B 阈值自动轮转到 vrmify.log.1
+                for i in range(6):
+                    backend.log("完成，用时 %d.0 秒" % i, "ok")
+                self.assertTrue(os.path.isfile(os.path.join(tmp, "vrmify.log")))
+                self.assertTrue(os.path.isfile(os.path.join(tmp, "vrmify.log.1")))
+
+                st, raw = self._http(url + "api/logs/clear", {})
+                self.assertEqual((st, json.loads(raw)), (200, {"ok": True}))
+                self.assertEqual(backend.state()["logs"], [])
+                self.assertTrue(os.path.isfile(os.path.join(tmp, "vrmify.log")))
+
+                # 5) _HTTPServer.handle_error：忽略断连错误，记录真实服务异常
+                try:
+                    raise BrokenPipeError("client gone")
+                except BrokenPipeError:
+                    srv.handle_error(None, ("127.0.0.1", 0))
+                self.assertEqual(backend.state()["logs"], [])
+                try:
+                    raise RuntimeError("http-boom")
+                except RuntimeError:
+                    srv.handle_error(None, ("127.0.0.1", 0))
+                self.assertTrue(any(lg["tag"] == "err" and "http-boom" in lg["msg"]
+                                    for lg in backend.state()["logs"]))
+
 
 if __name__ == "__main__":
     unittest.main()

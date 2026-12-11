@@ -665,6 +665,31 @@ class HiddenRulesServerApiTest(TempDirMixin, unittest.TestCase):
             st2 = self._req(base + "api/state")
             self.assertTrue(st2["ui"]["rules_ui"])
 
+            # /api/rules/import：合法 JSON 自动落盘启用（含 .json.disabled 自动转 .json 与路径清理），非法 JSON 拒绝落盘
+            r_imp = self._req(base + "api/rules/import", {"items": [
+                {"name": "../dir/10_my_patch.json.disabled", "content": json.dumps({
+                    "version": 1, "name": "导入测试", "materials": {"outline_skip_transparent": True},
+                })},
+                {"name": "bad_schema.json", "content": json.dumps({"version": 1, "unknown_top": 1})},
+                {"name": "broken.json", "content": "{not json"},
+            ]})
+            self.assertEqual(r_imp["imported"], ["10_my_patch.json"])
+            self.assertEqual(len(r_imp["failed"]), 2)
+            self.assertTrue(os.path.isfile(os.path.join(self.tmp, "rules", "10_my_patch.json")))
+            self.assertFalse(os.path.exists(os.path.join(self.tmp, "rules", "bad_schema.json")))
+            self.assertFalse(os.path.exists(os.path.join(self.tmp, "rules", "broken.json")))
+            self.assertEqual(r_imp["active"], 2)
+
+            # 先停用再重新导入同名规则，应自动重新启用
+            self._req(base + "api/rules/select", {"disabled": ["10_my_patch.json"]})
+            r_reimp = self._req(base + "api/rules/import", {"items": [
+                {"name": "10_my_patch.json", "content": json.dumps({
+                    "version": 1, "materials": {"outline_width_mm": 0.5},
+                })},
+            ]})
+            self.assertEqual(r_reimp["imported"], ["10_my_patch.json"])
+            self.assertEqual(r_reimp["active"], 2)
+
         backend2 = self.server.Backend(rules_ui=True)
         self.addCleanup(backend2.close)
         self.assertTrue(backend2.state()["rules"]["show"])

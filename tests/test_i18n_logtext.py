@@ -110,11 +110,22 @@ class LogTextTest(unittest.TestCase):
                 "Rules: applied 2 custom rule files (01.json, 02.json)",
             "SpringBone：61 条链（裙摆 31、飘带 7、头发 18、胸 2、手臂 1、腿部 2）· 碰撞体 313 · 碰撞组 39":
                 "SpringBone: 61 chains (31 skirt, 7 ribbon, 18 hair, 2 bust, 1 arm, 2 leg) · 313 colliders · 39 collider groups",
+            "[预览] → model.pmx": "[Preview] → model.pmx",
+            "[预览] [角色A] 网格：按材质分为 3 个部分": "[Preview] [角色A] Mesh: 3 parts by material",
+            "[预览] ValueError: 不是 PMX 文件：bad.pmx": "[Preview] ValueError: Not a PMX file: bad.pmx",
+            "[预览] KeyError: 'x'": "[Preview] KeyError: 'x'",
+            "开始转换（3 个文件）": "Starting conversion (3 files)",
+            "服务器请求异常：RuntimeError: boom": "Server request error: RuntimeError: boom",
         }
         for zh, en in cases.items():
             self.assertEqual(logtext.to_en(zh), en)
         self.assertIsNone(logtext.to_en("没有这句日志"))
         self.assertIsNone(logtext.to_en("plain English"))
+        # _RULES 必须按原始中文模板固定文字长度排序（不能把编译后的浮点正则错算成固定长度）
+        pats = [rx.pattern for rx, _ in logtext._RULES]
+        idx_long = next(i for i, p in enumerate(pats) if "morph" in p and "已写出" in p)
+        idx_short = next(i for i, p in enumerate(pats) if p == r"已写出\ (.*?)")
+        self.assertLess(idx_long, idx_short)
 
 
 def _parse_js_string_map(src):

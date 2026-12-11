@@ -23,6 +23,8 @@ tools/qa/.schema-cache/
 settings.json
 edits.json
 startup.log
+vrmify.log
+vrmify.log.1
 edits/
 
 # Editors and local tool config

@@ -1,6 +1,5 @@
-// Hidden-by-default conversion rules manager modal (zero UI footprint for ordinary users).
-// Revealed automatically when <DATA_DIR>/rules/ contains .json files, or via Alt+Shift+R,
-// --rules-ui launch flag, or clicking the topbar version 5 times.
+// Conversion rules manager modal: accessible directly from the bottom of the Convert settings tab
+// (and via Alt+Shift+R or the topbar badge when custom .json rules exist).
 import { $, S, api, esc, t, toast } from './core.js';
 import { flushOpts } from './options.js';
 import { previewFile, syncPreviewStale } from './preview.js';
@@ -24,14 +23,20 @@ function applyRulesState(data) {
 }
 
 export function syncRulesBtn() {
-  const btn = $('rulesBtn');
-  if (!btn) return;
   const r = S.rules || { show: false, active: 0 };
-  btn.hidden = !r.show;
-  const badge = $('rulesBadge');
-  if (badge) {
-    badge.hidden = !(r.active > 0);
-    badge.textContent = r.active > 0 ? String(r.active) : '';
+  const btn = $('rulesBtn');
+  if (btn) {
+    btn.hidden = !r.show;
+    const badge = $('rulesBadge');
+    if (badge) {
+      badge.hidden = !(r.active > 0);
+      badge.textContent = r.active > 0 ? String(r.active) : '';
+    }
+  }
+  const inline = $('rulesInlineState');
+  if (inline) {
+    inline.textContent = r.active > 0 ? t('rulesInlineActive', { n: r.active }) : t('rulesInlineDefault');
+    inline.classList.toggle('active', r.active > 0);
   }
 }
 
@@ -110,7 +115,6 @@ export function renderRulesModal() {
   $('rulesEmpty').hidden = (d.files || []).length > 0;
   $('rulesSummary').textContent = d.active > 0
     ? t('rulesActiveCount', { n: d.active }) : t('rulesDefaultOnly');
-  $('rulesHideBtn').hidden = !(d.manual_ui && !d.has_custom && !d.cli_ui);
 
   const curFile = S.files.find((x) => x.id === S.current);
   const canRefresh = !!(curFile && curFile.kind !== 'vrm');
@@ -130,9 +134,45 @@ export function closeRulesModal() {
 }
 
 $('rulesBtn').onclick = () => openRulesModal();
+$('rulesManageBtn').onclick = () => openRulesModal();
 $('rulesClose').onclick = closeRulesModal;
 $('rulesCloseBtn').onclick = closeRulesModal;
 $('rulesModal').addEventListener('click', (e) => { if (e.target === $('rulesModal')) closeRulesModal(); });
+
+$('rulesImportBtn').onclick = () => $('rulesImportFile').click();
+$('rulesImportFile').addEventListener('change', async (e) => {
+  const files = Array.from(e.target.files || []);
+  e.target.value = '';
+  if (!files.length) return;
+  const items = [];
+  for (const f of files) {
+    try {
+      items.push({ name: f.name, content: await f.text() });
+    } catch (err) {
+      toast(t('rulesImportFailed', { err: err.message || String(err) }));
+      return;
+    }
+  }
+  await flushOpts();
+  const res = await api('/api/rules/import', { items });
+  if (res.error) {
+    toast(t('rulesImportFailed', { err: res.error }));
+    return;
+  }
+  applyRulesState(res);
+  renderRulesModal();
+  const okN = (res.imported || []).length;
+  const failed = res.failed || [];
+  if (okN && !failed.length) {
+    toast(t('rulesImported', { n: okN }));
+  } else if (okN && failed.length) {
+    const firstErr = `${failed[0].file}: ${(failed[0].errors || [])[0] || ''}`;
+    toast(t('rulesImportPartial', { ok: okN, bad: failed.length, err: firstErr }));
+  } else if (failed.length) {
+    const firstErr = `${failed[0].file}: ${(failed[0].errors || [])[0] || ''}`;
+    toast(t('rulesImportFailed', { err: firstErr }));
+  }
+});
 
 $('rulesOpenDir').onclick = async () => {
   const res = await api('/api/rules/open', {});
@@ -153,37 +193,6 @@ $('rulesRefreshPv').onclick = () => {
   closeRulesModal();
   previewFile(S.current, { member: S.pv.member || S.pv.model || undefined, keepView: true, forceTemp: true });
 };
-
-$('rulesHideBtn').onclick = async () => {
-  S.ui = { ...(S.ui || {}), rules_ui: false };
-  await api('/api/options', { ui: { rules_ui: false } });
-  const res = await api('/api/rules');
-  applyRulesState(res);
-  closeRulesModal();
-  toast(t(res.show_entry ? 'rulesEntryStillShown' : 'rulesEntryHidden'));
-};
-
-// Power-user unlock: click topbar version 5 times within 2.5 s to toggle the Rules button
-let verClicks = 0, verTimer = null;
-$('ver').addEventListener('click', async () => {
-  verClicks += 1;
-  clearTimeout(verTimer);
-  verTimer = setTimeout(() => { verClicks = 0; }, 2500);
-  if (verClicks < 5) return;
-  verClicks = 0;
-  const next = !(S.ui && S.ui.rules_ui);
-  S.ui = { ...(S.ui || {}), rules_ui: next };
-  await api('/api/options', { ui: { rules_ui: next } });
-  const res = await api('/api/rules');
-  applyRulesState(res);
-  if (next) {
-    toast(t('rulesEntryShown'));
-    openRulesModal();
-  } else {
-    closeRulesModal();
-    toast(t(res.show_entry ? 'rulesEntryStillShown' : 'rulesEntryHidden'));
-  }
-});
 
 // Power-user shortcut: Alt+Shift+R (conflict-free across Chrome / Edge / Firefox / Safari / WebView2)
 document.addEventListener('keydown', (e) => {

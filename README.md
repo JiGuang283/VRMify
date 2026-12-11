@@ -152,7 +152,7 @@ Details and all options: [PMX → VRM](docs/pmx-to-vrm.md), [Other formats → P
 ## Using the app
 
 **Settings** sit in three tabs: **Convert** (target, characters only, physics, expressions, file size, where to
-save; more under *Advanced*), **Other formats** (FBX / uemodel / psk / xps options) and **Metadata** (author,
+save, and conversion rules; more under *Advanced*), **Other formats** (FBX / uemodel / psk / xps options) and **Metadata** (author,
 version and license written into every VRM; defaults to the most restrictive terms).
 
 **Preview controls**
@@ -177,7 +177,7 @@ is kept).
 ```bash
 python convert/pmx2vrm.py "model.pmx" -o "model.vrm"     # VRM 1.0
 python convert/pmx2vrm.py "model.pmx" --spec 0x          # VRM 0.x
-python convert/pmx2vrm.py "model.pmx" --rules my.json    # with custom JSON rules (advanced; Alt+Shift+R in the app)
+python convert/pmx2vrm.py "model.pmx" --rules my.json    # with custom JSON rules (Conversion rules → Manage… or Alt+Shift+R)
 python convert/fbx2pmx.py "model.fbx" -o "model.pmx"     # other formats → PMX, then VRM
 python tools/qa/check_vrm.py "model.vrm"                 # validate a VRM (structure + official schema)
 ```
@@ -277,7 +277,7 @@ and drafts the release.
 
 ## Contributing
 
-Bug reports and pull requests are welcome. When reporting a conversion problem, include the conversion log and
+Bug reports and pull requests are welcome. When reporting a conversion problem, click **Copy** in the Log card or attach `vrmify.log` / `startup.log` and
 describe the model (where it comes from, which format) — please don't attach model files you aren't allowed to
 share. Run the unit tests before opening a pull request.
 
