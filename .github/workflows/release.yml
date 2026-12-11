@@ -76,4 +76,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "${{ github.ref_name }}" release-assets/* --draft \
+            --repo "${{ github.repository }}" \
             --title "VRMify ${{ github.ref_name }}" --generate-notes
